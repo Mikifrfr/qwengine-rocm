@@ -158,6 +158,17 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const qsa_bf16* qkv, co
                                 std::int32_t tokens, qsa_bf16* q_out, qsa_bf16* k_scratch,
                                 hipStream_t stream);
 
+// Same fused kernel over the three projection outputs directly (no packed qkv buffer):
+// q is [T][q_ld] with head h's query at h * 2 * 256 (the gate follows it, read only by the
+// attention kernel), k is [T][k_ld] with kv head h at h * 256, v likewise [T][v_ld].
+// k_out may be null (the paged cache is the only consumer of the normalized key).
+void qsa_qk_norm_rope_kv_append_split(const QsaKvCache& cache, const qsa_bf16* q,
+                                      std::int32_t q_ld, const qsa_bf16* k, std::int32_t k_ld,
+                                      const qsa_bf16* v, std::int32_t v_ld, const float* q_norm,
+                                      const float* k_norm, const std::int32_t* positions,
+                                      std::int32_t tokens, qsa_bf16* q_out, qsa_bf16* k_out,
+                                      hipStream_t stream);
+
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
 // ---------------------------------------------------------------------------------------------
@@ -212,9 +223,12 @@ void indexer_score_topk(const qsa_bf16* q_idx, const qsa_bf16* block_keys,
 // Query t at position p attends to the keys of its selected blocks (4 tokens each) plus the tail
 // [4*nb, p] (dense: all of 0..p when nb <= 512), at most 2051 keys. One workgroup per
 // (token, KV head, split); the workgroup's 8 waves own the 8 query heads of that KV head. Keys are
-// gathered from the paged cache 24 at a time and dequantized to FP32 in LDS, with FP32 online
-// softmax (scale 1/16) and a register PV accumulation. Output:
+// gathered from the paged cache in 24-key chunks (split/decode path) or 32-key chunks (the prefill
+// path, see qsa_attention_prefill_kernel) and dequantized to FP32 with an FP32 online softmax
+// (scale 1/16) and register PV accumulation. Output:
 //   out[t][h*256 + d] = bf16(attn * sigmoid(gate)), gate = qkv cols h*512 + 256 + d (ld 9216).
+// `gate_ld` overrides the row stride of `qkv` (9216 for the packed buffer, 8192 when the gate is
+// read straight from the q projection output); the gate column is always h*512 + 256 + d.
 // For small T the key range is split across qsa_attention_splits(T) workgroups with an FP32 merge.
 [[nodiscard]] std::int32_t qsa_attention_splits(std::int32_t tokens);
 [[nodiscard]] std::size_t qsa_attention_workspace_bytes(std::int32_t max_tokens);
@@ -222,13 +236,15 @@ void indexer_score_topk(const qsa_bf16* q_idx, const qsa_bf16* block_keys,
 void qsa_attention(const QsaKvCache& cache, const qsa_bf16* q, const qsa_bf16* qkv,
                    const std::int32_t* positions, const std::int32_t* selected,
                    const std::int32_t* counts, std::int32_t tokens, void* workspace,
-                   std::size_t workspace_bytes, qsa_bf16* out, hipStream_t stream);
+                   std::size_t workspace_bytes, qsa_bf16* out, hipStream_t stream,
+                   std::int32_t gate_ld = kQsaQkvLd);
 
 // Validation variant: identical math, FP32 output (post-gate) with no final BF16 rounding. Used by
 // tests/test_qsa.cpp to compare against an FP64 CPU oracle at 1e-4 relative rms.
 void qsa_attention_f32(const QsaKvCache& cache, const qsa_bf16* q, const qsa_bf16* qkv,
                        const std::int32_t* positions, const std::int32_t* selected,
                        const std::int32_t* counts, std::int32_t tokens, void* workspace,
-                       std::size_t workspace_bytes, float* out, hipStream_t stream);
+                       std::size_t workspace_bytes, float* out, hipStream_t stream,
+                       std::int32_t gate_ld = kQsaQkvLd);
 
 }  // namespace qwr::kernels

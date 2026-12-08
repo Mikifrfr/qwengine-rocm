@@ -90,6 +90,38 @@ __device__ __forceinline__ float2 rope_rotate_pair(float first, float second, fl
                        __fmaf_rn(first, sine, __fmul_rn(second, cosine)));
 }
 
+// RMSNorm (eps 1e-6, FP32 effective multiplier) of one 256-wide row held as dims (lane + 32 r),
+// rounded to BF16, then NeoX RoPE of dims [0, 64): the pairs (i, i + 32) are (r = 0, r = 1) of the
+// same lane, so the rotation needs no shuffle.
+__device__ __forceinline__ void norm_rope_row_bf16(const hip_bfloat16* __restrict__ src,
+                                                   const float* __restrict__ weight,
+                                                   std::int32_t position,
+                                                   hip_bfloat16 (&out)[8], int lane) {
+    float values[8];
+    float mult[8];
+    float sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int dim = lane + kWarpSize * r;
+        values[r]     = bf16_to_float(src[dim]);
+        mult[r]       = weight[dim];
+        sum           = __fmaf_rn(values[r], values[r], sum);
+    }
+    sum             = warp_sum(sum);
+    const float inv = rsqrtf(sum / static_cast<float>(kQsaHeadDim) + kQsaNormEps);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        values[r] = bf16_to_float(float_to_bf16(__fmul_rn(__fmul_rn(values[r], inv), mult[r])));
+    }
+    float sine, cosine;
+    rope_sincos(position, lane, &sine, &cosine);
+    const float2 rotated = rope_rotate_pair(values[0], values[1], cosine, sine);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) out[r] = float_to_bf16(values[r]);
+    out[0] = float_to_bf16(rotated.x);
+    out[1] = float_to_bf16(rotated.y);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Optional fixed normalized Sylvester H256 (the K8V4/K8V8 rotation). Lane l carries dimensions
 // l + 32*r in values[r]; the transform is its own inverse (H H / 256 == I).

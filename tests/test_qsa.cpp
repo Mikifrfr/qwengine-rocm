@@ -6,6 +6,7 @@
 //   * the indexer reference accumulates in the same FP32 order as the kernel, so the selected
 //     index sets must match exactly (bit-for-bit scores);
 //   * the hot/cold comparison requires bit-identical outputs, not a tolerance.
+#include "kernels/dflash/dflash.h"
 #include "kernels/loop/loop_ops.h"
 #include "kernels/mtp/mtp.h"
 #include "kernels/qsa/qsa.h"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -32,6 +34,7 @@ using qwr::KvFormat;
 using qwr::KvPlan;
 using qwr::kernels::qsa_bf16;
 namespace qsa = qwr::kernels;
+namespace k   = qwr::kernels;
 
 int g_failures = 0;
 
@@ -1044,6 +1047,15 @@ void test_attention() {
                 "hot/cold: BF16 outputs are bit exact");
     }
 
+    // ---- sparse, single split (T > 16): exercises the prefill kernel at 2051 keys.
+    {
+        std::vector<std::int32_t> p(20);
+        for (int i = 0; i < 20; ++i) p[static_cast<std::size_t>(i)] = 4076 + i;
+        const AttentionCase test_case = make_case(rng, p, true);
+        run_attention_case(hot, kplane, vplane, test_case, "attention sparse T=20 prefill", true,
+                           nullptr, nullptr);
+    }
+
     // Page tier bookkeeping.
     require(hot.page_tier(0) == qwr::model::KvCache::PageTier::Hot, "hot cache: page 0 is hot");
     require(cold.page_tier(0) == qwr::model::KvCache::PageTier::Cold, "cold cache: page 0 is cold");
@@ -1282,6 +1294,173 @@ void test_loop() {
 }
 #endif  // QWR_TEST_LOOP_OPS
 
+// =============================================================================================
+// 8. Optional microbenchmark (QWR_QSA_BENCH=1): T=512 prefill-shaped attention plus the old vs new
+// staging path, event-timed on the same cache. Not part of the pass/fail contract.
+// =============================================================================================
+void bench_qsa() {
+    constexpr std::int32_t kTokens = 512;
+    const std::int32_t first_position = 2048;
+    Rng rng;
+
+    const std::int32_t appended = 4096;
+    std::vector<float> kf(static_cast<std::size_t>(appended) * 512);
+    std::vector<float> vf(kf.size());
+    rng.fill(kf);
+    rng.fill(vf);
+    const std::vector<qsa_bf16> kb = to_bf16(kf);
+    const std::vector<qsa_bf16> vb = to_bf16(vf);
+    std::vector<std::int32_t> append_positions(static_cast<std::size_t>(appended));
+    std::iota(append_positions.begin(), append_positions.end(), 0);
+
+    qwr::model::KvCacheOptions options;
+    options.format          = KvFormat::Q4_0;
+    options.capacity_tokens = static_cast<std::uint32_t>(appended);
+    options.layers          = 1;
+    options.cold_kv         = 0;
+    qwr::model::KvCache cache(options);
+
+    DevBuffer kb_dev(kb.size() * sizeof(qsa_bf16));
+    DevBuffer vb_dev(vb.size() * sizeof(qsa_bf16));
+    DevBuffer pos_dev(append_positions.size() * sizeof(std::int32_t));
+    kb_dev.upload(kb.data(), kb.size() * sizeof(qsa_bf16));
+    vb_dev.upload(vb.data(), vb.size() * sizeof(qsa_bf16));
+    pos_dev.upload(append_positions.data(), append_positions.size() * sizeof(std::int32_t));
+    Stream stream;
+    qsa::qsa_kv_append(cache.layer_view(0), kb_dev.as<qsa_bf16>(), vb_dev.as<qsa_bf16>(), 512,
+                       pos_dev.as<std::int32_t>(), appended, stream.stream);
+    stream.sync();
+
+    std::vector<std::int32_t> positions(kTokens);
+    std::vector<std::int32_t> selected(static_cast<std::size_t>(kTokens) * 512);
+    std::vector<std::int32_t> counts(kTokens, 512);
+    for (std::int32_t t = 0; t < kTokens; ++t) {
+        positions[static_cast<std::size_t>(t)] = first_position + t;
+        for (int i = 0; i < 512; ++i)
+            selected[static_cast<std::size_t>(t) * 512 + i] = i;  // 2048 selected keys + tail
+    }
+    std::vector<float> qf(static_cast<std::size_t>(kTokens) * 16 * 256);
+    rng.fill(qf);
+    const std::vector<qsa_bf16> q = to_bf16(qf);
+    std::vector<float> qkvf(static_cast<std::size_t>(kTokens) * 9216);
+    for (float& value : qkvf) value = bf16_value(bf16_bits(rng.uniform(-3.0f, 3.0f)));
+    const std::vector<qsa_bf16> qkv = to_bf16(qkvf);
+
+    DevBuffer q_dev(q.size() * sizeof(qsa_bf16));
+    DevBuffer qkv_dev(qkv.size() * sizeof(qsa_bf16));
+    DevBuffer attn_pos_dev(positions.size() * sizeof(std::int32_t));
+    DevBuffer sel_dev(selected.size() * sizeof(std::int32_t));
+    DevBuffer cnt_dev(counts.size() * sizeof(std::int32_t));
+    DevBuffer out_dev(q.size() * sizeof(qsa_bf16));
+    q_dev.upload(q.data(), q.size() * sizeof(qsa_bf16));
+    qkv_dev.upload(qkv.data(), qkv.size() * sizeof(qsa_bf16));
+    attn_pos_dev.upload(positions.data(), positions.size() * sizeof(std::int32_t));
+    sel_dev.upload(selected.data(), selected.size() * sizeof(std::int32_t));
+    cnt_dev.upload(counts.data(), counts.size() * sizeof(std::int32_t));
+
+    const auto timed = [&](const char* label, int iterations, auto&& run) {
+        run();  // warm
+        stream.sync();
+        hipEvent_t begin, end;
+        check_hip(hipEventCreate(&begin), "event");
+        check_hip(hipEventCreate(&end), "event");
+        check_hip(hipEventRecord(begin, stream.stream), "record");
+        for (int i = 0; i < iterations; ++i) run();
+        check_hip(hipEventRecord(end, stream.stream), "record");
+        check_hip(hipEventSynchronize(end), "sync");
+        float ms = 0.0f;
+        check_hip(hipEventElapsedTime(&ms, begin, end), "elapsed");
+        std::printf("  %-34s %8.3f ms\n", label, static_cast<double>(ms) / iterations);
+        (void)hipEventDestroy(begin);
+        (void)hipEventDestroy(end);
+    };
+
+    const std::size_t workspace_bytes = qsa::qsa_attention_workspace_bytes(16);
+    DevBuffer workspace(workspace_bytes);
+    std::vector<std::int32_t> dense_positions(kTokens);
+    std::iota(dense_positions.begin(), dense_positions.end(), 0);
+    DevBuffer dense_pos_dev(dense_positions.size() * sizeof(std::int32_t));
+    dense_pos_dev.upload(dense_positions.data(), dense_positions.size() * sizeof(std::int32_t));
+    // Warm the clocks on both kernels, then time them back-to-back in one process so the shared
+    // GPU's load affects both variants alike: the legacy kernel is reachable through
+    // QWR_QSA_LEGACY=1 (see attention.cu) and the new prefill kernel is the default.
+    const auto run_dense = [&] {
+        qsa::qsa_attention(cache.layer_view(0), q_dev.as<qsa_bf16>(), qkv_dev.as<qsa_bf16>(),
+                           dense_pos_dev.as<std::int32_t>(), sel_dev.as<std::int32_t>(),
+                           cnt_dev.as<std::int32_t>(), kTokens, workspace.p, workspace_bytes,
+                           out_dev.as<qsa_bf16>(), stream.stream);
+    };
+    const auto run_sparse = [&] {
+        qsa::qsa_attention(cache.layer_view(0), q_dev.as<qsa_bf16>(), qkv_dev.as<qsa_bf16>(),
+                           attn_pos_dev.as<std::int32_t>(), sel_dev.as<std::int32_t>(),
+                           cnt_dev.as<std::int32_t>(), kTokens, workspace.p, workspace_bytes,
+                           out_dev.as<qsa_bf16>(), stream.stream);
+    };
+    (void)_putenv_s("QWR_QSA_LEGACY", "1");
+    run_dense();
+    run_sparse();
+    (void)_putenv_s("QWR_QSA_LEGACY", "");
+    run_dense();
+    run_sparse();
+    stream.sync();
+    (void)_putenv_s("QWR_QSA_LEGACY", "1");
+    timed("attention T=512 dense old kernel", 10, run_dense);
+    timed("attention T=512 sparse old kernel", 10, run_sparse);
+    (void)_putenv_s("QWR_QSA_LEGACY", "");
+    timed("attention T=512 dense new kernel", 10, run_dense);
+    timed("attention T=512 sparse new kernel", 10, run_sparse);
+    (void)_putenv_s("QWR_QSA_LEGACY", "1");
+    timed("attention T=512 dense old kernel (warm)", 10, run_dense);
+    timed("attention T=512 sparse old kernel (warm)", 10, run_sparse);
+    (void)_putenv_s("QWR_QSA_LEGACY", "");
+
+    // Staging: packed qkv + norm/rope/append (old) vs the split-input fused kernel (new).
+    std::vector<float> qstagef(static_cast<std::size_t>(kTokens) * 8192);
+    std::vector<float> krawf(static_cast<std::size_t>(kTokens) * 512);
+    std::vector<float> vrawf(static_cast<std::size_t>(kTokens) * 512);
+    rng.fill(qstagef);
+    rng.fill(krawf);
+    rng.fill(vrawf);
+    const std::vector<qsa_bf16> qstage = to_bf16(qstagef);
+    const std::vector<qsa_bf16> kraw = to_bf16(krawf);
+    const std::vector<qsa_bf16> vraw = to_bf16(vrawf);
+    std::vector<float> q_norm(256), k_norm(256);
+    rng.fill(q_norm, 0.5f, 1.5f);
+    rng.fill(k_norm, 0.5f, 1.5f);
+
+    DevBuffer qs_dev(qstage.size() * sizeof(qsa_bf16));
+    DevBuffer kr_dev(kraw.size() * sizeof(qsa_bf16));
+    DevBuffer vr_dev(vraw.size() * sizeof(qsa_bf16));
+    DevBuffer qn_dev(q_norm.size() * sizeof(float));
+    DevBuffer kn_dev(k_norm.size() * sizeof(float));
+    DevBuffer packed_dev(static_cast<std::size_t>(kTokens) * 9216 * sizeof(qsa_bf16));
+    DevBuffer qout_dev(static_cast<std::size_t>(kTokens) * 16 * 256 * sizeof(qsa_bf16));
+    DevBuffer kout_dev(static_cast<std::size_t>(kTokens) * 2 * 256 * sizeof(qsa_bf16));
+    qs_dev.upload(qstage.data(), qstage.size() * sizeof(qsa_bf16));
+    kr_dev.upload(kraw.data(), kraw.size() * sizeof(qsa_bf16));
+    vr_dev.upload(vraw.data(), vraw.size() * sizeof(qsa_bf16));
+    qn_dev.upload(q_norm.data(), q_norm.size() * sizeof(float));
+    kn_dev.upload(k_norm.data(), k_norm.size() * sizeof(float));
+
+    timed("stage old: pack + rope/append", 10, [&] {
+        k::dflash_pack_qkv(qs_dev.as<qsa_bf16>(), kr_dev.as<qsa_bf16>(), vr_dev.as<qsa_bf16>(),
+                           packed_dev.as<qsa_bf16>(), kTokens, stream.stream);
+        qsa::qsa_qk_norm_rope_kv_append(cache.layer_view(0), packed_dev.as<qsa_bf16>(),
+                                        qn_dev.as<float>(), kn_dev.as<float>(),
+                                        attn_pos_dev.as<std::int32_t>(), kTokens,
+                                        qout_dev.as<qsa_bf16>(), kout_dev.as<qsa_bf16>(),
+                                        stream.stream);
+    });
+    timed("stage new: split fused", 10, [&] {
+        qsa::qsa_qk_norm_rope_kv_append_split(
+            cache.layer_view(0), qs_dev.as<qsa_bf16>(), 8192, kr_dev.as<qsa_bf16>(), 512,
+            vr_dev.as<qsa_bf16>(), 512, qn_dev.as<float>(), kn_dev.as<float>(),
+            attn_pos_dev.as<std::int32_t>(), kTokens, qout_dev.as<qsa_bf16>(),
+            kout_dev.as<qsa_bf16>(), stream.stream);
+    });
+    stream.sync();
+}
+
 }  // namespace
 
 int main() {
@@ -1303,6 +1482,7 @@ int main() {
 #if QWR_TEST_LOOP_OPS
         test_loop();
 #endif
+        if (std::getenv("QWR_QSA_BENCH") != nullptr) bench_qsa();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: exception: " << error.what() << '\n';
         return 1;
