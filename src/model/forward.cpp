@@ -578,13 +578,17 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
     mark(2);
     exl3_linear(w.v, ws.mix_bf16, T, k::linear_store_bf16(ws.attn), s);
     mark(3);
-    k::dflash_pack_qkv(ws.q_stage, ws.k, ws.attn, ws.qkv, T, s);
     // HF/EXL3 stores the indexer as [4*128 query | 1*128 key], which is exactly ws.idx's layout.
     exl3_linear(w.idx_qk, ws.mix_bf16, T, k::linear_store_bf16(ws.idx), s);
     mark(4);
 
-    k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T,
-                                  ws.q, ws.k, s);
+    // One pass over the three projection outputs: norm+RoPE the query, norm+RoPE+Q4_0 the keys,
+    // Q4_0 the values straight into the paged cache. No packed qkv buffer is materialized; the
+    // attention gate is read from ws.q_stage (ld 8192) instead.
+    k::qsa_qk_norm_rope_kv_append_split(
+        st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
+        ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
+        io.positions, T, ws.q, ws.k, s);
     mark(5);
     k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
                        st.block_keys, ws.q_idx, s);
@@ -592,15 +596,15 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
     k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
                           ws.score_ws_bytes, ws.selected, ws.counts, s);
     mark(7);
-    k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
-                     ws.attn_ws_bytes, ws.attn, s);
+    k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
+                     ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows);
     mark(8);
     exl3_linear(w.o, ws.attn, T, k::linear_gr_write(ws.X, ws.inj), s);
     if (prof && io.pass == Pass::Prefill) {
         (void)hipStreamSynchronize(s);
         float t[8];
         for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
-        std::printf("[qsa] T=%d q=%.2f k=%.2f v=%.2f pack=%.2f rope=%.2f prep=%.2f topk=%.2f "
+        std::printf("[qsa] T=%d q=%.2f k=%.2f v=%.2f idx=%.2f rope=%.2f prep=%.2f topk=%.2f "
                     "attn=%.2f ms\n",
                     T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
     }

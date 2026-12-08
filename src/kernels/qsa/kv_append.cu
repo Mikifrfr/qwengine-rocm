@@ -128,6 +128,88 @@ __device__ __forceinline__ void append_bf16(const hip_bfloat16* __restrict__ k,
 }
 
 template <bool Hadamard>
+__device__ __forceinline__ void append_value_row(const hip_bfloat16 (&values)[8],
+                                                 unsigned char* __restrict__ dst,
+                                                 unsigned char* scratch, int lane,
+                                                 bool quantized) {
+    if (!quantized) {  // BF16 plane: plain copy of the (normed) row
+        int4 packed;
+        __builtin_memcpy(&packed, values + lane * 8, sizeof(packed));
+        __builtin_memcpy(dst + lane * 16, &packed, sizeof(packed));
+        return;
+    }
+    float wide[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) wide[r] = bf16_to_float(values[r]);
+    quantize_q4_0_row<Hadamard>(wide, lane, scratch);
+    __syncwarp();
+    if (lane < kQ4_0HeadBytes / 16) {
+        int4 packed;
+        __builtin_memcpy(&packed, scratch + lane * 16, sizeof(packed));
+        __builtin_memcpy(dst + lane * 16, &packed, sizeof(packed));
+    }
+}
+
+// Fused Q/K RMSNorm + RoPE + paged KV append straight from the three projection outputs: one
+// workgroup per token, one wave per head row (16 query rows, then 2 K rows, 2 V rows). The packed
+// qkv buffer never exists, so the layer reads 8192 + 512 + 512 bf16 per token once and writes only
+// the normed query, the paged K/V planes and (optionally) the normed key.
+constexpr int kFusedRows = kQsaHeads + 2 * kQsaKvHeads;  // 20
+
+template <bool Hadamard>
+__global__ __launch_bounds__(kWarps * 32) void qsa_norm_rope_append_split_kernel(
+    const hip_bfloat16* __restrict__ q, std::int32_t q_ld, const hip_bfloat16* __restrict__ k,
+    std::int32_t k_ld, const hip_bfloat16* __restrict__ v, std::int32_t v_ld,
+    const float* __restrict__ q_weight, const float* __restrict__ k_weight,
+    const std::int32_t* __restrict__ positions, QsaKvCache cache, hip_bfloat16* __restrict__ q_out,
+    hip_bfloat16* __restrict__ k_out, std::int32_t tokens, bool quantized) {
+    __shared__ __align__(16) unsigned char scratch[kWarps * kQ4_0HeadBytes];
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int token = static_cast<int>(blockIdx.x);
+    if (token >= tokens) return;
+    const std::int32_t position = positions[token];
+
+    for (int row = warp; row < kFusedRows; row += kWarps) {
+        hip_bfloat16 out[8];
+        if (row < kQsaHeads) {  // query: norm + RoPE, gate column is copied later by attention
+            const hip_bfloat16* src = q + static_cast<std::int64_t>(token) * q_ld +
+                                      row * 2 * kQsaHeadDim;
+            norm_rope_row_bf16(src, q_weight, position, out, lane);
+            hip_bfloat16* dst =
+                q_out + (static_cast<std::int64_t>(token) * kQsaHeads + row) * kQsaHeadDim;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) dst[lane + kWarpSize * r] = out[r];
+        } else if (row < kQsaHeads + kQsaKvHeads) {  // key: norm + RoPE, then the K plane
+            const int kv_head       = row - kQsaHeads;
+            const hip_bfloat16* src = k + static_cast<std::int64_t>(token) * k_ld +
+                                      kv_head * kQsaHeadDim;
+            norm_rope_row_bf16(src, k_weight, position, out, lane);
+            if (k_out != nullptr) {
+                hip_bfloat16* dst = k_out +
+                                    (static_cast<std::int64_t>(token) * kQsaKvHeads + kv_head) *
+                                        kQsaHeadDim;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) dst[lane + kWarpSize * r] = out[r];
+            }
+            append_value_row<Hadamard>(
+                out, const_cast<unsigned char*>(kv_row(cache, kv_head, position, false)),
+                scratch + warp * kQ4_0HeadBytes, lane, quantized);
+        } else {  // value: no norm, straight into the V plane
+            const int kv_head       = row - kQsaHeads - kQsaKvHeads;
+            const hip_bfloat16* src = v + static_cast<std::int64_t>(token) * v_ld +
+                                      kv_head * kQsaHeadDim;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) out[r] = src[lane + kWarpSize * r];
+            append_value_row<Hadamard>(
+                out, const_cast<unsigned char*>(kv_row(cache, kv_head, position, true)),
+                scratch + warp * kQ4_0HeadBytes, lane, quantized);
+        }
+        __syncwarp();
+    }
+}
+
+template <bool Hadamard>
 __global__ __launch_bounds__(kWarps * 32) void qsa_kv_append_q4_0_kernel(
     const hip_bfloat16* __restrict__ k, const hip_bfloat16* __restrict__ v, std::int64_t v_ld,
     const std::int32_t* __restrict__ positions, QsaKvCache cache, std::int32_t tokens) {
@@ -180,6 +262,32 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const hip_bfloat16* qkv
     // fused it for K8V8, where K never materialized).
     qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream);
     qsa_kv_append(cache, k_scratch, qkv + kQsaValueCol, kQsaQkvLd, positions, tokens, stream);
+}
+
+void qsa_qk_norm_rope_kv_append_split(const QsaKvCache& cache, const hip_bfloat16* q,
+                                      std::int32_t q_ld, const hip_bfloat16* k, std::int32_t k_ld,
+                                      const hip_bfloat16* v, std::int32_t v_ld,
+                                      const float* q_norm, const float* k_norm,
+                                      const std::int32_t* positions, std::int32_t tokens,
+                                      hip_bfloat16* q_out, hip_bfloat16* k_out,
+                                      hipStream_t stream) {
+    if (tokens <= 0) return;
+    const bool quantized = cache.format == KvFormat::Q4_0;
+    if (!quantized && cache.format != KvFormat::BF16) {
+        throw std::invalid_argument(
+            "qsa_qk_norm_rope_kv_append_split: the ROCm QSA path supports Q4_0 and BF16 only");
+    }
+    const dim3 grid(static_cast<unsigned>(tokens));
+    const dim3 block(kWarps * 32);
+    if (cache.hadamard && quantized) {
+        qsa_norm_rope_append_split_kernel<true><<<grid, block, 0, stream>>>(
+            q, q_ld, k, k_ld, v, v_ld, q_norm, k_norm, positions, cache, q_out, k_out, tokens,
+            quantized);
+    } else {
+        qsa_norm_rope_append_split_kernel<false><<<grid, block, 0, stream>>>(
+            q, q_ld, k, k_ld, v, v_ld, q_norm, k_norm, positions, cache, q_out, k_out, tokens,
+            quantized);
+    }
 }
 
 }  // namespace qwr::kernels

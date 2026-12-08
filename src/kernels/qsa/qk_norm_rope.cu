@@ -24,30 +24,8 @@ __device__ __forceinline__ void norm_rope_row(const hip_bfloat16* __restrict__ s
                                               const float* __restrict__ weight,
                                               std::int32_t position, hip_bfloat16* __restrict__ dst,
                                               int lane) {
-    float values[kElemsPerLane];
-    float mult[kElemsPerLane];
-    float sum = 0.0f;
-#pragma unroll
-    for (int r = 0; r < kElemsPerLane; ++r) {
-        const int dim = lane + kWarpSize * r;
-        values[r]     = bf16_to_float(src[dim]);
-        mult[r]       = weight[dim];
-        sum           = __fmaf_rn(values[r], values[r], sum);
-    }
-    sum             = warp_sum(sum);
-    const float inv = rsqrtf(sum / static_cast<float>(kQsaHeadDim) + kQsaNormEps);
-#pragma unroll
-    for (int r = 0; r < kElemsPerLane; ++r) {
-        values[r] = bf16_to_float(float_to_bf16(__fmul_rn(__fmul_rn(values[r], inv), mult[r])));
-    }
-    float sine, cosine;
-    rope_sincos(position, lane, &sine, &cosine);
-    const float2 rotated = rope_rotate_pair(values[0], values[1], cosine, sine);
     hip_bfloat16 out[kElemsPerLane];
-#pragma unroll
-    for (int r = 0; r < kElemsPerLane; ++r) out[r] = float_to_bf16(values[r]);
-    out[0] = float_to_bf16(rotated.x);
-    out[1] = float_to_bf16(rotated.y);
+    norm_rope_row_bf16(src, weight, position, out, lane);
 #pragma unroll
     for (int r = 0; r < kElemsPerLane; ++r) dst[lane + kWarpSize * r] = out[r];
 }
