@@ -326,7 +326,14 @@ public:
     EmbeddingTable& embedding() noexcept { return embedding_; }
     [[nodiscard]] const Exl3ModelMeta& meta() const noexcept { return meta_; }
     [[nodiscard]] const Exl3LoadStats& stats() const noexcept { return stats_; }
-    [[nodiscard]] std::uint64_t arena_bytes() const noexcept { return arena_.bytes; }
+    [[nodiscard]] std::uint64_t arena_bytes() const noexcept {
+        return arena_.bytes + cold_arena_.bytes;
+    }
+    // Placement groups: the dense (always-read) set is the first allocation, the sparse expert
+    // slab and the embedding table are the second one (last allocated, so a demoted tail lands on
+    // reads that are mostly cold).
+    [[nodiscard]] std::uint64_t dense_arena_bytes() const noexcept { return arena_.bytes; }
+    [[nodiscard]] std::uint64_t cold_arena_bytes() const noexcept { return cold_arena_.bytes; }
     [[nodiscard]] void* arena_base() const noexcept { return arena_.p; }
 
 private:
@@ -337,7 +344,8 @@ private:
     Exl3PleWeights ple_;
     Exl3Weight lm_head_;
     EmbeddingTable embedding_;
-    DeviceBuffer arena_;
+    DeviceBuffer arena_;       // dense group, allocated first
+    DeviceBuffer cold_arena_;  // sparse experts + embedding, allocated last
     Exl3LoadStats stats_;
 };
 
