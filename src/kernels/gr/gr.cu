@@ -100,7 +100,8 @@ bool aligned(const void* pointer, std::uintptr_t alignment) {
 __device__ __forceinline__ void norm_streams(const float* __restrict__ xt,
                                              const float* __restrict__ hc_norm,
                                              float* __restrict__ dst,
-                                             GrQ8Block* __restrict__ stage, float* s_red, int tid) {
+                                             GrQ8Block* __restrict__ stage, float* s_red, int tid,
+                                             hip_bfloat16* __restrict__ dst_bf16 = nullptr) {
     const int half     = tid & 15;   // 16 lanes share one 32-value block, two values each
     const int blk_free = tid >> 4;   // block index inside one stream (0..63)
 #pragma unroll
@@ -115,6 +116,10 @@ __device__ __forceinline__ void norm_streams(const float* __restrict__ xt,
         if (dst != nullptr) {   // only the owning row group writes the FP32 `xn`
             dst[s * kHidden + d0]     = n0;
             dst[s * kHidden + d0 + 1] = n1;
+            if (dst_bf16 != nullptr) {
+                dst_bf16[s * kHidden + d0]     = hip_bfloat16(n0);
+                dst_bf16[s * kHidden + d0 + 1] = hip_bfloat16(n1);
+            }
         }
         if (stage == nullptr) continue;
 
@@ -201,12 +206,13 @@ __device__ __forceinline__ float reduce_row_16(float acc) {
 // ---------------------------------------------------------------------------------------------
 static __global__ void __launch_bounds__(kGrThreads)
     gr_norm_kernel(const float* __restrict__ x, const float* __restrict__ hc_norm,
-                   float* __restrict__ xn) {
+                   float* __restrict__ xn, hip_bfloat16* __restrict__ xn_bf16) {
     __shared__ float s_red[kGrWaves];
     const int tid = static_cast<int>(threadIdx.x);
     const int t   = static_cast<int>(blockIdx.x);
     norm_streams(x + static_cast<std::int64_t>(t) * kWidth, hc_norm,
-                 xn + static_cast<std::int64_t>(t) * kWidth, nullptr, s_red, tid);
+                 xn + static_cast<std::int64_t>(t) * kWidth, nullptr, s_red, tid,
+                 xn_bf16 ? xn_bf16 + static_cast<std::int64_t>(t) * kWidth : nullptr);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -393,12 +399,17 @@ static __global__ void __launch_bounds__(kPostThreads)
 // ---------------------------------------------------------------------------------------------
 static __global__ void __launch_bounds__(256)
     gr_split_exl3_kernel(const float* __restrict__ down_raw, const float* __restrict__ inject_raw,
-                         float* __restrict__ lo, float* __restrict__ inj) {
+                         float* __restrict__ lo, float* __restrict__ inj,
+                         hip_bfloat16* __restrict__ lo_bf16) {
     const int t = static_cast<int>(blockIdx.x);
     const int r = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
     if (r < kLowRank) {
         const float v = down_raw[static_cast<std::int64_t>(t) * kLowRank + r] * 0.25f;
-        lo[static_cast<std::int64_t>(t) * kLowRank + r] = v / (1.0f + __expf(-v));
+        const float y = v / (1.0f + __expf(-v));
+        lo[static_cast<std::int64_t>(t) * kLowRank + r] = y;
+        if (lo_bf16 != nullptr) {
+            lo_bf16[static_cast<std::int64_t>(t) * kLowRank + r] = hip_bfloat16(y);
+        }
     }
     if (r < kInjectRows && inject_raw != nullptr && inj != nullptr) {
         const float v = inject_raw[static_cast<std::int64_t>(t) * kInjectRows + r] * 0.25f;
@@ -470,13 +481,13 @@ void gr_gate_f32(const float* w, const hip_bfloat16* x, std::int32_t tokens, flo
 }
 
 void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm, float* Xn,
-             hipStream_t stream) {
+             hipStream_t stream, hip_bfloat16* Xn_bf16) {
     constexpr const char* kOp = "gr_norm";
     require(tokens >= 1, kOp, "tokens must be positive");
     require(X != nullptr && hc_norm != nullptr && Xn != nullptr, kOp, "null pointer");
     require(aligned(X, 16) && aligned(hc_norm, 16) && aligned(Xn, 16), kOp,
             "pointers must be 16-byte aligned");
-    gr_norm_kernel<<<tokens, kGrThreads, 0, stream>>>(X, hc_norm, Xn);
+    gr_norm_kernel<<<tokens, kGrThreads, 0, stream>>>(X, hc_norm, Xn, Xn_bf16);
     QWR_HIP_CHECK(hipGetLastError());
 }
 
@@ -544,13 +555,13 @@ void gr_post(const float* block_out, const float* residual, const float* inject,
 }
 
 void gr_split_exl3(const float* down_raw, const float* inject_raw, std::int32_t tokens, float* lo,
-                   float* inj, hipStream_t stream) {
+                   float* inj, hipStream_t stream, hip_bfloat16* lo_bf16) {
     constexpr const char* kOp = "gr_split_exl3";
     require(tokens >= 1 && tokens <= 512, kOp, "tokens must be in [1, 512]");
     require(down_raw != nullptr && lo != nullptr, kOp, "null pointer");
     require(inject_raw == nullptr || inj != nullptr, kOp, "inject output is required");
     const dim3 grid(static_cast<unsigned>(tokens), 1);
-    gr_split_exl3_kernel<<<grid, 256, 0, stream>>>(down_raw, inject_raw, lo, inj);
+    gr_split_exl3_kernel<<<grid, 256, 0, stream>>>(down_raw, inject_raw, lo, inj, lo_bf16);
     QWR_HIP_CHECK(hipGetLastError());
 }
 

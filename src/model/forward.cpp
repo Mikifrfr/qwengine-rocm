@@ -146,8 +146,7 @@ void Forward::gr_read(const GrWeights& w, const float* X, std::int32_t T, Bf16* 
                         /*row_groups=*/4, ws.Xn, ws.lo, ws.inj, s);
         k::gr_up_mix(w.up.data, ws.lo, ws.Xn, ws.mix, T, s);
     } else {
-        k::gr_norm(X, T, w.hc_norm.data, ws.Xn, s);
-        k::dflash_f32_to_bf16(ws.Xn, ws.Xn_bf16, T * dims::kStreamHidden, s);
+        k::gr_norm(X, T, w.hc_norm.data, ws.Xn, s, ws.Xn_bf16);
         linear(w.down_inject, ws.Xn_bf16, T, k::linear_store_f32(ws.gr_down), s);
         k::dflash_gr_split(ws.gr_down, T, dims::kGrDownInjectRows, ws.lo, ws.inj, s);
         k::dflash_f32_to_bf16(ws.lo, ws.lo_bf16, T * dims::kGrLowRankPadded, s);
@@ -176,8 +175,7 @@ void Forward::final_mixer(const MixerWeights& w, const float* X, std::int32_t ro
                         /*row_groups=*/1, ws.Xn, ws.lo, nullptr, s);
         k::gr_up_mix(w.up.data, ws.lo, ws.Xn, ws.mix, rows, s);
     } else {
-        k::gr_norm(X, rows, w.hc_norm.data, ws.Xn, s);
-        k::dflash_f32_to_bf16(ws.Xn, ws.Xn_bf16, rows * dims::kStreamHidden, s);
+        k::gr_norm(X, rows, w.hc_norm.data, ws.Xn, s, ws.Xn_bf16);
         linear(w.down, ws.Xn_bf16, rows, k::linear_store_f32(ws.gr_down), s);
         k::dflash_gr_split(ws.gr_down, rows, dims::kGrLowRankPadded, ws.lo, nullptr, s);
         k::dflash_f32_to_bf16(ws.lo, ws.lo_bf16, rows * dims::kGrLowRankPadded, s);
@@ -232,12 +230,10 @@ void Forward::final_mixer_auto(const float* X, std::int32_t rows, Bf16* mix_out,
 void Forward::exl3_final_mixer(const Exl3MixerWeights& w, const float* X, std::int32_t rows,
                                Bf16* mix_out, hipStream_t s) {
     Workspace& ws = *ctx_.ws;
-    k::gr_norm(X, rows, w.hc_norm.data, ws.Xn, s);
-    k::dflash_f32_to_bf16(ws.Xn, ws.Xn_bf16, rows * dims::kStreamHidden, s);
+    k::gr_norm(X, rows, w.hc_norm.data, ws.Xn, s, ws.Xn_bf16);
     linear(bf16_weight(w.down, dims::kGrLowRank, dims::kStreamHidden), ws.Xn_bf16, rows,
            k::linear_store_f32(ws.exl3_lo), s);
-    k::gr_split_exl3(ws.exl3_lo, nullptr, rows, ws.exl3_lo, nullptr, s);
-    k::dflash_f32_to_bf16(ws.exl3_lo, ws.exl3_lo_bf16, rows * dims::kGrLowRank, s);
+    k::gr_split_exl3(ws.exl3_lo, nullptr, rows, ws.exl3_lo, nullptr, s, ws.exl3_lo_bf16);
     linear(bf16_weight(w.up, dims::kStreamHidden, dims::kGrLowRank), ws.exl3_lo_bf16, rows,
            k::linear_store_f32(ws.gr_up), s);
     k::dflash_gr_mix(ws.gr_up, rows, ws.Xn, ws.mix, dims::kHidden, s);
@@ -264,9 +260,8 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
     }
     auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
     mark(0);
-    k::gr_norm(X, T, w.hc_norm.data, ws.Xn, s);
+    k::gr_norm(X, T, w.hc_norm.data, ws.Xn, s, ws.Xn_bf16);
     mark(1);
-    k::dflash_f32_to_bf16(ws.Xn, ws.Xn_bf16, T * dims::kStreamHidden, s);
     mark(2);
     exl3_linear(w.down, ws.Xn_bf16, T, k::linear_store_f32(ws.exl3_lo), s);
     mark(3);
@@ -280,9 +275,8 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
               false, s);
     debug_rms("exl3.injrawN", ws.exl3_inject + std::size_t(row) * dims::kStreams, dims::kStreams,
               false, s);
-    k::gr_split_exl3(ws.exl3_lo, ws.exl3_inject, T, ws.exl3_lo, ws.inj, s);
+    k::gr_split_exl3(ws.exl3_lo, ws.exl3_inject, T, ws.exl3_lo, ws.inj, s, ws.exl3_lo_bf16);
     mark(5);
-    k::dflash_f32_to_bf16(ws.exl3_lo, ws.exl3_lo_bf16, T * dims::kGrLowRank, s);
     mark(6);
     exl3_linear(w.up, ws.exl3_lo_bf16, T, k::linear_store_f32(ws.gr_up), s);
     mark(7);
@@ -699,7 +693,16 @@ void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool c
         for (auto& e : ev_profile) (void)hipEventCreate(&e);
         ev_ready = true;
     }
-    const bool ev_on = kEvProfile && io.pass == Pass::Prefill && l < 42;
+    static const bool kEvDec = std::getenv("QWR_PROFILE_EV_DEC") != nullptr;
+    const bool ev_allowed =
+        kEvProfile && (io.pass == Pass::Prefill || (kEvDec && io.pass == Pass::Decode));
+    bool capturing        = false;
+    if (ev_allowed && l == 0) {
+        hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+        (void)hipStreamIsCapturing(s, &cs);
+        capturing = cs != hipStreamCaptureStatusNone;
+    }
+    const bool ev_on = ev_allowed && !capturing && l < 42;
     const int evb    = l * 6;
     auto ev_rec     = [&](int i) {
         if (ev_on) (void)hipEventRecord(ev_profile[evb + i], s);

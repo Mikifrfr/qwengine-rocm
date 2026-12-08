@@ -36,9 +36,11 @@
 
 namespace qwr::kernels {
 
-// hc_norm F32 [8192] (1 + w), X F32 [T][4][2048]; Xn F32 [T][8192].
+// hc_norm F32 [8192] (1 + w), X F32 [T][4][2048]; Xn F32 [T][8192]. When Xn_bf16 is non-null the
+// same normalized values are written there too, which removes a separate F32->BF16 pass per GR
+// read (the dense linear consumes BF16).
 void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm, float* Xn,
-             hipStream_t stream);
+             hipStream_t stream, hip_bfloat16* Xn_bf16 = nullptr);
 
 // Fused norm + 260-row (or 256-row) Q4_K down GEMV with the split silu/sigmoid epilogue.
 // down_inject_q4k is the GGUF Q4_K matrix [down_rows][8192] (row-major, 4608 B per row).
@@ -70,7 +72,7 @@ void gr_gate_f32(const float* w, const hip_bfloat16* x, std::int32_t tokens, flo
 //   inj[t][s] = 2 * sigmoid(inject_raw[t][s] / 4)
 // `inject_raw` may be null for the 256-row final mixer.
 void gr_split_exl3(const float* down_raw, const float* inject_raw, std::int32_t tokens, float* lo,
-                   float* inj, hipStream_t stream);
+                   float* inj, hipStream_t stream, hip_bfloat16* lo_bf16 = nullptr);
 
 // Upper bound on the token width the decode/verify kernels are launched with.
 inline constexpr std::int32_t kGrMaxTokens = 16;
