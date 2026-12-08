@@ -120,6 +120,29 @@ void exl3_linear(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
                  const LinearEpilogueParams& epilogue, void* workspace, std::size_t workspace_bytes,
                  hipStream_t stream);
 
+// ----------------------------------------------------------------------------- staged decode (T<=8)
+// The T <= 8 dense path is rot_rows -> gemv -> out_had. These helpers expose the two stages that
+// remain once the caller fuses the input rotate (writing `xr` itself) and the output transform
+// (consuming `part`) into neighbouring kernels. Calling exl3_dense_gemv on an `xr` produced by the
+// same math as rot_rows, then folding `part` the way out_had does, is bit-identical to
+// exl3_linear(): same kernels, same per-shape slice geometry (gemv_kt_per_slice / gemv_slices),
+// same reduction order.
+[[nodiscard]] std::size_t exl3_dense_xr_bytes(const Exl3Weight& w, std::int32_t tokens);
+[[nodiscard]] std::size_t exl3_dense_part_bytes(const Exl3Weight& w, std::int32_t tokens);
+[[nodiscard]] std::int32_t exl3_dense_slices(const Exl3Weight& w);
+
+// `xr` is the f16 rotated input ([tokens][k], row-major: the GEMV path pads to `tokens`) and `part`
+// the [slices][tokens][n] FP32 partials scratch (exl3_dense_part_bytes). The launch configuration
+// matches the GEMV branch of exl3_linear exactly, so `part` is bit-identical to what it produces
+// internally.
+void exl3_dense_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight& w,
+                     float* part, hipStream_t stream);
+
+// Fold `part` into the epilogue exactly as out_had_kernel does:
+// out = epilogue(H128(sum_slices part[s]) * svh), one wave per (token, 128-column chunk).
+void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight& w,
+                        const LinearEpilogueParams& epilogue, hipStream_t stream);
+
 // -------------------------------------------------------------------------------------------- MoE
 // Slot layout follows kernels/moe/moe.h: slot s = t * top_k + k, experts[idx[s]], weight wts[s].
 struct Exl3MoeWorkspace {
