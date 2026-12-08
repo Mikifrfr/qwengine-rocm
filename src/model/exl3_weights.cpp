@@ -10,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -20,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -265,14 +268,26 @@ Transform make_trellis_permute(const io::StTensorInfo* info, std::int32_t kb, st
 // ---------------------------------------------------------------------------------------------
 struct Upload {
     const io::StTensorInfo* info = nullptr;
-    std::uint64_t dst            = 0;
+    std::uint64_t off            = 0;        // offset inside `dst`'s region (arena map order)
+    std::uint8_t* dst            = nullptr;  // resolved device pointer (null in the planning pass)
     std::uint64_t out_bytes      = 0;
-    Transform transform;  // empty => raw copy of info->bytes
+    bool cold                    = false;    // sparse-expert / embedding region
+    Transform transform;                     // empty => raw copy of info->bytes
 };
 
+// One aligned arena in two placement groups:
+//   * dense (front): every tensor a decode token reads, ~1.7 GiB, allocated first;
+//   * cold (back): the 10.9 GiB sparse expert slabs and the 1 GiB embedding table, allocated last.
+// Offsets live in one global space whose cold region starts at `cold_bias` (= the dense size from
+// the planning pass), so `ptr()` resolves either group from the recorded offset alone.
+// This exists because the WDDM driver demotes the *tail* of the last big allocation to shared
+// system memory when the VRAM budget is tight (see README): the tail must be the sparse slab, not
+// the always-read dense set. Tensor contents and sizes are unchanged; only the offsets move.
 class Binder {
 public:
-    Binder(const io::SafetensorsSet& set, std::uint8_t* base) : set_(set), base_(base) {}
+    Binder(const io::SafetensorsSet& set, std::uint8_t* base, std::uint8_t* cold_base = nullptr,
+           std::uint64_t cold_bias = 0)
+        : set_(set), base_(base), cold_base_(cold_base), cold_bias_(cold_bias) {}
 
     [[nodiscard]] const io::StTensorInfo& get(std::string_view name) const {
         const io::StTensorInfo* t = set_.find(name);
@@ -280,40 +295,51 @@ public:
         return *t;
     }
 
-    [[nodiscard]] std::uint64_t total() const noexcept { return cursor_; }
+    [[nodiscard]] std::uint64_t total() const noexcept { return dense_cursor_ + cold_cursor_; }
+    [[nodiscard]] std::uint64_t dense_bytes() const noexcept { return dense_cursor_; }
+    [[nodiscard]] std::uint64_t cold_bytes() const noexcept { return cold_cursor_; }
+    [[nodiscard]] std::uint64_t cold_bias() const noexcept { return cold_bias_; }
     [[nodiscard]] bool assign() const noexcept { return base_ != nullptr; }
     [[nodiscard]] const std::vector<Upload>& uploads() const noexcept { return uploads_; }
     [[nodiscard]] std::uint32_t upload_count() const noexcept { return upload_count_; }
 
     [[nodiscard]] void* ptr(std::uint64_t offset) const noexcept {
+        if (base_ == nullptr && cold_base_ == nullptr) return nullptr;
+        if (cold_base_ != nullptr && offset >= cold_bias_) {
+            return cold_base_ + (offset - cold_bias_);
+        }
         return base_ == nullptr ? nullptr : base_ + offset;
     }
 
     [[nodiscard]] std::uint64_t reserve(std::uint64_t bytes) {
-        cursor_ = (cursor_ + (kAlign - 1)) & ~static_cast<std::uint64_t>(kAlign - 1);
-        const std::uint64_t at = cursor_;
-        cursor_ = checked_add(cursor_, bytes, "arena");
+        dense_cursor_ = (dense_cursor_ + (kAlign - 1)) & ~static_cast<std::uint64_t>(kAlign - 1);
+        const std::uint64_t at = dense_cursor_;
+        dense_cursor_ = checked_add(dense_cursor_, bytes, "arena");
         return at;
     }
 
-    [[nodiscard]] std::uint64_t direct(const io::StTensorInfo& info) {
-        const std::uint64_t at = reserve(info.bytes);
-        ++upload_count_;
-        if (assign()) uploads_.push_back({&info, at, info.bytes, {}});
+    [[nodiscard]] std::uint64_t reserve_cold(std::uint64_t bytes) {
+        cold_cursor_ = (cold_cursor_ + (kAlign - 1)) & ~static_cast<std::uint64_t>(kAlign - 1);
+        const std::uint64_t at = cold_bias_ + cold_cursor_;
+        cold_cursor_ = checked_add(cold_cursor_, bytes, "cold arena");
+        return at;
+    }
+
+    [[nodiscard]] std::uint64_t direct(const io::StTensorInfo& info, bool cold = false) {
+        const std::uint64_t at = cold ? reserve_cold(info.bytes) : reserve(info.bytes);
+        record(info, at, info.bytes, cold, {});
         return at;
     }
 
     [[nodiscard]] std::uint64_t transformed(const io::StTensorInfo& info, std::uint64_t out_bytes,
-                                            Transform fn) {
-        const std::uint64_t at = reserve(out_bytes);
-        ++upload_count_;
-        if (assign()) uploads_.push_back({&info, at, out_bytes, std::move(fn)});
+                                            Transform fn, bool cold = false) {
+        const std::uint64_t at = cold ? reserve_cold(out_bytes) : reserve(out_bytes);
+        record(info, at, out_bytes, cold, std::move(fn));
         return at;
     }
 
-    void raw_at(const io::StTensorInfo& info, std::uint64_t dst) {
-        ++upload_count_;
-        if (assign()) uploads_.push_back({&info, dst, info.bytes, {}});
+    void raw_at(const io::StTensorInfo& info, std::uint64_t dst, bool cold = false) {
+        record(info, dst, info.bytes, cold, {});
     }
 
     // Strong validation helpers.
@@ -351,9 +377,20 @@ public:
     }
 
 private:
+    void record(const io::StTensorInfo& info, std::uint64_t at, std::uint64_t bytes, bool cold,
+                Transform fn) {
+        ++upload_count_;
+        if (!assign()) return;
+        auto* base = static_cast<std::uint8_t*>(ptr(at));
+        uploads_.push_back({&info, cold ? at - cold_bias_ : at, base, bytes, cold, std::move(fn)});
+    }
+
     const io::SafetensorsSet& set_;
-    std::uint8_t* base_ = nullptr;
-    std::uint64_t cursor_ = 0;
+    std::uint8_t* base_      = nullptr;
+    std::uint8_t* cold_base_ = nullptr;
+    std::uint64_t cold_bias_ = 0;
+    std::uint64_t dense_cursor_ = 0;
+    std::uint64_t cold_cursor_  = 0;
     std::uint32_t upload_count_ = 0;
     std::vector<Upload> uploads_;
 };
@@ -549,9 +586,13 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
     const std::uint64_t down_svh_off     = up_svh_off + shape[1].svh_bytes;
     const std::uint64_t svh_stride       = down_svh_off + shape[2].svh_bytes;
 
-    const std::uint64_t trellis_base = b.reserve(checked_mul(trellis_stride, kExperts, "expert trellis"));
-    const std::uint64_t suh_base     = b.reserve(checked_mul(suh_stride, kExperts, "expert suh"));
-    const std::uint64_t svh_base     = b.reserve(checked_mul(svh_stride, kExperts, "expert svh"));
+    // The 10.9 GiB expert slab goes to the *back* of the placement order: it is sparse (8 of 256
+    // experts per token), so if the driver demotes the tail of the arena to shared memory the loss
+    // lands on reads that are already mostly cache misses on distinct experts.
+    const std::uint64_t trellis_base =
+        b.reserve_cold(checked_mul(trellis_stride, kExperts, "expert trellis"));
+    const std::uint64_t suh_base = b.reserve_cold(checked_mul(suh_stride, kExperts, "expert suh"));
+    const std::uint64_t svh_base = b.reserve_cold(checked_mul(svh_stride, kExperts, "expert svh"));
 
     for (std::int32_t e = 0; e < kExperts; ++e) {
         const std::string ep = prefix + "mlp.experts." + std::to_string(e) + ".";
@@ -576,9 +617,9 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
                                        (i == 0 ? 0 : i == 1 ? up_suh_off : down_suh_off);
             const std::uint64_t voff = svh_base + static_cast<std::uint64_t>(e) * svh_stride +
                                        (i == 0 ? 0 : i == 1 ? up_svh_off : down_svh_off);
-            b.raw_at(trellis, toff);
-            b.raw_at(suh, soff);
-            b.raw_at(svh, voff);
+            b.raw_at(trellis, toff, true);
+            b.raw_at(suh, soff, true);
+            b.raw_at(svh, voff, true);
         }
         static_cast<void>(b.get(ep + "gate_proj.mcg"));
         static_cast<void>(b.get(ep + "up_proj.mcg"));
@@ -758,7 +799,9 @@ void bind_all(const io::SafetensorsSet& set, Binder& b, const Exl3ModelMeta& met
         fail("'" + embed.name + "' has shape " + embed.shape_string() + ", expected [248320, 2048]");
     }
     auto& table           = w.embedding();
-    table.data            = b.ptr(b.direct(embed));
+    // Cold group: the 1.0 GiB BF16 table is touched with four row gathers per token, so a demoted
+    // page there costs one shared-memory round trip, not the 382 MB lm_head sweep.
+    table.data            = b.ptr(b.direct(embed, true));
     table.type            = to_ggml(io::GgmlType::BF16);
     table.rows            = dims::kVocab;
     table.cols            = dims::kHidden;
@@ -968,12 +1011,67 @@ std::uint32_t count_exl3(const Exl3Weights& w, bool include_mtp) {
     return count;
 }
 
+// QWR_EXL3_ARENA_MAP=1: dump the arena placement order. The pages this WDDM driver demotes to
+// shared system memory are the tail of the last big allocation, so this is the diagnostic for
+// "what does a demoted tail cost". The dense group prints tensor by tensor; the 92k expert slab
+// copies collapse to one span per layer (QWR_EXL3_ARENA_MAP=full prints those too).
+void arena_map(const Binder& b) {
+    const char* env = std::getenv("QWR_EXL3_ARENA_MAP");
+    if (env == nullptr || env[0] == '\0' || env[0] == '0') return;
+    const bool full = std::string(env) == "full";
+
+    struct Span {
+        std::string name;
+        std::uint64_t off = 0, end = 0, bytes = 0;
+        std::uint32_t count = 0;
+    };
+    std::vector<Span> rows;
+    std::unordered_map<std::string, std::size_t> index;
+    auto add = [&](const std::string& name, std::uint64_t off, std::uint64_t bytes) {
+        auto it = index.find(name);
+        if (it != index.end()) {
+            Span& s = rows[it->second];
+            s.off   = std::min(s.off, off);
+            s.end   = std::max(s.end, off + bytes);
+            s.bytes += bytes;
+            ++s.count;
+            return;
+        }
+        index.emplace(name, rows.size());
+        rows.push_back({name, off, off + bytes, bytes, 1});
+    };
+    for (const Upload& u : b.uploads()) {
+        std::string name = u.info != nullptr ? u.info->name : std::string("?");
+        const std::uint64_t off = u.cold ? b.cold_bias() + u.off : u.off;
+        if (!u.cold || full) {
+            add(name, off, u.out_bytes);
+            continue;
+        }
+        // One span per layer's expert slab: every per-expert copy shares this prefix.
+        const std::size_t at = name.find(".mlp.experts.");
+        add(at == std::string::npos ? name : name.substr(0, at) + ".mlp.experts.*", off,
+            u.out_bytes);
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const Span& x, const Span& y) { return x.off < y.off; });
+    std::printf("[exl3 arena] dense %.3f GiB first, cold %.3f GiB last, %zu uploads -> %zu rows\n",
+                double(b.dense_bytes()) / double(1ull << 30),
+                double(b.cold_bytes()) / double(1ull << 30), b.uploads().size(), rows.size());
+    for (const Span& s : rows) {
+        std::printf("[exl3 arena] off %13llu end %13llu bytes %11llu x%-4u %s\n",
+                    static_cast<unsigned long long>(s.off),
+                    static_cast<unsigned long long>(s.end),
+                    static_cast<unsigned long long>(s.bytes), s.count, s.name.c_str());
+    }
+    std::fflush(stdout);
+}
+
 // ---------------------------------------------------------------------------------------------
 void upload_all(const io::SafetensorsSet& set, const std::vector<Upload>& uploads,
-                std::uint8_t* arena, hipStream_t stream, int read_threads, Exl3LoadStats& stats) {
+                hipStream_t stream, int read_threads, Exl3LoadStats& stats) {
     const int threads = std::max(1, read_threads);
     const std::size_t staging_bytes = kStagingMiB << 20;
-    if (arena == nullptr && !uploads.empty()) fail("upload without an arena");
+    if (!uploads.empty() && uploads.front().dst == nullptr) fail("upload without an arena");
 
     std::vector<std::thread> workers;
     workers.reserve(static_cast<std::size_t>(threads));
@@ -994,10 +1092,9 @@ void upload_all(const io::SafetensorsSet& set, const std::vector<Upload>& upload
                 std::uint64_t local_h2d  = 0;
                 std::uint64_t local_tr   = 0;
 
-                auto copy = [&](std::uint64_t dst_offset, const void* src, std::size_t bytes) {
+                auto copy = [&](std::uint8_t* dst, const void* src, std::size_t bytes) {
                     if (bytes == 0) return;
-                    QWR_HIP_CHECK(hipMemcpyAsync(arena + dst_offset, src, bytes,
-                                                 hipMemcpyHostToDevice, stream));
+                    QWR_HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream));
                     QWR_HIP_CHECK(hipEventRecord(copy_done, stream));
                     QWR_HIP_CHECK(hipEventSynchronize(copy_done));
                     local_h2d += bytes;
@@ -1133,33 +1230,49 @@ Exl3Weights Exl3Weights::load(const std::filesystem::path& model_dir, hipStream_
     Exl3ModelMeta meta = resolve_meta(set, model_dir);
 
     Exl3Weights plan;
+    std::uint64_t dense_bytes = 0;
+    std::uint64_t cold_bytes  = 0;
     {
         Binder binder(set, nullptr);
         bind_all(set, binder, meta, options, plan);
         plan.stats_.arena_bytes = binder.total();
+        dense_bytes             = binder.dense_bytes();
+        cold_bytes              = binder.cold_bytes();
     }
 
     Exl3Weights w;
     w.meta_ = meta;
-    w.arena_ = DeviceBuffer(static_cast<std::size_t>(plan.stats_.arena_bytes));
+    // Two allocations, always-read group first. On this WDDM driver the pages that get demoted to
+    // shared memory are the tail of the last big allocation, so the dense set is allocated before
+    // the 10.9 GiB sparse expert slab and both are laid out dense-front / cold-back. The dense
+    // allocation is padded to kAlign so the cold region starts aligned.
+    const std::uint64_t dense_alloc = (dense_bytes + (kAlign - 1)) & ~std::uint64_t(kAlign - 1);
+    w.arena_      = DeviceBuffer(static_cast<std::size_t>(dense_alloc));
+    w.cold_arena_ = DeviceBuffer(static_cast<std::size_t>(cold_bytes));
 
-    Binder binder(set, static_cast<std::uint8_t*>(w.arena_.p));
+    Binder binder(set, static_cast<std::uint8_t*>(w.arena_.p),
+                  static_cast<std::uint8_t*>(w.cold_arena_.p), dense_alloc);
     bind_all(set, binder, meta, options, w);
     if (binder.total() != plan.stats_.arena_bytes) {
         fail("binding is not deterministic: " + std::to_string(binder.total()) + " vs " +
              std::to_string(plan.stats_.arena_bytes) + " bytes");
     }
+    if (binder.dense_bytes() > w.arena_.bytes || binder.cold_bytes() > w.cold_arena_.bytes) {
+        fail("placement does not fit: dense " + std::to_string(binder.dense_bytes()) + "/" +
+             std::to_string(w.arena_.bytes) + ", cold " + std::to_string(binder.cold_bytes()) +
+             "/" + std::to_string(w.cold_arena_.bytes));
+    }
+    arena_map(binder);
 
-    upload_all(set, binder.uploads(), static_cast<std::uint8_t*>(w.arena_.p), stream,
-               options.read_threads, w.stats_);
-    w.stats_.arena_bytes = w.arena_.bytes;
+    upload_all(set, binder.uploads(), stream, options.read_threads, w.stats_);
+    w.stats_.arena_bytes = w.arena_.bytes + w.cold_arena_.bytes;
     w.stats_.tensors_bound = binder.upload_count();
     w.stats_.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
     w.stats_.expert_bytes = expert_bytes_of(w, options.include_mtp);
-    w.stats_.dense_bytes  = w.arena_.bytes > w.stats_.expert_bytes
-                                ? w.arena_.bytes - w.stats_.expert_bytes
+    w.stats_.dense_bytes  = w.stats_.arena_bytes > w.stats_.expert_bytes
+                                ? w.stats_.arena_bytes - w.stats_.expert_bytes
                                 : 0;
     w.stats_.exl3_tensors = count_exl3(w, options.include_mtp);
     return w;
