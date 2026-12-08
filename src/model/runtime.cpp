@@ -14,6 +14,7 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 
 namespace qwr::model {
 namespace {
@@ -45,7 +46,8 @@ std::filesystem::path find_sibling(const std::filesystem::path& near, const char
 ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     if (options_.prefill_chunk < dims::kMaxStepTokens ||
         options_.prefill_chunk % dims::kMaxStepTokens != 0) {
-        throw std::invalid_argument("prefill_chunk must be a positive multiple of 8");
+        throw std::invalid_argument("prefill_chunk must be a positive multiple of " +
+                                    std::to_string(dims::kMaxStepTokens));
     }
     if (options_.logit_rows < dims::kMaxStepTokens) options_.logit_rows = dims::kMaxStepTokens;
 

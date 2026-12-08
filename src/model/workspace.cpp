@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 
 namespace qwr::model {
 namespace {
@@ -26,8 +27,12 @@ struct Carver {
 };
 
 Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* total) {
-    if (o.max_tokens < dims::kMaxStepTokens) throw std::invalid_argument("workspace max_tokens < 8");
-    if (o.logit_rows < dims::kMaxStepTokens) throw std::invalid_argument("logit_rows < 8");
+    if (o.max_tokens < dims::kMaxStepTokens)
+        throw std::invalid_argument("workspace max_tokens < kMaxStepTokens (" +
+                                    std::to_string(dims::kMaxStepTokens) + ")");
+    if (o.logit_rows < dims::kMaxStepTokens)
+        throw std::invalid_argument("workspace logit_rows < kMaxStepTokens (" +
+                                    std::to_string(dims::kMaxStepTokens) + ")");
     const std::size_t T = std::size_t(o.max_tokens);
     Carver c{base};
     Workspace w;
@@ -150,7 +155,8 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.attn_ws         = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
     w.sample_ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
     w.sample_ws       = w.sample_ws_bytes ? c.bytes(w.sample_ws_bytes) : nullptr;
-    w.accept_ws_bytes = kernels::speculative_accept_workspace_bytes(dims::kVocab, 7);
+    w.accept_ws_bytes =
+        kernels::speculative_accept_workspace_bytes(dims::kVocab, dims::kMaxDrafts);
     w.accept_ws       = w.accept_ws_bytes ? c.bytes(w.accept_ws_bytes) : nullptr;
 
     *total = c.off;

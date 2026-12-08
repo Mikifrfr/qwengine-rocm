@@ -109,7 +109,7 @@ void test_reasoning_effort_and_cli() {
 void test_step_abi() {
     static_assert(sizeof(StepIn) % 16 == 0);
     static_assert(sizeof(StepOut) % 16 == 0);
-    static_assert(kMaxStepTokens == 8);
+    static_assert(kMaxStepTokens == 16);
     StepIn in;
     in.tokens[0] = 42;
     in.k         = 2;
@@ -198,13 +198,14 @@ void test_qwen4_frontend_if_present() {
 
 #if defined(QWR_TEST_SPECULATION)
 void test_speculation_controller() {
-    static_assert(engine::SpeculationController::kMaxWidth == 8);
+    static_assert(engine::SpeculationController::kMaxWidth == 16);
+    static_assert(engine::SpeculationController::kMaxDflashDrafts == 14);
     static_assert(engine::SpeculationController::kMaxLookupDrafts == 7);
     engine::SpeculationController ctrl(engine::SpeculationMode::Auto);
     ctrl.record_step(1, 0.0040, 0.0);
     ctrl.record_step(4, 0.0045, 0.0);
     auto d = ctrl.decide(3, 7, 0.2f);
-    require(d.width() >= 1 && d.width() <= 8, "speculation width within 1..8");
+    require(d.width() >= 1 && d.width() <= 16, "speculation width within 1..16");
     require(d.source == engine::SpecSource::Mtp, "expected MTP when lookup prob is low");
     std::cout << "  speculation_controller ok\n";
 }

@@ -567,10 +567,10 @@ struct LoadSummary {
 
 // ============================================================================================
 // Step I/O ABI -- QR1 owns these definitions, QR2..QR6 code against them (Q4 blueprint §5.2).
-// Mirrors ext/qwengine/src/model/step_kernels.h for T <= 8 (anchor + up to 7 drafts).
+// Mirrors ext/qwengine/src/model/step_kernels.h for T <= 16 (anchor + up to 15 drafts).
 // ============================================================================================
-inline constexpr int kMaxStepTokens = 8;
-inline constexpr int kMaxGraphWidth = 8;
+inline constexpr int kMaxStepTokens = 16;
+inline constexpr int kMaxGraphWidth = 16;
 
 struct alignas(16) StepIn {
     std::int32_t tokens[kMaxStepTokens]{};     // [anchor, d1..dk]

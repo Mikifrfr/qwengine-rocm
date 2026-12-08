@@ -130,7 +130,7 @@ struct Exl3MoeWorkspace {
     std::uint16_t* xr        = nullptr;  // [2][slots + 1][max k] rotated activations (fp16)
     float* yrot              = nullptr;  // [slots][hidden] rotated down output (fp32)
     std::int32_t* uniq       = nullptr;  // [slots]  unique experts of the step
-    std::uint64_t* uniq_mask = nullptr;  // [slots]  slot mask per unique expert
+    std::uint64_t* uniq_mask = nullptr;  // [slots][kMoeMaskWords] slot mask per unique expert
     std::int32_t* uniq_n     = nullptr;  // [1]
     std::int32_t* counts     = nullptr;  // [experts]
     std::int32_t* fill       = nullptr;  // [experts]
@@ -143,7 +143,7 @@ struct Exl3MoeWorkspace {
 [[nodiscard]] std::size_t exl3_moe_workspace_bytes(std::int32_t max_tokens);
 [[nodiscard]] Exl3MoeWorkspace make_exl3_moe_workspace(void* base, std::int32_t max_tokens);
 
-// Decode / verify (1 <= M <= 8): builds the (unique expert, slot mask) list, rotates x per expert
+// Decode / verify (1 <= M <= 16): builds the (unique expert, slot mask) list, rotates x per expert
 // (H128(x * suh_gate) and H128(x * suh_up)), then gate/up + SwiGLU into ws.act.
 void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& experts,
                         const Exl3MoeWorkspace& ws, hipStream_t stream);

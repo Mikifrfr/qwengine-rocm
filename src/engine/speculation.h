@@ -38,16 +38,21 @@ struct SpecSourceStats {
 
 class SpeculationController {
 public:
-    static constexpr int kMaxWidth         = 8;
+    // Capacity is 16 columns (anchor + 15 drafts, i.e. two chained 8-row DFlash blocks). The
+    // steady-state width stays 8 until the second draft block lands, so the first seven
+    // acceptance entries (all the controller can currently observe) are unchanged.
+    static constexpr int kMaxWidth         = 16;
     static constexpr int kMaxMtpDrafts     = 3;
-    static constexpr int kMaxDflashDrafts  = 7;
-    static constexpr int kMaxModelDrafts   = 7;
+    static constexpr int kMaxDflashDrafts  = 14;
+    static constexpr int kMaxModelDrafts   = 14;
     static constexpr int kMaxLookupDrafts  = 7;
     static constexpr std::array<int, 3> kLookupWindows{8, 4, 2};
     static constexpr std::array<double, kMaxModelDrafts> kMtpAcceptance{
-        0.7, 0.65, 0.65, 0.60, 0.55, 0.50, 0.45};
+        0.7, 0.65, 0.65, 0.60, 0.55, 0.50, 0.45,
+        0.40, 0.37, 0.34, 0.31, 0.28, 0.25, 0.22};
     static constexpr std::array<double, kMaxModelDrafts> kDflashAcceptance{
-        0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68};
+        0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68,
+        0.65, 0.62, 0.59, 0.56, 0.53, 0.50, 0.47};
     static constexpr double kStartWeight   = 10.0;
     static constexpr double kMaxWeight     = 50.0, kMinWeight = 5.0;
     static constexpr double kWeightDecay   = 0.99;
@@ -109,9 +114,10 @@ private:
     bool measured_any_   = false;
     std::array<std::uint64_t, kMaxWidth> measured_{};
     std::array<double, kMaxModelDrafts> mtp_accept_ = kMtpAcceptance;
-    std::array<double, kMaxModelDrafts> mtp_weight_{kStartWeight, kStartWeight, kStartWeight,
-                                                    kStartWeight, kStartWeight, kStartWeight,
-                                                    kStartWeight};
+    std::array<double, kMaxModelDrafts> mtp_weight_{
+        kStartWeight, kStartWeight, kStartWeight, kStartWeight, kStartWeight, kStartWeight,
+        kStartWeight, kStartWeight, kStartWeight, kStartWeight, kStartWeight, kStartWeight,
+        kStartWeight, kStartWeight};
     std::array<double, kLookupWindows.size()> lookup_accept_{0.8, 0.8, 0.8};
     std::array<SpecSourceStats, 3> stats_{};
     int since_probe_  = 0;

@@ -1,6 +1,8 @@
 ﻿// Number parsing adapted from cinference:src/serve/serve_options.cpp @ 383e5db. See NOTICE.
 #include "serve/cli_common.h"
 
+#include "core/model_dims.h"
+
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
@@ -187,8 +189,10 @@ void validate_engine_options(const EngineOptions& options) {
         throw std::invalid_argument("--gguf (or --model-dir / --exl3) is required");
     }
     if (options.max_context == 0) throw std::invalid_argument("--ctx must be positive");
-    if (options.prefill_chunk == 0 || options.prefill_chunk % 8 != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a positive multiple of 8");
+    if (options.prefill_chunk == 0 ||
+        options.prefill_chunk % static_cast<std::uint32_t>(dims::kMaxStepTokens) != 0) {
+        throw std::invalid_argument("--prefill-chunk must be a positive multiple of " +
+                                    std::to_string(dims::kMaxStepTokens));
     }
     if (options.kv_hot_tokens == 0) throw std::invalid_argument("--kv-hot must be positive");
     if (options.desktop_reserve_mib == 0) {

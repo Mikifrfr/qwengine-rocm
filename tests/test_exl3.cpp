@@ -5,7 +5,8 @@
 //   1. reconstruct_tile (original basis = suh*H*W_hat*H*svh) for K = 2, 3, 4, 6
 //   2. H128 rotation (exl3_had128)
 //   3. exl3_linear for T = 1, 8, 32 (wave32 GEMV + WMMA prefill), StoreF32 / StoreBf16 / GrWrite
-//   4. exl3_moe for T = 1, 8 (up decode, down+combine) and prefill vs decode
+//   4. exl3_moe for T = 1, 8, 16 (up decode, down+combine; T=16 checks every output row) and
+//      prefill vs decode
 //
 // The CPU reference reads the trellis bit by bit (state p = the 16-bit window ending at bit
 // (p+1)*K of the tile read MSB-first) and scatters with the (lane, j) -> (r, c) map; the kernels
@@ -270,6 +271,21 @@ double rel_rms(const std::vector<float>& a, const std::vector<float>& b) {
         den += static_cast<double>(b[i]) * b[i];
     }
     return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num / a.size());
+}
+
+double rms_of(const float* p, int n) {
+    double s = 0.0;
+    for (int i = 0; i < n; ++i) s += static_cast<double>(p[i]) * p[i];
+    return std::sqrt(s / std::max(1, n));
+}
+
+double row_err_rms(const float* got, const float* want, int n) {
+    double s = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const double d = static_cast<double>(got[i]) - want[i];
+        s += d * d;
+    }
+    return std::sqrt(s / std::max(1, n));
 }
 
 // ------------------------------------------------------------------------------------- device buf
@@ -560,8 +576,8 @@ void pack_slab(std::vector<std::uint16_t>& dst, std::vector<std::uint16_t>& suh_
 }
 
 void test_moe() {
-    std::printf("[4] exl3_moe (T = 1, 8)\n");
-    const int kHid = kMoeHidden, kInt = kMoeInter, kE = 8, topk = kMoeTopK;
+    std::printf("[4] exl3_moe (T = 1, 8, 16)\n");
+    const int kHid = kMoeHidden, kInt = kMoeInter, kE = 16, topk = kMoeTopK;
     std::mt19937 rng(0xbeef);
 
     std::vector<CpuExpert> exps(kE);
@@ -606,25 +622,53 @@ void test_moe() {
     dws.alloc(exl3_moe_workspace_bytes(max_tokens));
     const Exl3MoeWorkspace ws = make_exl3_moe_workspace(dws.p, max_tokens);
 
-    for (int M : {1, 8}) {
-        const int slots = M * topk;
-        std::vector<std::int32_t> idx(slots);
-        std::vector<float> wts(slots), sh_gate(M), inj(M * 4),
-            y_shared(static_cast<std::size_t>(M) * kHid);
+    struct Routing {
+        const char* name;
+        int M;
+        std::vector<std::int32_t> idx;
+    };
+    std::vector<Routing> routings;
+    auto recirc = [&](int M) {
+        Routing r{"recirc", M, std::vector<std::int32_t>(std::size_t(M) * topk)};
         for (int t = 0; t < M; ++t) {
             for (int k = 0; k < topk; ++k) {
                 int e = (t * 3 + k * 2 + 1) % kE;
                 int bumps = 0;
-                while (std::find(idx.begin() + t * topk, idx.begin() + t * topk + k, e) !=
-                       idx.begin() + t * topk + k) {
+                while (std::find(r.idx.begin() + t * topk, r.idx.begin() + t * topk + k, e) !=
+                       r.idx.begin() + t * topk + k) {
                     e = (e + 1) % kE;
                     ++bumps;
                     if (bumps > 64) break;
                 }
-                idx[t * topk + k] = e;
-                wts[t * topk + k] = 1.0f / topk;
+                r.idx[static_cast<std::size_t>(t * topk + k)] = e;
             }
         }
+        return r;
+    };
+    // 128-slot mask stress: tokens 0..7 route experts 0..7, tokens 8..15 route experts 4..11.
+    // Experts 0..3 appear only in mask word 0, 8..11 only in word 1, and 4..7 in both words; each
+    // of 4..7 is routed by all 16 tokens, exercising the >8-slot epilogue too.
+    auto split_half = [&](int M) {
+        Routing r{"split-half", M, std::vector<std::int32_t>(std::size_t(M) * topk)};
+        for (int t = 0; t < M; ++t) {
+            for (int k = 0; k < topk; ++k) {
+                const int base = t < 8 ? 0 : 4;
+                r.idx[static_cast<std::size_t>(t * topk + k)] = base + ((t + k) % 8);
+            }
+        }
+        return r;
+    };
+    routings.push_back(recirc(1));
+    routings.push_back(recirc(8));
+    routings.push_back(split_half(16));
+
+    for (const Routing& routing : routings) {
+        const int M         = routing.M;
+        const auto& idx     = routing.idx;
+        const int slots     = M * topk;
+        std::vector<float> wts(slots), sh_gate(M), inj(M * 4),
+            y_shared(static_cast<std::size_t>(M) * kHid);
+        for (auto& w : wts) w = 1.0f / topk;
         std::vector<Bf16> x(static_cast<std::size_t>(M) * kHid);
         for (auto& v : x) v = float_to_bf16(u(rng));
         // The kernel contract reads ws.sh_gate as an already-sigmoided value.
@@ -699,9 +743,33 @@ void test_moe() {
         std::vector<float> act_f(dact.size());
         for (std::size_t i = 0; i < dact.size(); ++i) act_f[i] = bf16_host_bits(dact[i]);
         const double rr_act = rel_rms(act_f, ref_act);
-        std::printf("    T=%d act     rel_rms %.3e\n", M, rr_act);
+        std::printf("    T=%d %-10s act     rel_rms %.3e\n", M, routing.name, rr_act);
 
         CHECK(rr_act <= 1e-3);
+        if (M == 16) {
+            // Per-row tripwire for a dropped or misrouted slot: every row's error RMS must stay
+            // within 1% of the whole reference RMS. A dropped row is off by ~100% and fails; the
+            // aggregate 1e-3 bound above still enforces the actual precision (the residual
+            // 1..2e-3 rows here are single bf16-ulp differences on large elements).
+            constexpr double kRowBind = 1e-2;
+            const double ref_scale = rms_of(ref_act.data(), static_cast<int>(ref_act.size()));
+            int bad_rows = 0;
+            double worst = 0.0;
+            int worst_row = -1;
+            for (int s = 0; s < slots; ++s) {
+                const double e = row_err_rms(&act_f[static_cast<std::size_t>(s) * kInt],
+                                             &ref_act[static_cast<std::size_t>(s) * kInt], kInt);
+                if (e / ref_scale > worst) {
+                    worst     = e / ref_scale;
+                    worst_row = s;
+                }
+                if (!(e <= kRowBind * ref_scale)) ++bad_rows;
+            }
+            std::printf("    T=16 act per-row: %d/%d rows within 1%% of global (worst row %d: "
+                        "%.3e)\n",
+                        slots - bad_rows, slots, worst_row, worst);
+            CHECK(bad_rows == 0);
+        }
 
         exl3_moe_down_combine_decode(M, dev, dys.as<float>(), dinj.as<float>(), dX.as<float>(), ws,
                                      nullptr);
@@ -711,15 +779,57 @@ void test_moe() {
             hipMemcpy((void*)dyrot.data(), (const void*)ws.yrot, dyrot.size() * 4,
                       hipMemcpyDeviceToHost);
             const double rr_y = rel_rms(dyrot, ref_yrot);
-            std::printf("    T=%d yrot    rel_rms %.3e\n", M, rr_y);
+            std::printf("    T=%d %-10s yrot    rel_rms %.3e\n", M, routing.name, rr_y);
             CHECK(rr_y <= 1e-3);
-
+            if (M == 16) {
+                constexpr double kRowBind = 1e-2;
+                const double ref_scale = rms_of(ref_yrot.data(), static_cast<int>(ref_yrot.size()));
+                int bad_rows = 0;
+                double worst = 0.0;
+                int worst_row = -1;
+                for (int s = 0; s < slots; ++s) {
+                    const double e =
+                        row_err_rms(&dyrot[static_cast<std::size_t>(s) * kHid],
+                                    &ref_yrot[static_cast<std::size_t>(s) * kHid], kHid);
+                    if (e / ref_scale > worst) {
+                        worst     = e / ref_scale;
+                        worst_row = s;
+                    }
+                    if (!(e <= kRowBind * ref_scale)) ++bad_rows;
+                }
+                std::printf(
+                    "    T=16 yrot per-row: %d/%d rows within 1%% of global (worst row %d: "
+                    "%.3e)\n",
+                    slots - bad_rows, slots, worst_row, worst);
+                CHECK(bad_rows == 0);
+            }
         }
         std::vector<float> gotX(X.size());
         dX.download(gotX.data(), gotX.size() * 4);
         const double rr_x = rel_rms(gotX, refX);
-        std::printf("    T=%d X       rel_rms %.3e\n", M, rr_x);
+        std::printf("    T=%d %-10s X       rel_rms %.3e\n", M, routing.name, rr_x);
         CHECK(rr_x <= 1e-3);
+        if (M == 16) {
+            constexpr double kRowBind = 1e-2;
+            const double ref_scale = rms_of(refX.data(), static_cast<int>(refX.size()));
+            int bad_rows = 0;
+            double worst = 0.0;
+            int worst_row = -1;
+            for (int t = 0; t < M; ++t) {
+                const double e =
+                    row_err_rms(&gotX[static_cast<std::size_t>(t) * 4 * kHid],
+                                &refX[static_cast<std::size_t>(t) * 4 * kHid], 4 * kHid);
+                if (e / ref_scale > worst) {
+                    worst     = e / ref_scale;
+                    worst_row = t;
+                }
+                if (!(e <= kRowBind * ref_scale)) ++bad_rows;
+            }
+            std::printf(
+                "    T=16 X per-token: %d/%d rows within 1%% of global (worst token %d: %.3e)\n",
+                M - bad_rows, M, worst_row, worst);
+            CHECK(bad_rows == 0);
+        }
     }
 
     // Prefill (expert-grouped WMMA) must agree with the decode path on the same tokens, including

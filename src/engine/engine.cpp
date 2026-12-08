@@ -48,7 +48,10 @@ std::uint64_t ns_between(Clock::time_point a, Clock::time_point b) {
 }
 
 constexpr int kMaxLookupDrafts  = engine::SpeculationController::kMaxLookupDrafts;
-constexpr int kMaxPositionStats = kMaxLookupDrafts;
+// The per-position histogram must cover every model draft position (14 for two DFlash blocks),
+// not just the prompt-lookup span, or positions 7..14 are never reported.
+constexpr int kMaxPositionStats =
+    std::max(kMaxLookupDrafts, engine::SpeculationController::kMaxDflashDrafts);
 
 struct Event {
     enum class Kind : std::uint8_t { Start, Progress, Timing, Delta } kind = Kind::Delta;

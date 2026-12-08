@@ -18,7 +18,7 @@
 //   down  [E][H][I]  (rows = H, reduction = I)   same
 // i.e. `gate + e*gate_expert_bytes + row*gate_row_bytes` is one output row.
 //
-// Decode/verify (1 <= T <= 8) is 4 launches per layer (route, dedup, gate/up, down+combine), all
+// Decode/verify (1 <= T <= 16) is 4 launches per layer (route, dedup, gate/up, down+combine), all
 // hipGraph-capture safe (no allocation, no synchronisation, no host round trip):
 //   moe_route_decode  -> idx/wts/shared gate + q8_1 activations (1 warp/token) and the
 //                        unique-expert work list (1 warp, deterministic, no atomics)
@@ -28,7 +28,9 @@
 // Slot-mask dedup: a token may route to the same expert only once (top-k is over distinct
 // experts), but different tokens of a verify step often share experts. `moe_route_decode`
 // builds (unique expert, slot mask) pairs; the expert kernels then decode each unique expert
-// weight row exactly once and dot it against every token of the mask.
+// weight row exactly once and dot it against every token of the mask. A mask is
+// `kMoeMaskWords` uint64 words, one 8-bit byte per token (word w holds tokens 8w..8w+7); the
+// old single uint64 covered only slots 0..63 and silently dropped tokens 8..15.
 
 #include "core/model_dims.h"
 #include "io/gguf.h"
@@ -45,8 +47,11 @@ inline constexpr std::int32_t kMoeHidden    = 2048;
 inline constexpr std::int32_t kMoeInter     = 512;
 inline constexpr std::int32_t kMoeExperts   = 256;
 inline constexpr std::int32_t kMoeTopK      = 8;
-inline constexpr std::int32_t kMoeMaxTokens = 8;                        // verify width
-inline constexpr std::int32_t kMoeSlots     = kMoeMaxTokens * kMoeTopK;  // 64
+inline constexpr std::int32_t kMoeMaxTokens = 16;                        // verify width
+inline constexpr std::int32_t kMoeSlots     = kMoeMaxTokens * kMoeTopK;  // 128
+inline constexpr std::int32_t kMoeMaskWords = kMoeMaxTokens / 8;         // 2 words of 8 slots
+static_assert(kMoeMaxTokens % 8 == 0, "moe: one mask word per 8 tokens");
+static_assert(kMoeSlots == 8 * kMoeMaskWords * kMoeTopK, "moe: slot/mask geometry");
 inline constexpr std::int32_t kMoeXqBlocks  = kMoeHidden / 32;           // 64 per token
 inline constexpr std::int32_t kMoeActBlocks = kMoeInter / 32;            // 16 per slot
 inline constexpr std::int32_t kMoeStreams   = 4;                         // GR residual streams
@@ -80,14 +85,14 @@ struct IqExperts {
 // ------------------------------------------------------------------------------------ decode
 // One workspace per model layer (or one shared, since the kernels are per-layer re-entrant).
 struct MoeDecodeWorkspace {
-    std::int32_t* idx       = nullptr;  // [8][8]  expert ids, token-major slots
-    float* wts              = nullptr;  // [8][8]  renormalized routing weights
-    std::uint16_t* act      = nullptr;  // [8][8][512] SwiGLU output, bf16 bit patterns
-    float* sh_gate          = nullptr;  // [8]     sigmoid(shared-expert gate logit)
-    MoeQ8_1* xq             = nullptr;  // [8][64]  q8_1 quantized MoE input rows
-    std::int32_t* uniq      = nullptr;  // [64]    unique expert ids of this step
-    std::uint64_t* uniq_mask = nullptr; // [64]    slot mask per unique expert
-    std::int32_t* uniq_n    = nullptr;  // [1]     number of unique experts
+    std::int32_t* idx       = nullptr;  // [16][8]  expert ids, token-major slots
+    float* wts              = nullptr;  // [16][8]  renormalized routing weights
+    std::uint16_t* act      = nullptr;  // [16][8][512] SwiGLU output, bf16 bit patterns
+    float* sh_gate          = nullptr;  // [16]     sigmoid(shared-expert gate logit)
+    MoeQ8_1* xq             = nullptr;  // [16][64] q8_1 quantized MoE input rows
+    std::int32_t* uniq      = nullptr;  // [128]    unique expert ids of this step
+    std::uint64_t* uniq_mask = nullptr; // [128][2] slot mask words per unique expert
+    std::int32_t* uniq_n    = nullptr;  // [1]      number of unique experts
 };
 
 std::size_t moe_decode_workspace_bytes();

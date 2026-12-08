@@ -556,9 +556,65 @@ static int run_all() {
     }
 
     // T = 8 dedup: 64 slots over 256 experts.
+    constexpr int kSlots8 = 8 * kMoeTopK;
     std::printf("T=8 slot-mask dedup: %d unique experts for %d slots (%.1f%% of the weight streams)\n",
-                dedup8, kMoeSlots, 100.0 * dedup8 / kMoeSlots);
-    CHECK(dedup8 >= 40 && dedup8 <= kMoeSlots);
+                dedup8, kSlots8, 100.0 * dedup8 / kSlots8);
+    CHECK(dedup8 >= 40 && dedup8 <= kSlots8);
+
+    // T = 16, 128 slots: the two-word mask must cover every routed slot exactly once. This is a
+    // dispatch/mask-layout check (route + dedup only), so it is cheap; the expert math at T=16 is
+    // covered by the EXL3 M=16 reference test.
+    {
+        const Fixture f = make_fixture(QType::IQ2_XXS, QType::IQ2_XXS, QType::IQ2_XXS, 16, 16,
+                                       256);
+        DeviceFixture d(f, /*upload_weights=*/false);
+        d.x.alloc(sizeof(std::uint16_t) * 16 * kMoeHidden);
+        d.x.upload(f.x.data(), sizeof(std::uint16_t) * 16 * kMoeHidden);
+        d.logits.alloc(sizeof(float) * 16 * (kMoeExperts + 1));
+        d.logits.upload(f.logits.data(), sizeof(float) * 16 * (kMoeExperts + 1));
+        d.sh_logits.alloc(sizeof(float) * 16);
+        d.sh_logits.upload(f.sh_logits.data(), sizeof(float) * 16);
+        d.ws.alloc(moe_decode_workspace_bytes());
+        const MoeDecodeWorkspace ws = make_moe_decode_workspace(d.ws.p);
+        moe_route_decode(d.logits.typed<float>(), kMoeExperts + 1, d.sh_logits.typed<float>(),
+                         d.x.typed<std::uint16_t>(), 16, ws, true, nullptr);
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        std::int32_t uniq_n = 0;
+        CHECK(hipMemcpy(&uniq_n, ws.uniq_n, sizeof(uniq_n), hipMemcpyDeviceToHost) == hipSuccess);
+        std::vector<std::int32_t> uniq(kMoeSlots);
+        std::vector<std::uint64_t> masks(static_cast<std::size_t>(kMoeSlots) * kMoeMaskWords);
+        CHECK(hipMemcpy(uniq.data(), ws.uniq, sizeof(std::int32_t) * std::size_t(uniq_n),
+                        hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(masks.data(), ws.uniq_mask,
+                        sizeof(std::uint64_t) * masks.size(), hipMemcpyDeviceToHost) ==
+              hipSuccess);
+        std::printf("T=16 slot-mask dedup: %d unique experts for %d slots\n", uniq_n,
+                    kMoeSlots);
+        CHECK(uniq_n >= 90 && uniq_n <= kMoeSlots);
+        std::vector<int> hits(kMoeSlots, 0);
+        for (int u = 0; u < uniq_n; ++u) {
+            bool any = false;
+            for (int t = 0; t < 16; ++t) {
+                const std::uint64_t w = masks[static_cast<std::size_t>(u) * kMoeMaskWords +
+                                              (t >> 3)];
+                std::uint32_t km = static_cast<std::uint32_t>((w >> (8 * (t & 7))) & 0xffu);
+                any = any || km != 0u;
+                while (km != 0u) {
+                    const int k = __builtin_ffs(static_cast<int>(km)) - 1;
+                    km &= km - 1u;
+                    ++hits[static_cast<std::size_t>(t * kMoeTopK + k)];
+                }
+            }
+            CHECK(any);
+        }
+        int covered = 0;
+        for (int s = 0; s < kMoeSlots; ++s) {
+            CHECK(hits[static_cast<std::size_t>(s)] == 1);
+            covered += hits[static_cast<std::size_t>(s)] == 1 ? 1 : 0;
+        }
+        std::printf("T=16 slot-mask coverage: %d/%d slots\n", covered, kMoeSlots);
+        CHECK(covered == kMoeSlots);
+    }
 
     // Prefill (expert-grouped matmul) must agree with the CPU reference on the same tokens,
     // including T > 8 where the decode path does not apply.

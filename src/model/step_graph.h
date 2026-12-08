@@ -1,6 +1,6 @@
 #pragma once
 
-// Decode/verify steps: one hipGraphExec per width T (1..8) and per mode {sampled, raw-greedy}
+// Decode/verify steps: one hipGraphExec per width T (1..16) and per mode {sampled, raw-greedy}
 // runs input refresh, embedding, the 40 layers, final mixer + lm_head, sampling or speculative
 // acceptance, the GDN/PLE folds, the DFlash2 draft block, then stores the step outputs into
 // device-mapped host memory.

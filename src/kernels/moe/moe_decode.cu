@@ -44,6 +44,14 @@ namespace {
 
 using namespace moe_quant;
 
+// One 8-bit token byte out of an expert-major slot mask (`kMoeMaskWords` uint64 words; word w
+// holds tokens 8w..8w+7). The old single-word reads were undefined for tokens 8..15.
+__device__ __forceinline__ std::uint32_t slot_mask_byte(std::uint64_t mw0, std::uint64_t mw1,
+                                                        int t) {
+    const std::uint64_t w = (t < 8) ? mw0 : mw1;
+    return static_cast<std::uint32_t>((w >> (8 * (t & 7))) & 0xffull);
+}
+
 // ------------------------------------------------------------------------------ gate/up pass
 // One output row per warp: lane = 4 * superblock + group-pair (b = lane >> 2, t = lane & 3).
 // That keeps the whole 528..1152 B weight row of a warp inside two cache lines' worth of
@@ -68,7 +76,7 @@ constexpr int kDownWarps       = kDownGroups * kDownPar;
 constexpr int kDownTile        = 4 * kDownGroups;   // output channels per block
 constexpr int kDownBlocks      = kMoeHidden / kDownTile;   // 512
 constexpr int kDownLanesPerRow = 8;   // 64 reduction values per lane (K = 512)
-constexpr int kDownAqBlocks    = kMoeSlots * kMoeActBlocks;  // 64 slots x 16 q8_1 blocks
+constexpr int kDownAqBlocks    = kMoeSlots * kMoeActBlocks;  // 128 slots x 16 q8_1 blocks
 
 // ------------------------------------------------------------------------- weight stream binds
 // A "stream" is one projection's ggml type, bound either at compile time (the fast path: gate
@@ -204,14 +212,15 @@ __device__ __forceinline__ void moe_up_body(IqExperts experts,
     const int slot = static_cast<int>(blockIdx.y);
     if (slot >= *uniq_n) return;
 
-    const std::uint64_t mask = uniq_mask[slot];
+    const std::uint64_t mw0 = uniq_mask[kMoeMaskWords * slot];
+    const std::uint64_t mw1 = uniq_mask[kMoeMaskWords * slot + 1];
     const std::int32_t e = uniq[slot];
 
     // Which token rows of xq this expert's slot mask touches (one bit per token).
     unsigned tb = 0;
 #pragma unroll
     for (int s = 0; s < kMoeMaxTokens; ++s) {
-        tb |= (((mask >> (8 * s)) & 0xffull) != 0ull) ? (1u << s) : 0u;
+        tb |= (slot_mask_byte(mw0, mw1, s) != 0u) ? (1u << s) : 0u;
     }
     if (tb == 0u) return;
 
@@ -235,7 +244,7 @@ __device__ __forceinline__ void moe_up_body(IqExperts experts,
         if (lane != 0) return;
         const int s = __ffs(static_cast<int>(tb)) - 1;
         const std::uint16_t value = f32_to_bf16(silu(acc_g[0]) * acc_u[0]);
-        std::uint32_t km = static_cast<std::uint32_t>((mask >> (8 * s)) & 0xffull);
+        std::uint32_t km = slot_mask_byte(mw0, mw1, s);
         while (km != 0u) {
             const int k = __ffs(static_cast<int>(km)) - 1;
             km &= km - 1u;
@@ -258,7 +267,7 @@ __device__ __forceinline__ void moe_up_body(IqExperts experts,
     for (int s = 0; s < kMoeMaxTokens; ++s) {
         if ((tb & (1u << s)) == 0u) continue;
         const std::uint16_t value = f32_to_bf16(silu(acc_g[s]) * acc_u[s]);
-        std::uint32_t km = static_cast<std::uint32_t>((mask >> (8 * s)) & 0xffull);
+        std::uint32_t km = slot_mask_byte(mw0, mw1, s);
         while (km != 0u) {
             const int k = __ffs(static_cast<int>(km)) - 1;
             km &= km - 1u;
@@ -325,11 +334,12 @@ __device__ __forceinline__ void moe_down_body(
         float acc[kMoeMaxTokens];
 #pragma unroll
         for (int s = 0; s < kMoeMaxTokens; ++s) acc[s] = 0.0f;
-        const std::uint64_t um = u < U ? uniq_mask[u] : 0ull;
+        const std::uint64_t mw0 = u < U ? uniq_mask[kMoeMaskWords * u] : 0ull;
+        const std::uint64_t mw1 = u < U ? uniq_mask[kMoeMaskWords * u + 1] : 0ull;
         unsigned tb = 0;
 #pragma unroll
         for (int s = 0; s < kMoeMaxTokens; ++s) {
-            tb |= (((um >> (8 * s)) & 0xffull) != 0ull) ? (1u << s) : 0u;
+            tb |= (slot_mask_byte(mw0, mw1, s) != 0u) ? (1u << s) : 0u;
         }
         if (u < U && tb != 0u) {
             const std::int32_t e = uniq[u];
@@ -341,7 +351,7 @@ __device__ __forceinline__ void moe_down_body(
                 // One token on this expert (55..61 of 64 slots even at M = 8): no predicated
                 // token loop, no inactive accumulators.
                 const int s0 = __ffs(static_cast<int>(tb)) - 1;
-                const int k0 = __ffs(static_cast<int>((um >> (8 * s0)) & 0xffull)) - 1;
+                const int k0 = __ffs(static_cast<int>(slot_mask_byte(mw0, mw1, s0))) - 1;
                 const MoeQ8_1* aqp = aq + (s0 * kMoeTopK + k0) * kMoeActBlocks;
 #pragma unroll
                 for (int gg = 0; gg < 2; ++gg) {
@@ -365,7 +375,7 @@ __device__ __forceinline__ void moe_down_body(
 #pragma unroll 1
                     for (int s = 0; s < kMoeMaxTokens; ++s) {
                         if ((tb & (1u << s)) == 0u) continue;
-                        const std::uint32_t km = static_cast<std::uint32_t>((um >> (8 * s)) & 0xffull);
+                        const std::uint32_t km = slot_mask_byte(mw0, mw1, s);
                         const int k = __ffs(static_cast<int>(km)) - 1;
                         Q8Reg qr;
                         load_q8_reg<DS::kMin>(aq + (s * kMoeTopK + k) * kMoeActBlocks + gq, qr);
@@ -387,7 +397,7 @@ __device__ __forceinline__ void moe_down_body(
 #pragma unroll
             for (int s = 0; s < kMoeMaxTokens; ++s) {
                 if ((tb & (1u << s)) == 0u) continue;
-                std::uint32_t km = static_cast<std::uint32_t>((um >> (8 * s)) & 0xffull);
+                std::uint32_t km = slot_mask_byte(mw0, mw1, s);
                 while (km != 0u) {
                     const int k = __ffs(static_cast<int>(km)) - 1;
                     km &= km - 1u;
@@ -477,7 +487,7 @@ std::size_t moe_decode_workspace_bytes() {
     off += up(sizeof(float) * kMoeMaxTokens);                     // sh_gate
     off += up(sizeof(MoeQ8_1) * kMoeMaxTokens * kMoeXqBlocks);    // xq
     off += up(sizeof(std::int32_t) * kMoeSlots);                  // uniq
-    off += up(sizeof(std::uint64_t) * kMoeSlots);                 // uniq_mask
+    off += up(sizeof(std::uint64_t) * kMoeSlots * kMoeMaskWords); // uniq_mask
     off += up(sizeof(std::int32_t));                              // uniq_n
     off += up(sizeof(MoeQ8_1) * kDownAqBlocks);                   // aq (down-pass q8_1 plane)
     return off;
@@ -501,7 +511,7 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base) {
     ws.uniq = reinterpret_cast<std::int32_t*>(p + off);
     off += up(sizeof(std::int32_t) * kMoeSlots);
     ws.uniq_mask = reinterpret_cast<std::uint64_t*>(p + off);
-    off += up(sizeof(std::uint64_t) * kMoeSlots);
+    off += up(sizeof(std::uint64_t) * kMoeSlots * kMoeMaskWords);
     ws.uniq_n = reinterpret_cast<std::int32_t*>(p + off);
     off += up(sizeof(std::int32_t));
     // off .. off + kDownAqBlocks: the `aq` plane, reachable through decode_ws_aq(ws).
@@ -510,12 +520,13 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base) {
 
 void moe_up_decode(std::int32_t M, const IqExperts& experts, const MoeDecodeWorkspace& ws,
                    bool /*pdl*/, hipStream_t stream) {
-    require(M >= 1 && M <= kMoeMaxTokens, "moe_up_decode: M must be in 1..8");
+    require(M >= 1 && M <= kMoeMaxTokens, "moe_up_decode: M must be in 1..16");
     require(experts_ready(experts), "moe_up_decode: expert binding is inconsistent");
     require(ws.act != nullptr && ws.xq != nullptr && ws.idx != nullptr && ws.uniq != nullptr &&
                 ws.uniq_mask != nullptr && ws.uniq_n != nullptr,
             "moe_up_decode: null workspace");
-    const dim3 grid(kUpRowTiles, kMoeSlots);
+    // uniq_n <= M * top_k: 64 blocks at M=8 (unchanged) and all 128 at M=16.
+    const dim3 grid(kUpRowTiles, static_cast<unsigned>(M * kMoeTopK));
     const int threads = kUpWarps * 32;
     if (experts.gate_type == experts.up_type) {
         switch (static_cast<QType>(experts.gate_type)) {
@@ -543,7 +554,7 @@ void moe_up_decode(std::int32_t M, const IqExperts& experts, const MoeDecodeWork
 void moe_down_combine_decode(std::int32_t M, const IqExperts& experts, const float* y_shared,
                              const float* inj, float* X, const MoeDecodeWorkspace& ws,
                              bool /*pdl*/, hipStream_t stream) {
-    require(M >= 1 && M <= kMoeMaxTokens, "moe_down_combine_decode: M must be in 1..8");
+    require(M >= 1 && M <= kMoeMaxTokens, "moe_down_combine_decode: M must be in 1..16");
     require(experts_ready(experts), "moe_down_combine_decode: expert binding is inconsistent");
     require(ws.act != nullptr && ws.wts != nullptr && ws.sh_gate != nullptr && inj != nullptr &&
                 X != nullptr && ws.uniq != nullptr && ws.uniq_mask != nullptr &&

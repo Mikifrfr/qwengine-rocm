@@ -122,29 +122,38 @@ __global__ void __launch_bounds__(32 * kRouteWarps) moe_route_kernel(
 }
 
 // ------------------------------------------------------------------------------------ dedup
-// Builds the (unique expert, slot mask) list for this step. 64 slots, one warp.
-// Sequential over slots (no atomics) so replays produce identical work lists.
+// Builds the (unique expert, slot mask) list for this step. Up to 128 slots, one warp.
+// Four ballots form the two 64-bit mask words; a slot is emitted at its first set bit, so
+// replays produce identical work lists (and T <= 8 keeps the old ascending order).
+static_assert(kMoeSlots <= 128, "moe dedup: the 4-ballot mask covers at most 128 slots");
 __global__ void __launch_bounds__(32) moe_dedup_kernel(const std::int32_t* __restrict__ idx,
                                                        std::int32_t nslots,
                                                        std::int32_t* __restrict__ uniq,
                                                        std::uint64_t* __restrict__ uniq_mask,
                                                        std::int32_t* __restrict__ uniq_n) {
     const int lane = static_cast<int>(threadIdx.x);
-    const std::int32_t lo = lane < nslots ? idx[lane] : -1;
-    const std::int32_t hi = (lane + 32) < nslots ? idx[lane + 32] : -1;
+    const std::int32_t v0 = lane < nslots ? idx[lane] : -1;
+    const std::int32_t v1 = (lane + 32) < nslots ? idx[lane + 32] : -1;
+    const std::int32_t v2 = (lane + 64) < nslots ? idx[lane + 64] : -1;
+    const std::int32_t v3 = (lane + 96) < nslots ? idx[lane + 96] : -1;
     std::int32_t count = 0;
     for (int s = 0; s < nslots; ++s) {
-        const std::int32_t e = __shfl(s < 32 ? lo : hi, s & 31);
-        const std::uint64_t mask =
-            static_cast<std::uint64_t>(__ballot(lo == e)) |
-            (static_cast<std::uint64_t>(__ballot(hi == e)) << 32);
-        if (__ffsll(static_cast<long long>(mask)) - 1 == s) {
-            if (lane == 0) {
-                uniq[count] = e;
-                uniq_mask[count] = mask;
-            }
-            ++count;
+        const std::int32_t e =
+            __shfl(s < 32 ? v0 : s < 64 ? v1 : s < 96 ? v2 : v3, s & 31);
+        const std::uint64_t w0 = static_cast<std::uint64_t>(__ballot(v0 == e)) |
+                                 (static_cast<std::uint64_t>(__ballot(v1 == e)) << 32);
+        const std::uint64_t w1 = static_cast<std::uint64_t>(__ballot(v2 == e)) |
+                                 (static_cast<std::uint64_t>(__ballot(v3 == e)) << 32);
+        const int first = w0 != 0 ? __ffsll(static_cast<long long>(w0)) - 1
+                          : w1 != 0 ? 64 + __ffsll(static_cast<long long>(w1)) - 1
+                                    : -1;
+        if (first != s) continue;
+        if (lane == 0) {
+            uniq[count]                         = e;
+            uniq_mask[kMoeMaskWords * count]     = w0;
+            uniq_mask[kMoeMaskWords * count + 1] = w1;
         }
+        ++count;
     }
     if (lane == 0) *uniq_n = count;
 }
@@ -158,7 +167,7 @@ void require(bool ok, const char* what) {
 void moe_route_decode(const float* router_logits, std::int32_t router_ld,
                       const float* shared_logits, const std::uint16_t* x_bf16, std::int32_t M,
                       const MoeDecodeWorkspace& ws, bool /*pdl*/, hipStream_t stream) {
-    require(M >= 1 && M <= kMoeMaxTokens, "moe_route_decode: M must be in 1..8");
+    require(M >= 1 && M <= kMoeMaxTokens, "moe_route_decode: M must be in 1..16");
     require(router_logits != nullptr && x_bf16 != nullptr, "moe_route_decode: null pointer");
     require(ws.idx != nullptr && ws.wts != nullptr && ws.sh_gate != nullptr && ws.xq != nullptr &&
                 ws.uniq != nullptr && ws.uniq_mask != nullptr && ws.uniq_n != nullptr,

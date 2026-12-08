@@ -9,7 +9,9 @@
 #include "core/model_dims.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
+#include "qwr/types.h"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace qwr::model {
@@ -55,6 +57,24 @@ struct alignas(16) StepDraftDists {
     kernels::DraftDistribution bridge[kStepMaxTokens];
     kernels::DraftDistribution next[kStepMaxTokens];
 };
+
+// The public ABI header (include/qwr/types.h) duplicates the step-width constants and the
+// StepIn/StepOut layout; nothing else ties the two definitions together. A mismatch corrupts the
+// mapped step I/O silently, so pin both the width and every array offset here.
+static_assert(dims::kMaxStepTokens == qwr::kMaxStepTokens, "step I/O width mismatch");
+static_assert(dims::kMaxGraphWidth == qwr::kMaxGraphWidth, "graph width mismatch");
+static_assert(sizeof(StepInDev) == sizeof(qwr::StepIn), "StepIn ABI size mismatch");
+static_assert(sizeof(StepOutDev) == sizeof(qwr::StepOut), "StepOut ABI size mismatch");
+static_assert(alignof(StepInDev) == alignof(qwr::StepIn), "StepIn ABI alignment mismatch");
+static_assert(alignof(StepOutDev) == alignof(qwr::StepOut), "StepOut ABI alignment mismatch");
+static_assert(offsetof(StepInDev, tokens) == offsetof(qwr::StepIn, tokens), "StepIn.tokens");
+static_assert(offsetof(StepInDev, drafts) == offsetof(qwr::StepIn, drafts), "StepIn.drafts");
+static_assert(offsetof(StepOutDev, licensed) == offsetof(qwr::StepOut, licensed),
+              "StepOut.licensed");
+static_assert(offsetof(StepOutDev, mtp_drafts) == offsetof(qwr::StepOut, mtp_drafts),
+              "StepOut.mtp_drafts");
+static_assert(offsetof(StepOutDev, target_gap) == offsetof(qwr::StepOut, target_gap),
+              "StepOut.target_gap");
 
 void step_copy(void* dst, const void* src, std::size_t bytes, hipStream_t s);
 void step_finish_single(const StepInDev* in, StepOutDev* out, hipStream_t s);

@@ -84,8 +84,13 @@ inline constexpr int32_t kDflashWindow     = 2048;
 inline constexpr int32_t kDflashSelectorRank = 256;
 inline constexpr int32_t kDflashSelectorTopK = 16;
 
-// Decode/verify step widths captured as HIP graphs (anchor + up to 7 drafts = 8 tokens).
-inline constexpr int32_t kMaxStepTokens = 8;
-inline constexpr int32_t kMaxGraphWidth = 8;
+// Decode/verify step widths captured as HIP graphs (anchor + up to 15 drafts = 16 tokens).
+// The steady-state verify width is still 8 (anchor + 7 drafts) until the second DFlash2 block
+// lands; 16 is the capacity needed by two chained 8-row draft blocks.
+inline constexpr int32_t kMaxStepTokens = 16;
+inline constexpr int32_t kMaxGraphWidth = 16;
+inline constexpr int32_t kMaxDrafts     = kMaxStepTokens - 1;                    // 15
+inline constexpr int32_t kDflashDraftsPerBlock = kDflashBlockSize - 1;          // 7
+inline constexpr int32_t kDflashMaxDrafts      = 2 * kDflashDraftsPerBlock;     // 14
 
 }  // namespace qwr::dims

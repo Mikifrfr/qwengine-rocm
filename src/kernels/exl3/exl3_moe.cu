@@ -1,4 +1,4 @@
-// EXL3 mixture-of-experts: decode/verify (T = 1..8) and eager prefill (T <= 512).
+// EXL3 mixture-of-experts: decode/verify (T = 1..16) and eager prefill (T <= 512).
 //
 // Geometry and slot layout follow kernels/moe/moe.h: 256 routed experts, top-8, hidden 2048,
 // inter 512, slot s = t * top_k + k. The routing itself (router logits -> idx/wts/sh_gate) is the
@@ -65,11 +65,17 @@ __device__ __forceinline__ void rotate_chunk(const Bf16* __restrict__ src,
     for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = __float2half_rn(v[i]);
 }
 
+// One 8-bit token byte out of an expert-major slot mask (`kMoeMaskWords` uint64 words).
+__device__ __forceinline__ u32 mask_byte(const std::uint64_t* __restrict__ mask, int t) {
+    return u32((mask[t >> 3] >> (8 * (t & 7))) & 0xffu);
+}
+
 // The masked slots of one unique expert, in token order (top-k never repeats an expert).
-__device__ __forceinline__ int mask_slots(std::uint64_t mask, std::int32_t (&slots)[kMoeMaxTokens]) {
+__device__ __forceinline__ int mask_slots(const std::uint64_t* __restrict__ mask,
+                                          std::int32_t (&slots)[kMoeMaxTokens]) {
     int n = 0;
     for (int t = 0; t < kMoeMaxTokens; ++t) {
-        const u32 km = u32((mask >> (8 * t)) & 0xffu);
+        const u32 km = mask_byte(mask, t);
         if (km != 0u) {
             const int k = __ffs(static_cast<int>(km)) - 1;
             slots[n++]  = t * kTopK + k;
@@ -79,28 +85,42 @@ __device__ __forceinline__ int mask_slots(std::uint64_t mask, std::int32_t (&slo
 }
 
 // --------------------------------------------------------------------------------------- dedup
-__global__ void dedup_kernel(const std::int32_t* __restrict__ idx, std::int32_t nslots,
-                             std::int32_t* __restrict__ uniq, std::uint64_t* __restrict__ mask,
-                             std::int32_t* __restrict__ uniq_n) {
-    if (threadIdx.x != 0) return;
+// Builds the (unique expert, slot-mask) list for up to kMoeSlots = 128 routed slots. One warp:
+// lane holds slots {lane, lane+32, lane+64, lane+96}; four ballots form the two 64-bit mask
+// words. A slot is emitted when it is the first set bit across both words, so the work list is
+// deterministic and in ascending first-occurrence order (identical to the old serial loop for
+// T <= 8).
+static_assert(kMoeSlots <= 128, "dedup: the 4-ballot mask covers at most 128 slots");
+__global__ void __launch_bounds__(32) dedup_kernel(const std::int32_t* __restrict__ idx,
+                                                   std::int32_t nslots,
+                                                   std::int32_t* __restrict__ uniq,
+                                                   std::uint64_t* __restrict__ mask,
+                                                   std::int32_t* __restrict__ uniq_n) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const std::int32_t v0 = lane < nslots ? idx[lane] : -1;
+    const std::int32_t v1 = lane + 32 < nslots ? idx[lane + 32] : -1;
+    const std::int32_t v2 = lane + 64 < nslots ? idx[lane + 64] : -1;
+    const std::int32_t v3 = lane + 96 < nslots ? idx[lane + 96] : -1;
     int n = 0;
-    for (int s = 0; s < nslots && s < 64; ++s) {
-        const std::int32_t e = idx[s];
-        int found            = -1;
-        for (int i = 0; i < n; ++i) {
-            if (uniq[i] == e) {
-                found = i;
-                break;
-            }
+    for (int s = 0; s < nslots; ++s) {
+        const std::int32_t e =
+            __shfl(s < 32 ? v0 : s < 64 ? v1 : s < 96 ? v2 : v3, s & 31);
+        const std::uint64_t w0 = static_cast<std::uint64_t>(__ballot(v0 == e)) |
+                                 (static_cast<std::uint64_t>(__ballot(v1 == e)) << 32);
+        const std::uint64_t w1 = static_cast<std::uint64_t>(__ballot(v2 == e)) |
+                                 (static_cast<std::uint64_t>(__ballot(v3 == e)) << 32);
+        const int first = w0 != 0 ? __ffsll(static_cast<long long>(w0)) - 1
+                          : w1 != 0 ? 64 + __ffsll(static_cast<long long>(w1)) - 1
+                                    : -1;
+        if (first != s) continue;
+        if (lane == 0) {
+            uniq[n]              = e;
+            mask[kMoeMaskWords * n]     = w0;
+            mask[kMoeMaskWords * n + 1] = w1;
         }
-        if (found < 0) {
-            uniq[n] = e;
-            mask[n] = 0ull;
-            found   = n++;
-        }
-        mask[found] |= (1ull << s);
+        ++n;
     }
-    *uniq_n = n;
+    if (lane == 0) *uniq_n = n;
 }
 
 // ------------------------------------------------------------------------------- rotate per expert
@@ -163,8 +183,10 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     const int warp       = static_cast<int>(threadIdx.x) >> 5;
     const int col0       = static_cast<int>(blockIdx.x) * 128;
     const std::int32_t e = uniq[blockIdx.y];
+    const std::uint64_t* mask =
+        uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
     std::int32_t slots[kMoeMaxTokens];
-    const int cnt = mask_slots(uniq_mask[blockIdx.y], slots);
+    const int cnt = mask_slots(mask, slots);
     if (cnt == 0) return;
 
     const int k      = ex.gate.k;
@@ -230,25 +252,28 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     }
     __syncthreads();
 
-    if (warp >= cnt) return;
-    float vg[4], vu[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        vg[i] = sY[0][warp][lane * 4 + i];
-        vu[i] = sY[1][warp][lane * 4 + i];
-    }
-    exl3::had128_wave_scaled(vg, lane);
-    exl3::had128_wave_scaled(vu, lane);
     const __half* svg =
         ex.gate.svh + static_cast<std::size_t>(e) * ex.gate_svh_stride + col0;
     const __half* svu = ex.up.svh + static_cast<std::size_t>(e) * ex.up_svh_stride + col0;
-    std::uint16_t* row = act + static_cast<std::size_t>(slots[warp]) * ex.gate.n + col0;
+    // One warp per masked slot was an 8-slot limit: an expert shared by more than 8 tokens
+    // dropped slots 8..15. Stride the epilogue over all masked slots instead.
+    for (int s = warp; s < cnt; s += kWarps) {
+        float vg[4], vu[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int c    = lane * 4 + i;
-        const float gv = vg[i] * __half2float(svg[c]);
-        const float uv = vu[i] * __half2float(svu[c]);
-        row[c]         = bf16_bits_of(silu(gv) * uv);
+        for (int i = 0; i < 4; ++i) {
+            vg[i] = sY[0][s][lane * 4 + i];
+            vu[i] = sY[1][s][lane * 4 + i];
+        }
+        exl3::had128_wave_scaled(vg, lane);
+        exl3::had128_wave_scaled(vu, lane);
+        std::uint16_t* row = act + static_cast<std::size_t>(slots[s]) * ex.gate.n + col0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c    = lane * 4 + i;
+            const float gv = vg[i] * __half2float(svg[c]);
+            const float uv = vu[i] * __half2float(svu[c]);
+            row[c]         = bf16_bits_of(silu(gv) * uv);
+        }
     }
 }
 
@@ -265,8 +290,10 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     const int warp       = static_cast<int>(threadIdx.x) >> 5;
     const int col0       = static_cast<int>(blockIdx.x) * 128;
     const std::int32_t e = uniq[blockIdx.y];
+    const std::uint64_t* mask =
+        uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
     std::int32_t slots[kMoeMaxTokens];
-    const int cnt = mask_slots(uniq_mask[blockIdx.y], slots);
+    const int cnt = mask_slots(mask, slots);
     if (cnt == 0) return;
 
     const int k      = ex.down.k;
@@ -313,15 +340,17 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     }
     __syncthreads();
 
-    if (warp >= cnt) return;
-    float v[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = sY[warp][lane * 4 + i];
-    exl3::had128_wave_scaled(v, lane);
     const __half* sv = ex.down.svh + static_cast<std::size_t>(e) * ex.down_svh_stride + col0;
-    float* dst = yrot + static_cast<std::size_t>(slots[warp]) * ex.down.n + col0;
+    for (int s = warp; s < cnt; s += kWarps) {
+        float v[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
+        for (int i = 0; i < 4; ++i) v[i] = sY[s][lane * 4 + i];
+        exl3::had128_wave_scaled(v, lane);
+        float* dst = yrot + static_cast<std::size_t>(slots[s]) * ex.down.n + col0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
+    }
 }
 
 // ---------------------------------------------------------------------------------------- combine
@@ -668,7 +697,7 @@ std::size_t exl3_moe_workspace_bytes(std::int32_t max_tokens) {
     bytes += align256(sizeof(std::uint16_t) * 2 * (slots + 1) * kHid); // xr (gate + up)
     bytes += align256(sizeof(float) * slots * kHid);                   // yrot
     bytes += align256(sizeof(std::int32_t) * slots);                   // uniq
-    bytes += align256(sizeof(std::uint64_t) * slots);                  // uniq_mask
+    bytes += align256(sizeof(std::uint64_t) * slots * kMoeMaskWords);  // uniq_mask
     bytes += 256;                                                      // uniq_n
     bytes += align256(sizeof(std::int32_t) * kMoeExperts);             // counts
     bytes += align256(sizeof(std::int32_t) * kMoeExperts);             // fill
@@ -696,7 +725,8 @@ Exl3MoeWorkspace make_exl3_moe_workspace(void* base, std::int32_t max_tokens) {
     ws.xr        = static_cast<std::uint16_t*>(take(sizeof(std::uint16_t) * 2 * (slots + 1) * kHid));
     ws.yrot      = static_cast<float*>(take(sizeof(float) * slots * kHid));
     ws.uniq      = static_cast<std::int32_t*>(take(sizeof(std::int32_t) * slots));
-    ws.uniq_mask = static_cast<std::uint64_t*>(take(sizeof(std::uint64_t) * slots));
+    ws.uniq_mask =
+        static_cast<std::uint64_t*>(take(sizeof(std::uint64_t) * slots * kMoeMaskWords));
     ws.uniq_n    = static_cast<std::int32_t*>(take(256));
     ws.counts    = static_cast<std::int32_t*>(take(sizeof(std::int32_t) * kMoeExperts));
     ws.fill      = static_cast<std::int32_t*>(take(sizeof(std::int32_t) * kMoeExperts));
@@ -710,7 +740,7 @@ Exl3MoeWorkspace make_exl3_moe_workspace(void* base, std::int32_t max_tokens) {
 // ----------------------------------------------------------------------------------------- decode
 void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
                         const Exl3MoeWorkspace& ws, hipStream_t stream) {
-    require(M >= 1 && M <= kMoeMaxTokens, "moe_up_decode: M must be 1..8");
+    require(M >= 1 && M <= kMoeMaxTokens, "moe_up_decode: M must be 1..16");
     require(ws.max_tokens >= M, "moe_up_decode: workspace too small for M");
     check_experts(ex, "moe_up_decode");
     require(x != nullptr && ws.idx != nullptr && ws.act != nullptr && ws.xr != nullptr &&
@@ -723,7 +753,9 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
     rot_up_kernel<<<rot_grid, kThreads, 0, stream>>>(x, ex, ws.idx, ws.xr, nslots);
     dedup_kernel<<<1, 32, 0, stream>>>(ws.idx, nslots, ws.uniq, ws.uniq_mask, ws.uniq_n);
 
-    const dim3 ugrid(kUpTiles, static_cast<unsigned>(kMoeSlots));
+    // uniq_n <= nslots; dispatching by the step's slot count keeps the T=8 grid at 64 blocks
+    // while covering all 128 slots (and all unique experts) at T=16.
+    const dim3 ugrid(kUpTiles, static_cast<unsigned>(nslots));
 #define QWR_EXL3_UP(B)                                                                          \
     up_decode_kernel<B><<<ugrid, kThreads, 0, stream>>>(ws.xr, ex, ws.uniq, ws.uniq_mask,       \
                                                         ws.uniq_n, nslots, ws.act)
@@ -744,7 +776,7 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
 void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const float* y_shared,
                                   const float* inj, float* X, const Exl3MoeWorkspace& ws,
                                   hipStream_t stream) {
-    require(M >= 1 && M <= kMoeMaxTokens, "moe_down_combine_decode: M must be 1..8");
+    require(M >= 1 && M <= kMoeMaxTokens, "moe_down_combine_decode: M must be 1..16");
     require(ws.max_tokens >= M, "moe_down_combine_decode: workspace too small for M");
     check_experts(ex, "moe_down_combine_decode");
     require(ws.act != nullptr && ws.xr != nullptr && ws.yrot != nullptr && ws.uniq != nullptr &&
@@ -757,7 +789,7 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
     rot_down_kernel<<<rot_grid, kThreads, 0, stream>>>(ws.act, ex, ws.idx, ws.xr, nslots);
 
-    const dim3 dgrid(kDnTiles, static_cast<unsigned>(kMoeSlots));
+    const dim3 dgrid(kDnTiles, static_cast<unsigned>(nslots));
 #define QWR_EXL3_DN(B)                                                                          \
     down_decode_kernel<B><<<dgrid, kThreads, 0, stream>>>(ws.xr, ex, ws.uniq, ws.uniq_mask,     \
                                                           ws.uniq_n, nslots, ws.yrot)
