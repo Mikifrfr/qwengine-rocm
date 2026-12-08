@@ -289,7 +289,7 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
     k::dflash_gr_mix(ws.gr_up, T, ws.Xn, ws.mix, dims::kHidden, s);
     k::dflash_f32_to_bf16(ws.mix, mix_out, T * dims::kHidden, s);
     mark(8);
-    if (prof) {
+    if (prof && T > 8) {
         (void)hipStreamSynchronize(s);
         float t[8];
         for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);

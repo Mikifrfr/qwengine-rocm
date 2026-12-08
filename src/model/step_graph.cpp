@@ -299,6 +299,7 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     if (rt_.has_ple()) {
         rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(),
                                       rt_.ple_staging_host());
+        rt_.sync_ple_rows(T, s);
     }
     if (dflash_) {
         rt_.note_dflash_tokens(std::span<const std::int32_t>(&anchor, 1));

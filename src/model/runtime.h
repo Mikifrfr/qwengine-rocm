@@ -102,6 +102,9 @@ public:
     }
 
     void reset_sequence();
+    // Copies the PLE rows just gathered into ple_staging_host() to the device staging buffer the
+    // forward pass reads (T * 16 rows of 72 B).
+    void sync_ple_rows(std::int32_t T, hipStream_t s);
     [[nodiscard]] std::int32_t position() const noexcept { return position_; }
     [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
 
@@ -141,6 +144,7 @@ private:
     std::unique_ptr<ModelState> state_;
     std::unique_ptr<WorkspaceBuffer> workspace_;
     MappedHostBuffer ple_buf_;
+    DeviceBuffer ple_dev_;
     std::unique_ptr<PinnedHostBuffer> input_staging_;
     std::unique_ptr<Forward> forward_;
     io::NgramHistory history_{};

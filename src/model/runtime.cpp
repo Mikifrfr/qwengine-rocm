@@ -195,7 +195,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     const std::size_t ple_bytes =
         ple_store_ ? std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes
                    : 0;
-    if (ple_bytes) ple_buf_ = MappedHostBuffer(ple_bytes);
+    if (ple_bytes) {
+        ple_buf_ = MappedHostBuffer(ple_bytes);
+        // The gather writes pinned host memory; reading it directly in ple_dequant costs one
+        // PCIe transaction per byte (16 scalar loads per 18 B block). Copy it to VRAM once per
+        // chunk instead, even if the small buffer lands in shared memory.
+        ple_dev_ = DeviceBuffer(ple_bytes + 256);
+    }
     input_staging_ = std::make_unique<PinnedHostBuffer>(
         sizeof(std::int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64));
 
@@ -204,7 +210,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.exl3             = exl3_mode ? exl3_weights_.get() : nullptr;
     ctx.state            = state_.get();
     ctx.ws               = &workspace_->get();
-    ctx.ple_rows         = ple_staging_device();
+    ctx.ple_rows         = ple_dev_.p ? static_cast<const std::uint8_t*>(ple_dev_.p)
+                                      : ple_staging_device();
     ctx.ple_weight_scale = ple_store_ ? ple_store_->weight_scale() : 1.0f;
     ctx.ple_conv_f32     = ple_conv_f32_;
     ctx.bg_stream        = bg_stream_;
@@ -229,6 +236,13 @@ ModelRuntime::~ModelRuntime() {
         if (aux_stream_) { (void)hipStreamSynchronize(aux_stream_); (void)hipStreamDestroy(aux_stream_); }
         (void)hipStreamDestroy(stream_);
     }
+}
+
+void ModelRuntime::sync_ple_rows(std::int32_t T, hipStream_t s) {
+    if (!ple_store_ || !ple_dev_.p || !ple_staging_host() || T <= 0) return;
+    const std::size_t bytes =
+        std::min(ple_buf_.size(), std::size_t(T) * dims::kPleHeads * dims::kPleRowBytes);
+    QWR_HIP_CHECK(hipMemcpyAsync(ple_dev_.p, ple_staging_host(), bytes, hipMemcpyHostToDevice, s));
 }
 
 void ModelRuntime::reset_sequence() {
@@ -326,7 +340,17 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
     Workspace& w     = ws();
     const std::int32_t p0 = position_;
     auto* stage = static_cast<std::int32_t*>(input_staging_->data());
+    static const bool wp = std::getenv("QWR_PREFILL_PROFILE") != nullptr;
+    using clk = std::chrono::steady_clock;
+    const auto wt0 = clk::now();
+    auto wms = [&](const char* what, clk::time_point a, clk::time_point b) {
+        if (wp) {
+            std::printf("[pchunk] %-10s %.2f ms\n", what,
+                        std::chrono::duration<double, std::milli>(b - a).count());
+        }
+    };
     QWR_HIP_CHECK(hipStreamSynchronize(stream_));
+    const auto wt1 = clk::now();
     std::memcpy(stage, tokens, sizeof(std::int32_t) * std::size_t(T));
     stage[T]     = has_next ? next : 0;
     std::int32_t* pos = stage + T + 1;
@@ -335,9 +359,12 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
                                  hipMemcpyHostToDevice, stream_));
     QWR_HIP_CHECK(hipMemcpyAsync(w.positions, pos, sizeof(std::int32_t) * std::size_t(T),
                                  hipMemcpyHostToDevice, stream_));
+    const auto wt2 = clk::now();
     if (ple_store_ && ple_staging_host()) {
         ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
     }
+    const auto wt3 = clk::now();
+    sync_ple_rows(T, stream_);
 
     StepIo io;
     io.T             = T;
@@ -349,6 +376,7 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
     io.ple_prev2     = history_.prev2;
 
     forward_->embed(io, stream_);
+    const auto wt4 = clk::now();
     if (hooks && hooks->after_layer) {
         QWR_HIP_CHECK(hipStreamSynchronize(stream_));
         hooks->after_layer(-1, p0, T);
@@ -382,7 +410,18 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
             forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
         }
     }
+    const auto wt5 = clk::now();
     QWR_HIP_CHECK(hipStreamSynchronize(stream_));
+    const auto wt6 = clk::now();
+    if (wp) {
+        wms("sync", wt0, wt1);
+        wms("memcpy", wt1, wt2);
+        wms("gather", wt2, wt3);
+        wms("embed", wt3, wt4);
+        wms("layers", wt4, wt5);
+        wms("drain", wt5, wt6);
+        wms("total", wt0, wt6);
+    }
     history_ = history_.advanced(tokens, T, dims::kEosToken);
     position_ += T;
     last_rows_ = T;
