@@ -418,9 +418,19 @@ __global__ __launch_bounds__(kThreads) void up_prefill_kernel(
     const std::int32_t* __restrict__ tiles_n, const std::int32_t* __restrict__ slot_list,
     std::int32_t nslots, std::uint16_t* __restrict__ act) {
     if (static_cast<int>(blockIdx.y) >= *tiles_n) return;
-    __shared__ __align__(16) __half sA[2][16][128];
-    __shared__ __align__(16) __half sB[kWarps][16][16];
-    __shared__ float sY[2][16][128];
+    // sA/sB are dead before the output transform, so sY aliases them: 28.7 KB -> 21 KB, which
+    // takes the up kernel from 2 to 3 blocks/CU (the 136/24 pitches are bank-conflict padding).
+    struct KStage {
+        __half sA[2][16][136];
+        __half sB[kWarps][16][24];
+    };
+    __shared__ __align__(16) union {
+        KStage k;
+        float sY[2][16][128];
+    } sm;
+    auto& sA = sm.k.sA;
+    auto& sB = sm.k.sB;
+    auto& sY = sm.sY;
 
     const int4 tile       = tiles[blockIdx.y];
     const std::int32_t e  = tile.x;
@@ -470,7 +480,7 @@ __global__ __launch_bounds__(kThreads) void up_prefill_kernel(
             // activation tile [slot][k]; D[c_row = slot][c_col = n].
             wmma::FragmentAB<_Float16> fa;
             wmma::FragmentAB<_Float16> fb;
-            wmma::load_ldmatrix(fb, reinterpret_cast<const _Float16*>(&sA[0][0][kk * 16]), 128);
+            wmma::load_ldmatrix(fb, reinterpret_cast<const _Float16*>(&sA[0][0][kk * 16]), 136);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const __half2 hg = fg[j >> 1];
@@ -478,11 +488,11 @@ __global__ __launch_bounds__(kThreads) void up_prefill_kernel(
                     (j & 1) ? __high2half(hg) : __low2half(hg);
             }
             __syncwarp();
-            wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sB[warp][0][0]), 16);
+            wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sB[warp][0][0]), 24);
             wmma::mma_f32(acc_g, fa, fb);
             __syncwarp();
 
-            wmma::load_ldmatrix(fb, reinterpret_cast<const _Float16*>(&sA[1][0][kk * 16]), 128);
+            wmma::load_ldmatrix(fb, reinterpret_cast<const _Float16*>(&sA[1][0][kk * 16]), 136);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const __half2 hu = fu[j >> 1];
@@ -490,7 +500,7 @@ __global__ __launch_bounds__(kThreads) void up_prefill_kernel(
                     (j & 1) ? __high2half(hu) : __low2half(hu);
             }
             __syncwarp();
-            wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sB[warp][0][0]), 16);
+            wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sB[warp][0][0]), 24);
             wmma::mma_f32(acc_u, fa, fb);
             __syncwarp();
         }
@@ -533,9 +543,17 @@ __global__ __launch_bounds__(kThreads) void down_prefill_kernel(
     const std::int32_t* __restrict__ tiles_n, const std::int32_t* __restrict__ slot_list,
     float* __restrict__ yrot) {
     if (static_cast<int>(blockIdx.y) >= *tiles_n) return;
-    __shared__ __align__(16) __half sA[16][128];
-    __shared__ __align__(16) __half sB[kWarps][16][16];
-    __shared__ float sY[16][128];
+    struct KStage {
+        __half sA[16][136];
+        __half sB[kWarps][16][24];
+    };
+    __shared__ __align__(16) union {
+        KStage k;
+        float sY[16][128];
+    } sm;
+    auto& sA = sm.k.sA;
+    auto& sB = sm.k.sB;
+    auto& sY = sm.sY;
 
     const int4 tile       = tiles[blockIdx.y];
     const std::int32_t e  = tile.x;
@@ -579,8 +597,8 @@ __global__ __launch_bounds__(kThreads) void down_prefill_kernel(
             __syncwarp();
             wmma::FragmentAB<_Float16> fa;
             wmma::FragmentAB<_Float16> fb;
-            wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sB[warp][0][0]), 16);
-            wmma::load_ldmatrix(fb, reinterpret_cast<const _Float16*>(&sA[0][kk * 16]), 128);
+            wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sB[warp][0][0]), 24);
+            wmma::load_ldmatrix(fb, reinterpret_cast<const _Float16*>(&sA[0][kk * 16]), 136);
             wmma::mma_f32(acc, fa, fb);
             __syncwarp();
         }
