@@ -462,13 +462,31 @@ void Forward::exl3_ple(const StepIo& io, hipStream_t s) {
     Workspace& ws = *ctx_.ws;
     const Exl3PleWeights& w = ctx_.exl3->ple();
     if (!ctx_.ple_rows || !w.present) return;
+    static const bool prof = std::getenv("QWR_PLE_PROFILE") != nullptr;
+    static hipEvent_t ev[5] = {};
+    if (prof && ev[0] == nullptr) {
+        for (auto& e : ev) (void)hipEventCreate(&e);
+    }
+    auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
+    mark(0);
     k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+    mark(1);
     exl3_linear(w.key, ws.E, io.T, k::linear_store_bf16(ws.K), s);
+    mark(2);
     exl3_linear(w.value, ws.E, io.T, k::linear_store_bf16(ws.V), s);
+    mark(3);
     const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data,
                                ctx_.ple_conv_f32};
     k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(), ws.c_record, io.T,
                /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s);
+    mark(4);
+    if (prof && io.pass == Pass::Prefill) {
+        (void)hipStreamSynchronize(s);
+        float t[4];
+        for (int i = 0; i < 4; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+        std::printf("[ple] T=%d dequant=%.2f key=%.2f value=%.2f mix=%.2f ms\n", io.T, t[0], t[1],
+                    t[2], t[3]);
+    }
 }
 
 void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
@@ -695,7 +713,8 @@ void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool c
     }
     static const bool kEvDec = std::getenv("QWR_PROFILE_EV_DEC") != nullptr;
     const bool ev_allowed =
-        kEvProfile && (io.pass == Pass::Prefill || (kEvDec && io.pass == Pass::Decode));
+        kEvProfile && (io.pass == Pass::Prefill ||
+                       (kEvDec && (io.pass == Pass::Decode || io.pass == Pass::Verify)));
     bool capturing        = false;
     if (ev_allowed && l == 0) {
         hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;

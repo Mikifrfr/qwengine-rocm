@@ -320,8 +320,10 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
     const std::size_t row_bytes = static_cast<std::size_t>(params_.row_bytes);
 #if defined(_WIN32)
     // Batch the random page-ins before the worker pool copies: faulting 8k rows one at a time was
-    // the single largest non-GPU cost of a 512-token prefill chunk (10.6 ms).
-    {
+    // the single largest non-GPU cost of a 512-token prefill chunk (10.6 ms). The syscall itself
+    // costs ~1-3 ms, so it is only worth it for bulk (prefill) gathers; a 1-token decode step
+    // reads 16 rows and must stay on the plain memcpy path.
+    if (n >= 256) {
         static thread_local std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
         ranges.resize(n);
         for (std::size_t i = 0; i < n; ++i) {
@@ -329,7 +331,7 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
                 const_cast<std::uint8_t*>(base_ + ids[i] * row_bytes);
             ranges[i].NumberOfBytes = row_bytes;
         }
-        (void)PrefetchVirtualMemory(GetCurrentProcess(), n, ranges.data(), 0);
+        (void)PrefetchVirtualMemory(GetCurrentProcess(), static_cast<SIZE_T>(n), ranges.data(), 0);
     }
 #endif
     if (T <= kStackMaxT) {
