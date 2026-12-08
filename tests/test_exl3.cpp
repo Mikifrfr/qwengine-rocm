@@ -617,10 +617,10 @@ void test_moe() {
                                                   view(ddtr, ddsu, ddsv, kInt, kHid), kE);
 
     std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-    const int max_tokens = 32;
+    const int max_tokens = 128;
     DevBuf dws;
     dws.alloc(exl3_moe_workspace_bytes(max_tokens));
-    const Exl3MoeWorkspace ws = make_exl3_moe_workspace(dws.p, max_tokens);
+    Exl3MoeWorkspace ws = make_exl3_moe_workspace(dws.p, max_tokens);
 
     struct Routing {
         const char* name;
@@ -834,7 +834,7 @@ void test_moe() {
 
     // Prefill (expert-grouped WMMA) must agree with the decode path on the same tokens, including
     // with more slots per expert than the 16-wide prefill tile (T = 32 -> 256 slots).
-    for (int T : {8, 32}) {
+    for (int T : {8, 32, 96}) {
         const int slots = T * topk;
         std::vector<std::int32_t> idx(slots);
         std::vector<float> wts(slots, 1.0f / topk), sh_gate(T, 0.5f);
@@ -878,6 +878,67 @@ void test_moe() {
         CHECK(rr <= 1e-3);
         CHECK(hipMemset(dX.p, 0, dX.sz) == hipSuccess);
     }
+
+    // 64-slot hot tiles must be bit-identical to the 16-slot cold path: the k order and the output
+    // transform are unchanged, only the tile grouping differs. T=63 stays entirely cold; T=64 has
+    // one full hot tile per expert and T=79/96/128 add cold remainders.
+    std::printf("hot vs cold prefill (bitwise):\n");
+    for (int T : {8, 32, 63, 64, 79, 96, 128}) {
+        const int slots = T * topk;
+        std::vector<std::int32_t> idx(slots);
+        std::vector<float> wts(slots, 1.0f / topk), sh_gate(T, 0.5f);
+        std::vector<float> inj(static_cast<std::size_t>(T) * 4, 0.5f);
+        std::vector<float> y_shared(static_cast<std::size_t>(T) * kHid, 0.25f);
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < topk; ++k) idx[t * topk + k] = (t + k) % kE;
+        std::vector<Bf16> x(static_cast<std::size_t>(T) * kHid);
+        for (auto& v : x) v = float_to_bf16(u(rng));
+        std::vector<float> X0(static_cast<std::size_t>(T) * 4 * kHid);
+        for (auto& v : X0) v = u(rng);
+
+        DevBuf dx, dinj, dsh, dys, dX;
+        dx.upload(x.data(), x.size() * 2);
+        dinj.upload(inj.data(), inj.size() * 4);
+        dsh.upload(sh_gate.data(), sh_gate.size() * 4);
+        dys.upload(y_shared.data(), y_shared.size() * 4);
+        hipMemcpy(ws.idx, idx.data(), sizeof(std::int32_t) * slots, hipMemcpyHostToDevice);
+        hipMemcpy(ws.wts, wts.data(), sizeof(float) * slots, hipMemcpyHostToDevice);
+        hipMemcpy(ws.sh_gate, sh_gate.data(), sizeof(float) * T, hipMemcpyHostToDevice);
+
+        auto run = [&](std::int32_t hot_min, std::vector<std::uint16_t>& act,
+                       std::vector<float>& yrot, std::vector<float>& X) {
+            ws.hot_min = hot_min;
+            dX.upload(X0.data(), X0.size() * 4);
+            exl3_moe_prefill(dx.as<Bf16>(), T, dev, dys.as<float>(), dinj.as<float>(),
+                             dX.as<float>(), ws, nullptr);
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+            act.resize(static_cast<std::size_t>(slots) * kInt);
+            yrot.resize(static_cast<std::size_t>(slots) * kHid);
+            X.resize(X0.size());
+            hipMemcpy(act.data(), ws.act, act.size() * 2, hipMemcpyDeviceToHost);
+            hipMemcpy(yrot.data(), ws.yrot, yrot.size() * 4, hipMemcpyDeviceToHost);
+            dX.download(X.data(), X.size() * 4);
+            std::int32_t hn = 0;
+            hipMemcpy(&hn, ws.hot_tiles_n, sizeof(hn), hipMemcpyDeviceToHost);
+            return hn;
+        };
+        std::vector<std::uint16_t> act_c, act_h;
+        std::vector<float> y_c, y_h, X_c, X_h;
+        const int hn_c = run(0, act_c, y_c, X_c);
+        const int hn_h = run(64, act_h, y_h, X_h);
+        const bool same_act = std::memcmp(act_c.data(), act_h.data(), act_c.size() * 2) == 0;
+        const bool same_y   = std::memcmp(y_c.data(), y_h.data(), y_c.size() * 4) == 0;
+        const bool same_x   = std::memcmp(X_c.data(), X_h.data(), X_c.size() * 4) == 0;
+        std::printf("    T=%3d hot=%d (cold run 0) act %s yrot %s X %s\n", T, hn_h,
+                    same_act ? "same" : "DIFF", same_y ? "same" : "DIFF",
+                    same_x ? "same" : "DIFF");
+        CHECK(hn_c == 0);
+        CHECK(hn_h == kE * (T / 64));
+        CHECK(same_act);
+        CHECK(same_y);
+        CHECK(same_x);
+    }
+    ws.hot_min = 64;
 }
 
 }  // namespace
