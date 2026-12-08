@@ -12,7 +12,9 @@
 //
 // LDS budget: stage 1 stages K only (q is read straight from the workspace; the 16 lanes that share
 // a q row hit the same address, so the broadcast costs one transaction per row) because K + Q + L
-// would exceed 64 KiB. Stage 2 keeps the 16-row state tile resident for the whole sequence.
+// would exceed 64 KiB. Stage 2 keeps only the state tile, Aqk and v_new resident (~30 KiB), so two
+// of its CTAs fit one CU; W, q and the decayed keys stream from the workspace with the same
+// one-address-per-row pattern.
 
 #include "kernels/gdn/gdn.h"
 #include "kernels/gdn/layout.h"
@@ -116,7 +118,6 @@ constexpr int kD       = 128;      // head dim
 constexpr int kPad     = kD + 4;   // padded FP32 row stride of the [64][128] LDS tiles
 constexpr int kApad    = kBT + 4;  // padded row stride of the [64][64] LDS tiles
 constexpr int kPrefThreads = 256;
-constexpr int kVTile   = 16;       // value rows per scan CTA
 constexpr std::size_t kAlign = 256;
 
 void require(bool condition, const char* message) {
@@ -192,6 +193,41 @@ static __global__ void __launch_bounds__(256)
     st4((is_key ? kn : qn) + r * kHeadDim + d,
         make_float4(raw.value[0] * scale, raw.value[1] * scale, raw.value[2] * scale,
                     raw.value[3] * scale));
+}
+
+// One column of the WY forward substitution (I + L) x = rhs over the chunk's 64 rows, fully
+// unrolled so every x[] index is a compile-time constant and the array stays in registers. The
+// right-hand side is a template parameter rather than a runtime flag: a `c ? a : b` seed makes the
+// compiler branch per row, which turns x[] into an addressable local array (272 B of stack, 800
+// spill slots) and costs most of this kernel's time.
+template <bool kValueSide>
+__device__ __forceinline__ void wy_solve_column(const float* __restrict__ L,
+                                                const float* __restrict__ scale,
+                                                const float* __restrict__ kcol,
+                                                const hip_bfloat16* __restrict__ vcol,
+                                                float* __restrict__ dst) {
+    float x[kBT];
+#pragma unroll
+    for (int i = 0; i < kBT; ++i) {
+        const float seed =
+            kValueSide ? bf16_to_f32(vcol[static_cast<std::int64_t>(i) * kConvChannels])
+                       : kcol[i * kPad];
+        const float* __restrict__ li = L + i * kBT;
+        float rhs = scale[i] * seed;
+#pragma unroll
+        for (int j = 0; j < i / 4; ++j) {
+            const float4 l = ld4(li + 4 * j);
+            rhs           = fmaf(-l.x, x[4 * j + 0], rhs);
+            rhs           = fmaf(-l.y, x[4 * j + 1], rhs);
+            rhs           = fmaf(-l.z, x[4 * j + 2], rhs);
+            rhs           = fmaf(-l.w, x[4 * j + 3], rhs);
+        }
+#pragma unroll
+        for (int j = (i / 4) * 4; j < i; ++j) rhs = fmaf(-li[j], x[j], rhs);
+        x[i] = rhs;
+    }
+#pragma unroll
+    for (int i = 0; i < kBT; ++i) dst[static_cast<std::int64_t>(i) * kValueDim] = x[i];
 }
 
 // Stage 1, one CTA per (chunk, value head): decays, L, Aqk and the WY solve for U and W.
@@ -284,85 +320,91 @@ static __global__ void __launch_bounds__(kPrefThreads)
     }
     __syncthreads();
 
-    // Forward substitution, one column per thread: columns 0..127 solve U, 128..255 solve W.
-    const bool is_u = tid < kD;
-    const int col   = tid & (kD - 1);
+    // Forward substitution, one column per thread: columns 0..127 solve U, 128..255 solve W. The
+    // group is warp-uniform (128 is a multiple of the wave size), so branching once here keeps the
+    // column loops branch-free.
+    const int col = tid & (kD - 1);
     const hip_bfloat16* vcol = v + t0 * kConvChannels + static_cast<std::int64_t>(h) * kD + col;
-    float x[kBT];
-    // Fully unrolled so x[j] has a constant index and stays in registers (a dynamic index spills
-    // the 64-float array to local memory; that was 80 ms/layer).
-#pragma unroll
-    for (int i = 0; i < kBT; ++i) {
-        float rhs = is_u ? Bt[i] * bf16_to_f32(vcol[static_cast<std::int64_t>(i) * kConvChannels])
-                         : BtEg[i] * Ks[i * kPad + col];
-#pragma unroll
-        for (int j = 0; j < kBT; ++j) {
-            if (j < i) rhs = fmaf(-L[i * kBT + j], x[j], rhs);
-        }
-        x[i] = rhs;
+    float* const dst = (tid < kD ? ws.U : ws.W) + (t0 * kValueHeads + h) * kD + col;
+    if (tid < kD) {
+        wy_solve_column<true>(L, Bt, Ks + col, vcol, dst);
+    } else {
+        wy_solve_column<false>(L, BtEg, Ks + col, vcol, dst);
     }
-    float* const dst = (is_u ? ws.U : ws.W) + (t0 * kValueHeads + h) * kD + col;
-#pragma unroll
-    for (int i = 0; i < kBT; ++i) dst[static_cast<std::int64_t>(i) * kValueDim] = x[i];
 }
 
-// Stage 2, one CTA per (value head, 16-row value tile), sequential over chunks: v_new, outputs and
-// the state update. The state tile stays in LDS for the whole sequence.
-constexpr int kScanSmemFloats = kVTile * kPad + kBT * kPad + kBT * kApad + kBT * kVTile + 2 * kBT;
-static_assert(kScanSmemFloats * static_cast<int>(sizeof(float)) <= 64 * 1024,
-              "prefill stage-2 LDS budget");
+// Stage 2, one CTA per (value head, kVT-row value tile), sequential over chunks: v_new, outputs and
+// the state update. Only the state tile, Aqk and v_new are resident in LDS (~30 KiB at kVT = 16,
+// ~24 KiB at kVT = 8), so two of these CTAs fit one CU. W, q e^G and the decayed keys stream from
+// the workspace: every lane group that shares a row hits one address, so a wave's load touches
+// kBT / threads-per-token 16-byte segments.
+template <int kVT>
+struct ScanTile {
+    static constexpr int kPerToken = kPrefThreads / kBT;  // threads that share a token
+    static constexpr int kRows     = kVT / kPerToken;     // value rows per thread (phases a, b)
+    static constexpr int kRowsC    = kVT / 4;             // value rows per thread (phase c)
+    static constexpr int kFloats   = kVT * kPad + kBT * kApad + kBT * kVT + 2 * kBT;
+    static_assert(kVT % kPerToken == 0, "scan tile rows must divide the thread groups");
+    static_assert(kVT % 4 == 0, "scan tile row count must divide the phase-c thread groups");
+};
 
+template <int kVT>
 static __global__ void __launch_bounds__(kPrefThreads)
     chunk_scan_kernel(const float* state_in, float* state_out, hip_bfloat16* __restrict__ out,
                       ChunkBuffers ws, int chunks) {
+    using Tile = ScanTile<kVT>;
     extern __shared__ float4 smem4[];
-    float* const S   = reinterpret_cast<float*>(smem4);  // [16][kPad] state rows v0..v0+15
-    float* const buf = S + kVTile * kPad;                // [64][kPad] W, then Q e^G, then K decay
-    float* const A   = buf + kBT * kPad;                 // [64][kApad]
-    float* const Vn  = A + kBT * kApad;                  // [64][16]
-    float* const eg  = Vn + kBT * kVTile;                // [64]
+    float* const S   = reinterpret_cast<float*>(smem4);  // [kVT][kPad] state rows v0..v0+kVT-1
+    float* const A   = S + kVT * kPad;                   // [64][kApad] Aqk copy
+    float* const Vn  = A + kBT * kApad;                  // [64][kVT] v_new
+    float* const eg  = Vn + kBT * kVT;                   // [64]
     float* const ekd = eg + kBT;                         // [64]
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int h    = static_cast<int>(blockIdx.x);
     const int qh   = h % kQkHeads;
-    const int v0   = static_cast<int>(blockIdx.y) * kVTile;
+    const int v0   = static_cast<int>(blockIdx.y) * kVT;
     const std::int64_t state_base = (static_cast<std::int64_t>(h) * kD + v0) * kD;
 
-    for (int i = tid; i < kVTile * (kD / 4); i += kPrefThreads) {
+    for (int i = tid; i < kVT * (kD / 4); i += kPrefThreads) {
         const int r  = i / (kD / 4);
         const int c4 = (i % (kD / 4)) * 4;
         st4(S + r * kPad + c4, ld4(state_in + state_base + r * kD + c4));
     }
 
-    // Phases a/b: thread (t, vg) owns token t and value rows vg + 4r (phase c has its own tiling).
-    const int t  = tid / 4;
-    const int vg = tid % 4;
+    // Phases a/b: thread (t, vg) owns token t and value rows vg + kPerToken * r (phase c has its
+    // own tiling).
+    const int t  = tid / Tile::kPerToken;
+    const int vg = tid % Tile::kPerToken;
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const std::int64_t t0 = static_cast<std::int64_t>(chunk) * kBT;
-        for (int i = tid; i < kBT * (kD / 4); i += kPrefThreads) {
-            const int r  = i / (kD / 4);
-            const int c4 = (i % (kD / 4)) * 4;
-            st4(buf + r * kPad + c4, ld4(ws.W + ((t0 + r) * kValueHeads + h) * kD + c4));
-        }
         if (tid < kBT) {
             eg[tid]  = ws.eg[(t0 + tid) * kValueHeads + h];
             ekd[tid] = ws.ekd[(t0 + tid) * kValueHeads + h];
         }
-        float acc[4];
+        const std::int64_t row = (t0 + t) * kValueHeads + h;
+        const float* const wrow = ws.W + row * kD;
+        const float* const qrow = ws.qn + ((t0 + t) * kQkHeads + qh) * kD;
+        const float* const aqk =
+            ws.aqk + (static_cast<std::int64_t>(chunk) * kValueHeads + h) * kBT * kBT;
+        float acc[Tile::kRows];
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            acc[r] = ws.U[((t0 + t) * kValueHeads + h) * kD + v0 + vg + 4 * r];
+        for (int r = 0; r < Tile::kRows; ++r)
+            acc[r] = ws.U[row * kD + v0 + vg + Tile::kPerToken * r];
+        for (int i = tid; i < kBT * (kBT / 4); i += kPrefThreads) {
+            const int r  = i / (kBT / 4);
+            const int c4 = (i % (kBT / 4)) * 4;
+            st4(A + r * kApad + c4, ld4(aqk + r * kBT + c4));
         }
         __syncthreads();
 
         // (a) v_new = U - W S^T.
         for (int c = 0; c < kD; c += 4) {
-            const float4 w = ld4(buf + t * kPad + c);
+            const float4 w = ld4(wrow + c);
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const float4 s = ld4(S + (vg + 4 * r) * kPad + c);
+            for (int r = 0; r < Tile::kRows; ++r) {
+                const float4 s = ld4(S + (vg + Tile::kPerToken * r) * kPad + c);
                 acc[r] = fmaf(-w.x, s.x, acc[r]);
                 acc[r] = fmaf(-w.y, s.y, acc[r]);
                 acc[r] = fmaf(-w.z, s.z, acc[r]);
@@ -370,113 +412,138 @@ static __global__ void __launch_bounds__(kPrefThreads)
             }
         }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) Vn[t * kVTile + vg + 4 * r] = acc[r];
+        for (int r = 0; r < Tile::kRows; ++r) Vn[t * kVT + vg + Tile::kPerToken * r] = acc[r];
         __syncthreads();
 
         // (b) outputs from the pre-chunk state and the intra-chunk term.
-        for (int i = tid; i < kBT * (kD / 4); i += kPrefThreads) {
-            const int r  = i / (kD / 4);
-            const int c4 = (i % (kD / 4)) * 4;
-            st4(buf + r * kPad + c4,
-                scale4(ld4(ws.qn + ((t0 + r) * kQkHeads + qh) * kD + c4), eg[r]));
-        }
-        const float* const aqk =
-            ws.aqk + (static_cast<std::int64_t>(chunk) * kValueHeads + h) * kBT * kBT;
-        for (int i = tid; i < kBT * (kBT / 4); i += kPrefThreads) {
-            const int r  = i / (kBT / 4);
-            const int c4 = (i % (kBT / 4)) * 4;
-            st4(A + r * kApad + c4, ld4(aqk + r * kBT + c4));
-        }
-        __syncthreads();
-        float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float o[Tile::kRows] = {};
+        const float egt      = eg[t];
         for (int c = 0; c < kD; c += 4) {
-            const float4 q = ld4(buf + t * kPad + c);
+            const float4 q = scale4(ld4(qrow + c), egt);
 #pragma unroll
-            for (int r = 0; r < 4; ++r) o[r] = dot4(q, ld4(S + (vg + 4 * r) * kPad + c), o[r]);
+            for (int r = 0; r < Tile::kRows; ++r) {
+                o[r] = dot4(q, ld4(S + (vg + Tile::kPerToken * r) * kPad + c), o[r]);
+            }
         }
         for (int s = 0; s <= t; s += 4) {
             const float4 a = ld4(A + t * kApad + s);
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int vr = vg + 4 * r;
-                o[r] = fmaf(a.x, Vn[(s + 0) * kVTile + vr], o[r]);
-                o[r] = fmaf(a.y, Vn[(s + 1) * kVTile + vr], o[r]);
-                o[r] = fmaf(a.z, Vn[(s + 2) * kVTile + vr], o[r]);
-                o[r] = fmaf(a.w, Vn[(s + 3) * kVTile + vr], o[r]);
+            for (int r = 0; r < Tile::kRows; ++r) {
+                const int vr = vg + Tile::kPerToken * r;
+                o[r] = fmaf(a.x, Vn[(s + 0) * kVT + vr], o[r]);
+                o[r] = fmaf(a.y, Vn[(s + 1) * kVT + vr], o[r]);
+                o[r] = fmaf(a.z, Vn[(s + 2) * kVT + vr], o[r]);
+                o[r] = fmaf(a.w, Vn[(s + 3) * kVT + vr], o[r]);
             }
         }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            out[(t0 + t) * kValueDim + static_cast<std::int64_t>(h) * kD + v0 + vg + 4 * r] =
-                to_bf16(o[r] * kOutputScale);
+        for (int r = 0; r < Tile::kRows; ++r) {
+            out[(t0 + t) * kValueDim + static_cast<std::int64_t>(h) * kD + v0 + vg +
+                Tile::kPerToken * r] = to_bf16(o[r] * kOutputScale);
         }
         __syncthreads();
 
         // (c) S = S e^{G_63} + sum_t v_new_t (k_t e^{G_63 - G_t})^T.
-        for (int i = tid; i < kBT * (kD / 4); i += kPrefThreads) {
-            const int r  = i / (kD / 4);
-            const int c4 = (i % (kD / 4)) * 4;
-            st4(buf + r * kPad + c4,
-                scale4(ld4(ws.kn + ((t0 + r) * kQkHeads + qh) * kD + c4), ekd[r]));
-        }
         const float dl = ws.dlast[chunk * kValueHeads + h];
-        __syncthreads();
         {
-            // Thread (vq, kq, half): state rows 4vq..4vq+3, key columns 4kq..4kq+3, tokens
+            // Thread (vq, kq, half): state rows kRowsC*vq.., key columns 4kq..4kq+3, tokens
             // [32 half, 32 half + 32). The upper half's partial sums go through A (free after
             // phase b) and the lower half adds them after its own tokens.
-            const int vq   = tid / 64;
-            const int kq   = (tid / 2) % 32;
-            const int half = tid % 2;
-            float4 st[4];
+            constexpr int kRc = Tile::kRowsC;
+            const int vq      = tid / 64;
+            const int kq      = (tid / 2) % 32;
+            const int half    = tid % 2;
+            const int r0      = kRc * vq;
+            float4 st[kRc];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                st[r] = half == 0 ? scale4(ld4(S + (4 * vq + r) * kPad + 4 * kq), dl)
+            for (int r = 0; r < kRc; ++r) {
+                st[r] = half == 0 ? scale4(ld4(S + (r0 + r) * kPad + 4 * kq), dl)
                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
+            const float* const kbase =
+                ws.kn + ((t0 + half * (kBT / 2)) * kQkHeads + qh) * kD + 4 * kq;
 #pragma unroll 4
             for (int i = 0; i < kBT / 2; ++i) {
                 const int tt    = half * (kBT / 2) + i;
-                const float4 kd = ld4(buf + tt * kPad + 4 * kq);
-                const float4 vn = ld4(Vn + tt * kVTile + 4 * vq);
-                const float vr[4] = {vn.x, vn.y, vn.z, vn.w};
+                const float4 kd = scale4(
+                    ld4(kbase + static_cast<std::int64_t>(i) * kQkHeads * kD), ekd[tt]);
+                float vr[kRc];
+                if constexpr (kRc == 4) {
+                    const float4 vn = ld4(Vn + tt * kVT + r0);
+                    vr[0]           = vn.x;
+                    vr[1]           = vn.y;
+                    vr[2]           = vn.z;
+                    vr[3]           = vn.w;
+                } else {
+                    const float2 vn = load_vec<float2>(Vn + tt * kVT + r0);
+                    vr[0]           = vn.x;
+                    vr[1]           = vn.y;
+                }
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < kRc; ++r) {
                     st[r].x = fmaf(kd.x, vr[r], st[r].x);
                     st[r].y = fmaf(kd.y, vr[r], st[r].y);
                     st[r].z = fmaf(kd.z, vr[r], st[r].z);
                     st[r].w = fmaf(kd.w, vr[r], st[r].w);
                 }
             }
-            float* const partial = A;  // [16][128]
+            float* const partial = A;  // [kVT][128]
             if (half == 1) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) st4(partial + (4 * vq + r) * kD + 4 * kq, st[r]);
+                for (int r = 0; r < kRc; ++r) st4(partial + (r0 + r) * kD + 4 * kq, st[r]);
             }
             __syncthreads();
             if (half == 0) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const float4 pp = ld4(partial + (4 * vq + r) * kD + 4 * kq);
-                    st4(S + (4 * vq + r) * kPad + 4 * kq,
-                        make_float4(st[r].x + pp.x, st[r].y + pp.y, st[r].z + pp.z, st[r].w + pp.w));
+                for (int r = 0; r < kRc; ++r) {
+                    const float4 pp = ld4(partial + (r0 + r) * kD + 4 * kq);
+                    st4(S + (r0 + r) * kPad + 4 * kq,
+                        make_float4(st[r].x + pp.x, st[r].y + pp.y, st[r].z + pp.z,
+                                    st[r].w + pp.w));
                 }
             }
         }
         __syncthreads();
     }
 
-    for (int i = tid; i < kVTile * (kD / 4); i += kPrefThreads) {
+    for (int i = tid; i < kVT * (kD / 4); i += kPrefThreads) {
         const int r  = i / (kD / 4);
         const int c4 = (i % (kD / 4)) * 4;
         st4(state_out + state_base + r * kD + c4, ld4(S + r * kPad + c4));
     }
 }
 
+// Value rows per scan CTA. The kernel is written for any kVT that divides the 4 threads-per-token
+// groups and the 4 phase-c row groups; 16 puts four value rows on every thread (fewest LDS
+// transactions per FMA) and makes each CTA read every W / Aqk row of its chunk once and every q / k
+// row twice. kVT = 8 also builds (24.0 KiB) and doubles the CTA count for a shorter tail wave, but
+// it doubles the redundant reads and llvm currently gives it 142 VGPRs, which drops it back to one
+// CTA per CU, so 16 is the tile that actually reaches two CTAs per CU.
+constexpr int kScanVTile = 16;
+
+template <int kVT>
+constexpr int scan_smem_bytes() {
+    return ScanTile<kVT>::kFloats * static_cast<int>(sizeof(float));
+}
+static_assert(scan_smem_bytes<kScanVTile>() <= 64 * 1024, "prefill stage-2 LDS budget");
+static_assert(2 * scan_smem_bytes<kScanVTile>() <= 64 * 1024,
+              "prefill stage-2 must fit two CTAs per CU");
+
 // Dynamic LDS above 48 KiB needs an explicit opt-in; prefill is eager, so this is never inside a
 // graph capture.
 void configure_smem(const void* kernel, int bytes) {
     (void)hipFuncSetAttribute(kernel, hipFuncAttributeMaxDynamicSharedMemorySize, bytes);
+}
+
+template <int kVT>
+void launch_scan(const float* state_in, float* state_out, hip_bfloat16* core,
+                 const ChunkBuffers& ws, int chunks, hipStream_t stream) {
+    constexpr int smem = scan_smem_bytes<kVT>();
+    configure_smem((const void*)chunk_scan_kernel<kVT>, smem);
+    chunk_scan_kernel<kVT>
+        <<<dim3(kValueHeads, kHeadDim / kVT), kPrefThreads, smem, stream>>>(state_in, state_out,
+                                                                          core, ws, chunks);
+    QWR_HIP_CHECK(hipGetLastError());
 }
 
 }  // namespace
@@ -529,11 +596,7 @@ void gdn_prefill(const hip_bfloat16* conv_out, const float* g, const float* beta
         QWR_HIP_CHECK(hipGetLastError());
         if (split) (void)hipEventRecord(se[2], stream);
 
-        constexpr int scan_smem = kScanSmemFloats * static_cast<int>(sizeof(float));
-        configure_smem((const void*)chunk_scan_kernel, scan_smem);
-        chunk_scan_kernel<<<dim3(kValueHeads, kHeadDim / kVTile), kPrefThreads, scan_smem,
-                                 stream>>>(state_in, state_out, core, ws, chunks);
-        QWR_HIP_CHECK(hipGetLastError());
+        launch_scan<kScanVTile>(state_in, state_out, core, ws, chunks, stream);
         if (split) {
             (void)hipEventRecord(se[3], stream);
             (void)hipStreamSynchronize(stream);
