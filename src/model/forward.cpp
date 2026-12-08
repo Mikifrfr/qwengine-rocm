@@ -610,11 +610,13 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     Workspace& ws   = *ctx_.ws;
     const std::int32_t T = io.T;
     static const bool prof = std::getenv("QWR_MOE_DEC_PROFILE") != nullptr;
+    static const bool pre_prof = std::getenv("QWR_MOE_PREFILL_PROFILE") != nullptr;
+    const bool prof_on = (prof && io.pass != Pass::Prefill) || (pre_prof && io.pass == Pass::Prefill);
     static hipEvent_t ev[9] = {};
-    if (prof && ev[0] == nullptr) {
+    if (prof_on && ev[0] == nullptr) {
         for (auto& e : ev) (void)hipEventCreate(&e);
     }
-    auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
+    auto mark = [&](int i) { if (prof_on) (void)hipEventRecord(ev[i], s); };
     mark(0);
     linear(f32_weight(w.router, dims::kExperts, dims::kHidden), ws.mix_bf16, T,
            k::linear_store_f32(ws.router), s);
@@ -658,7 +660,7 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
         k::exl3_moe_down_combine_decode(T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s);
     }
     mark(8);
-    if (prof && io.pass != Pass::Prefill) {
+    if (prof_on) {
         (void)hipStreamSynchronize(s);
         float t[8];
         for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
@@ -688,11 +690,26 @@ void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool c
     static const bool skip_attn = std::getenv("QWR_SKIP_ATTN") != nullptr;
     static const bool skip_moe  = std::getenv("QWR_SKIP_MOE") != nullptr;
     static const bool kProfile = std::getenv("QWR_PROFILE_LAYER") != nullptr;
+    // Zero-sync phase profiler: events are recorded on the stream and only read after the last
+    // layer has been enqueued, so WDDM never stalls per layer. QWR_PROFILE_EV=1.
+    static const bool kEvProfile = std::getenv("QWR_PROFILE_EV") != nullptr;
+    static hipEvent_t ev_profile[256] = {};
+    static bool ev_ready              = false;
+    if (kEvProfile && !ev_ready) {
+        for (auto& e : ev_profile) (void)hipEventCreate(&e);
+        ev_ready = true;
+    }
+    const bool ev_on = kEvProfile && io.pass == Pass::Prefill && l < 42;
+    const int evb    = l * 6;
+    auto ev_rec     = [&](int i) {
+        if (ev_on) (void)hipEventRecord(ev_profile[evb + i], s);
+    };
     static double t_gr = 0.0, t_attn = 0.0, t_moe = 0.0;
     auto now = [] { return std::chrono::steady_clock::now(); };
     auto ms  = [](auto a, auto b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
+    ev_rec(0);
     if (capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
         const std::int32_t slot = ctx_.dflash->tap_slot_for_layer(l);
         if (slot >= 0) {
@@ -701,9 +718,11 @@ void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool c
         }
     }
     if (l == dims::kPleLayer) exl3_ple(io, s);
+    ev_rec(1);
     auto m0 = now();
     if (kProfile) check(hipStreamSynchronize(s), "profile sync");
     if (!skip_gr) exl3_gr_read(L.attn_gr, ws.X, io.T, ws.mix_bf16, s);
+    ev_rec(2);
     auto m1 = now();
     if (kProfile) check(hipStreamSynchronize(s), "profile sync");
     if (!skip_attn) {
@@ -713,13 +732,29 @@ void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool c
             exl3_gdn(l, io, s);
         }
     }
+    ev_rec(3);
     auto m2 = now();
     if (kProfile) check(hipStreamSynchronize(s), "profile sync");
     if (!skip_gr) exl3_gr_read(L.mlp_gr, ws.X, io.T, ws.mix_bf16, s);
+    ev_rec(4);
     auto m2b = now();
     if (kProfile) check(hipStreamSynchronize(s), "profile sync");
     if (!skip_moe) exl3_moe(L.moe, ws.X, io, s);
+    ev_rec(5);
     auto m3 = now();
+    if (ev_on && l + 1 == dims::kLayers) {
+        check(hipStreamSynchronize(s), "event profile sync");
+        double t[5] = {};
+        for (int i = 0; i < dims::kLayers; ++i) {
+            for (int p = 0; p < 5; ++p) {
+                float d = 0.0f;
+                (void)hipEventElapsedTime(&d, ev_profile[i * 6 + p], ev_profile[i * 6 + p + 1]);
+                t[p] += d;
+            }
+        }
+        std::printf("[ev T=%d] ple=%.2f gr=%.2f attn=%.2f gr2=%.2f moe=%.2f sum=%.2f ms\n", io.T,
+                    t[0], t[1], t[2], t[3], t[4], t[0] + t[1] + t[2] + t[3] + t[4]);
+    }
     if (kProfile) {
         check(hipStreamSynchronize(s), "profile sync");
         t_gr += ms(m0, m1) + ms(m2, m2b);

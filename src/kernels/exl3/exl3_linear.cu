@@ -516,7 +516,13 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
                   const LinearEpilogueParams& ep, void* workspace, hipStream_t stream) {
     static const int ws_min = [] {
         const char* v = std::getenv("QWR_EXL3_PREFILL_WS");
-        return v != nullptr ? std::atoi(v) : (1 << 30);
+        return v != nullptr ? std::atoi(v) : 64;
+    }();
+    // The weight-stationary kernel is only a win when there are enough output columns to amortise
+    // its 128-row activation tile: n = 256/512/640 regress (measured 2026-12-08), n >= 2048 wins.
+    static const int ws_n_min = [] {
+        const char* v = std::getenv("QWR_EXL3_WS_NMIN");
+        return v != nullptr ? std::atoi(v) : 2048;
     }();
     static const int wmma_min = [] {
         const char* v = std::getenv("QWR_EXL3_WMMA_MIN");
@@ -526,7 +532,7 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
         const char* v = std::getenv("QWR_EXL3_HEAD_WMMA");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    const bool ws = tokens >= ws_min;
+    const bool ws = tokens >= ws_min && w.n >= ws_n_min;
     const std::int32_t rows_pad =
         static_cast<std::int32_t>(round_up(tokens, ws ? 128 : 16));
     auto* xr   = static_cast<std::uint16_t*>(workspace);

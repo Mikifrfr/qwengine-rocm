@@ -855,6 +855,22 @@ void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& ex, cons
         for (int i = 0; i < 5; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
         std::printf("[moe] T=%d build=%.2f rotup=%.2f up=%.2f down=%.2f combine=%.2f ms\n", T,
                     t[0], t[1], t[2], t[3], t[4]);
+        if (std::getenv("QWR_MOE_COUNTS") != nullptr) {
+            std::int32_t hc[kMoeExperts];
+            (void)hipMemcpy(hc, ws.counts, sizeof(hc), hipMemcpyDeviceToHost);
+            std::int32_t mx = 0, tiles = 0;
+            std::int32_t bucket[8] = {};
+            for (int e = 0; e < kMoeExperts; ++e) {
+                mx = std::max(mx, hc[e]);
+                tiles += (hc[e] + kPreTile - 1) / kPreTile;
+                const int b = hc[e] == 0 ? 0 : hc[e] <= 8 ? 1 : hc[e] <= 16 ? 2 : hc[e] <= 24 ? 3
+                              : hc[e] <= 32 ? 4 : hc[e] <= 48 ? 5 : hc[e] <= 64 ? 6 : 7;
+                bucket[b]++;
+            }
+            std::printf("[moe counts] max=%d tiles=%d hist=%d/%d/%d/%d/%d/%d/%d/%d\n", mx, tiles,
+                        bucket[0], bucket[1], bucket[2], bucket[3], bucket[4], bucket[5],
+                        bucket[6], bucket[7]);
+        }
     }
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("exl3_moe_prefill: launch failed");
 }

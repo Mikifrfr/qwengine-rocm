@@ -1,4 +1,4 @@
-﻿// Host dispatch and the prefill WMMA GEMM for the dense projections.
+// Host dispatch and the prefill WMMA GEMM for the dense projections.
 //
 // Path selection (linear.h): T=1 dp4a GEMV, T=2..8 decode-once batched GEMV, T>=9 dequantize to
 // BF16 tiles + 16x16x16 WMMA with FP32 accumulate. StoreF32 writes the accumulator tile straight
@@ -171,6 +171,99 @@ __launch_bounds__(kPrefillThreads) __global__
 }
 
 // ---------------------------------------------------------------------------------------------
+// Prefill for unquantized weights (F32/F16/BF16), StoreF32 only: same 16x16 WMMA tiling as the
+// quantized prefill. The generic float path is a warp-per-row SIMT dot that is fine at T<=8 but
+// 30-80x slower than the tensor cores at T=512 (the router alone cost 4-8 ms/layer).
+template <ggml::GgmlType T>
+__launch_bounds__(kPrefillThreads) __global__
+    void gemm_float_wmma_kernel(const void* __restrict__ w, const hip_bfloat16* __restrict__ x,
+                                std::int32_t k, std::int32_t n, std::int32_t tokens,
+                                float* __restrict__ out) {
+    __shared__ __half sA[kPrefillWarps][16][kPrefillKStep];
+    __shared__ __half sAlo[kPrefillWarps][16][kPrefillKStep];
+    __shared__ __half sB[kPrefillWarps][16][kPrefillKStep];
+    constexpr bool kSplit = (T == GgmlType::F32);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int row0 = (static_cast<int>(blockIdx.x) * kPrefillWarps + warp) * 16;
+    const int tok0 = static_cast<int>(blockIdx.y) * 16;
+
+    const bool active = row0 < n && tok0 < tokens;
+    wmma::FragmentC acc{};
+
+    for (int k0 = 0; k0 < k; k0 += kPrefillKStep) {
+        {
+            const int row  = lane & 15;
+            const int half = lane >> 4;
+            const int wr   = row0 + row;
+            float y[32];
+            if (wr < n) {
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    const int kk = k0 + half * 32 + j;
+                    if constexpr (T == GgmlType::F32) {
+                        y[j] = static_cast<const float*>(w)[static_cast<std::int64_t>(wr) * k + kk];
+                    } else if constexpr (T == GgmlType::BF16) {
+                        y[j] = bf16_to_float_d(
+                            static_cast<const hip_bfloat16*>(w)[static_cast<std::int64_t>(wr) * k + kk]);
+                    } else {
+                        y[j] = __half2float(
+                            static_cast<const __half*>(w)[static_cast<std::int64_t>(wr) * k + kk]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 32; ++j) y[j] = 0.0f;
+            }
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const __half hi = __float2half_rn(y[j]);
+                sA[warp][row][half * 32 + j] = hi;
+                if constexpr (kSplit) {
+                    sAlo[warp][row][half * 32 + j] =
+                        __float2half_rn(y[j] - __half2float(hi));
+                }
+            }
+        }
+        for (int idx = lane; idx < 16 * kPrefillKStep; idx += 32) {
+            const int nn = idx / kPrefillKStep;
+            const int kk = idx % kPrefillKStep;
+            const int t  = tok0 + nn;
+            sB[warp][nn][kk] =
+                t < tokens ? __float2half_rn(bf16_to_float_d(x[static_cast<std::int64_t>(t) * k + k0 + kk]))
+                           : __float2half_rn(0.0f);
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < kPrefillKStep; kk += 16) {
+            wmma::FragmentAB<_Float16> a;
+            wmma::FragmentAB<_Float16> b;
+            wmma::load_ldmatrix(a, reinterpret_cast<const _Float16*>(&sA[warp][0][kk]), kPrefillKStep);
+            wmma::load_ldmatrix(b, reinterpret_cast<const _Float16*>(&sB[warp][0][kk]), kPrefillKStep);
+            wmma::mma_f32(acc, a, b);
+            if constexpr (kSplit) {
+                wmma::FragmentAB<_Float16> alo;
+                wmma::load_ldmatrix(alo, reinterpret_cast<const _Float16*>(&sAlo[warp][0][kk]),
+                                    kPrefillKStep);
+                wmma::mma_f32(acc, alo, b);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!active) return;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        const int row = row0 + wmma::c_col(l, lane);
+        const int col = tok0 + wmma::c_row(lane);
+        if (row < n && col < tokens) {
+            out[static_cast<std::int64_t>(col) * n + row] = acc.x[l];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Launch helpers per weight type
 
 // Q8_1 decode path: one launch quantizes `tokens` activation rows, one launch runs the GEMV.
@@ -269,6 +362,14 @@ void launch_quantized(const hip_bfloat16* x, std::int32_t tokens, const QWeight&
 template <ggml::GgmlType T>
 void launch_float(const hip_bfloat16* x, std::int32_t tokens, const QWeight& w,
                   const LinearEpilogueParams& ep, hipStream_t stream) {
+    if (tokens >= 16 && ep.kind == LinearEpilogue::StoreF32 && (w.k % kPrefillKStep) == 0 &&
+        (w.n % 16) == 0) {
+        const unsigned gx = static_cast<unsigned>(((w.n + 15) / 16 + kPrefillWarps - 1) / kPrefillWarps);
+        const unsigned gy = static_cast<unsigned>((tokens + 15) / 16);
+        gemm_float_wmma_kernel<T><<<dim3(gx, gy), kPrefillThreads, 0, stream>>>(
+            w.data, x, w.k, w.n, tokens, static_cast<float*>(ep.out));
+        return;
+    }
     const int units = w.n / epilogue_units(ep.kind);
     const unsigned grid = static_cast<unsigned>((units + kGemvWarps - 1) / kGemvWarps);
     if constexpr (T == GgmlType::F32) {
@@ -347,3 +448,4 @@ void linear_q(const hip_bfloat16* x, std::int32_t tokens, const QWeight& weight,
 }
 
 }  // namespace qwr::kernels
+
