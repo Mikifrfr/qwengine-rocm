@@ -12,6 +12,11 @@
 //   down    down GEMV, in-block output transform -> yrot
 //   comb    sum_k w_k * yrot + shared expert + 4-stream GR write
 //
+// At T == 1 (single-stream decode) up/down run as a split-K pair instead: `up_decode_kernel` /
+// `down_decode_kernel` cover one k slice per block and write fp32 partial sums, and
+// `up_reduce_kernel` / `down_reduce_kernel` add the slices in a fixed order before the H128
+// output transform. That replaces 32 / 128 latency-bound blocks with 256 / 512 of them.
+//
 // Prefill replaces up/down with 16-slot expert-grouped WMMA tiles and reuses the same combine.
 #include "kernels/exl3/exl3.h"
 
@@ -49,6 +54,14 @@ constexpr int kThreads = kWarps * 32;
 constexpr int kUpTiles = kInt / 128;  // 4
 constexpr int kDnTiles = kHid / 128;  // 16
 
+// T == 1 decode: the k reduction of one (expert, 128-column tile) block is split into independent
+// CTAs so the two kernels fill the 60 CUs instead of leaving 32 / 128 blocks of latency-bound
+// work behind. The slices write fp32 partial sums (no atomics: the reduction kernel adds them in
+// fixed slice order) which are summed before the H128 output transform.
+constexpr int kDecSlots  = kTopK;  // the T == 1 step has exactly top-k slots
+constexpr int kUpSlices  = 8;      // gate/up k = 2048 -> 256 k, 16 k steps per CTA
+constexpr int kDnSlices  = 4;      // down   k = 512  -> 128 k, 8 k steps per CTA
+
 // ---------------------------------------------------------------------------------- shared pieces
 // H128 of one 128-chunk of a bf16 row, pre-scaled by an fp16 vector -> fp16 destination.
 __device__ __forceinline__ void rotate_chunk(const Bf16* __restrict__ src,
@@ -71,17 +84,26 @@ __device__ __forceinline__ u32 mask_byte(const std::uint64_t* __restrict__ mask,
 }
 
 // The masked slots of one unique expert, in token order (top-k never repeats an expert).
+template <int Tokens>
 __device__ __forceinline__ int mask_slots(const std::uint64_t* __restrict__ mask,
-                                          std::int32_t (&slots)[kMoeMaxTokens]) {
-    int n = 0;
-    for (int t = 0; t < kMoeMaxTokens; ++t) {
-        const u32 km = mask_byte(mask, t);
-        if (km != 0u) {
-            const int k = __ffs(static_cast<int>(km)) - 1;
-            slots[n++]  = t * kTopK + k;
+                                          std::int32_t (&slots)[Tokens]) {
+    if constexpr (Tokens == 1) {
+        // One token: the slot mask has a single live byte, so the scan collapses to one word.
+        const u32 km = mask_byte(mask, 0);
+        if (km == 0u) return 0;
+        slots[0] = __ffs(static_cast<int>(km)) - 1;
+        return 1;
+    } else {
+        int n = 0;
+        for (int t = 0; t < Tokens; ++t) {
+            const u32 km = mask_byte(mask, t);
+            if (km != 0u) {
+                const int k = __ffs(static_cast<int>(km)) - 1;
+                slots[n++]  = t * kTopK + k;
+            }
         }
+        return n;
     }
-    return n;
 }
 
 // --------------------------------------------------------------------------------------- dedup
@@ -171,13 +193,25 @@ __global__ void __launch_bounds__(256) rot_down_kernel(const std::uint16_t* __re
 // --------------------------------------------------------------------------------- gate/up decode
 // One block: 128 output columns of one unique expert. Each wave owns one 16-column tile, decodes
 // the gate and up tiles once and dots them against every masked slot of the expert.
-template <int bits>
+//
+// `Tokens` is the widest token count the step can have. At Tokens == 1 the slot mask holds a single
+// slot (top-k is over distinct experts), so the accumulator arrays collapse from 16 x 2 x 2 floats
+// to 2 x 2, the init / lane-reduce / staging loops collapse to one slot and the sY staging drops
+// from 16 KB to 1 KB, which is what lifts the occupancy of the latency-bound k loop.
+//
+// `Partial` selects the split-K form: the block owns one k slice of the reduction (blockIdx.z) and
+// writes its fp32 partial sums to `part`; up_reduce_kernel adds the slices in order and runs the
+// H128 / svh / SwiGLU epilogue. The k reduction is linear, so summing partials before the in-block
+// transform is the same quantity as the fused form (fp32 summation regroup only).
+template <int bits, int Tokens, bool Partial>
 __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
-    const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act) {
+    const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act,
+    float* __restrict__ part, std::int32_t kt_per_slice) {
+    static_assert(!Partial || Tokens == 1, "up_decode: the split-K form is the T == 1 form");
     if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
-    __shared__ float sY[2][kMoeMaxTokens][128];
+    __shared__ float sY[2][Tokens][128];
 
     const int lane       = static_cast<int>(threadIdx.x) & 31;
     const int warp       = static_cast<int>(threadIdx.x) >> 5;
@@ -185,8 +219,8 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     const std::int32_t e = uniq[blockIdx.y];
     const std::uint64_t* mask =
         uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
-    std::int32_t slots[kMoeMaxTokens];
-    const int cnt = mask_slots(mask, slots);
+    std::int32_t slots[Tokens];
+    const int cnt = mask_slots<Tokens>(mask, slots);
     if (cnt == 0) return;
 
     const int k      = ex.gate.k;
@@ -199,22 +233,30 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     const int g      = lane >> 2;
     const int a      = lane & 3;
 
-    float acc_g[kMoeMaxTokens][2];
-    float acc_u[kMoeMaxTokens][2];
+    float acc_g[Tokens][2];
+    float acc_u[Tokens][2];
 #pragma unroll
-    for (int i = 0; i < kMoeMaxTokens; ++i) {
+    for (int i = 0; i < Tokens; ++i) {
         acc_g[i][0] = acc_g[i][1] = acc_u[i][0] = acc_u[i][1] = 0.0f;
     }
 
+    const int kt_total = k / 16;
+    const int slice    = Partial ? static_cast<int>(blockIdx.z) : 0;
+    const int kt_begin = Partial ? slice * kt_per_slice : 0;
+    const int kt_end   = Partial ? std::min(kt_total, kt_begin + kt_per_slice) : kt_total;
+    if (kt_begin >= kt_end) return;
+    // Tokens == 1: mask_slots yields at most one slot, so the per-slot loop is a static one.
+    const int ns = Partial ? 1 : cnt;
+
     const int ntile = (col0 >> 4) + warp;
-    for (int kt = 0; kt < k / 16; ++kt) {
+    for (int kt = kt_begin; kt < kt_end; ++kt) {
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
         __half2 fg[4];
         __half2 fu[4];
         exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tg) + off, lane, fg);
         exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tu) + off, lane, fu);
         const int kbase = kt * 16 + 2 * a;
-        for (int s = 0; s < cnt; ++s) {
+        for (int s = 0; s < ns; ++s) {
             const std::size_t at = static_cast<std::size_t>(slots[s]) * k + kbase;
             const __half2 ga = *reinterpret_cast<const __half2*>(xg + at);
             const __half2 gb = *reinterpret_cast<const __half2*>(xg + at + 8);
@@ -232,7 +274,7 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     }
 
 #pragma unroll
-    for (int s = 0; s < kMoeMaxTokens; ++s) {
+    for (int s = 0; s < Tokens; ++s) {
         acc_g[s][0] += __shfl_xor(acc_g[s][0], 1);
         acc_g[s][0] += __shfl_xor(acc_g[s][0], 2);
         acc_g[s][1] += __shfl_xor(acc_g[s][1], 1);
@@ -241,6 +283,28 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
         acc_u[s][0] += __shfl_xor(acc_u[s][0], 2);
         acc_u[s][1] += __shfl_xor(acc_u[s][1], 1);
         acc_u[s][1] += __shfl_xor(acc_u[s][1], 2);
+    }
+    if constexpr (Partial) {
+        // part[proj][slice][slot][col]: gate in the first plane, up in the second.
+        if (a != 0) return;
+        const std::int32_t n    = ex.gate.n;
+        const std::size_t slice_stride =
+            static_cast<std::size_t>(kUpSlices) * kDecSlots * static_cast<std::size_t>(n);
+        const int col = ntile * 16 + g;
+#pragma unroll
+        for (int s = 0; s < Tokens; ++s) {
+            float* pg = part +
+                        (static_cast<std::size_t>(slice) * kDecSlots +
+                         static_cast<std::size_t>(slots[s])) *
+                            static_cast<std::size_t>(n) +
+                        col;
+            pg[0] = acc_g[s][0];
+            pg[8] = acc_g[s][1];
+            pg += slice_stride;
+            pg[0] = acc_u[s][0];
+            pg[8] = acc_u[s][1];
+        }
+        return;
     }
     if (a == 0) {
         for (int s = 0; s < cnt; ++s) {
@@ -278,13 +342,18 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
 }
 
 // ------------------------------------------------------------------------------------ down decode
-template <int bits>
+// `Tokens` / `Partial` mean the same as in up_decode_kernel: the T == 1 form keeps one slot's
+// accumulators in 2+2 floats and 1 KB of sY, and the split-K form writes one k slice's fp32
+// partials for down_reduce_kernel to add in slice order before the H128 / svh epilogue.
+template <int bits, int Tokens, bool Partial>
 __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
-    const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, float* __restrict__ yrot) {
+    const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, float* __restrict__ yrot,
+    float* __restrict__ part, std::int32_t kt_per_slice) {
+    static_assert(!Partial || Tokens == 1, "down_decode: the split-K form is the T == 1 form");
     if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
-    __shared__ float sY[kMoeMaxTokens][128];
+    __shared__ float sY[Tokens][128];
 
     const int lane       = static_cast<int>(threadIdx.x) & 31;
     const int warp       = static_cast<int>(threadIdx.x) >> 5;
@@ -292,8 +361,8 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     const std::int32_t e = uniq[blockIdx.y];
     const std::uint64_t* mask =
         uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
-    std::int32_t slots[kMoeMaxTokens];
-    const int cnt = mask_slots(mask, slots);
+    std::int32_t slots[Tokens];
+    const int cnt = mask_slots<Tokens>(mask, slots);
     if (cnt == 0) return;
 
     const int k      = ex.down.k;
@@ -305,17 +374,25 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     const int a      = lane & 3;
     (void)nslots;
 
-    float acc[kMoeMaxTokens][2];
+    float acc[Tokens][2];
 #pragma unroll
-    for (int i = 0; i < kMoeMaxTokens; ++i) acc[i][0] = acc[i][1] = 0.0f;
+    for (int i = 0; i < Tokens; ++i) acc[i][0] = acc[i][1] = 0.0f;
+
+    const int kt_total = k / 16;
+    const int slice    = Partial ? static_cast<int>(blockIdx.z) : 0;
+    const int kt_begin = Partial ? slice * kt_per_slice : 0;
+    const int kt_end   = Partial ? std::min(kt_total, kt_begin + kt_per_slice) : kt_total;
+    if (kt_begin >= kt_end) return;
+    // Tokens == 1: mask_slots yields at most one slot, so the per-slot loop is a static one.
+    const int ns = Partial ? 1 : cnt;
 
     const int ntile = (col0 >> 4) + warp;
-    for (int kt = 0; kt < k / 16; ++kt) {
+    for (int kt = kt_begin; kt < kt_end; ++kt) {
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
         __half2 f[4];
         exl3::lane_frags<bits>(reinterpret_cast<const u32*>(td) + off, lane, f);
         const int kbase = kt * 16 + 2 * a;
-        for (int s = 0; s < cnt; ++s) {
+        for (int s = 0; s < ns; ++s) {
             const std::size_t at = static_cast<std::size_t>(slots[s]) * k + kbase;
             const __half2 xa = *reinterpret_cast<const __half2*>(xd + at);
             const __half2 xb = *reinterpret_cast<const __half2*>(xd + at + 8);
@@ -326,11 +403,24 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
         }
     }
 #pragma unroll
-    for (int s = 0; s < kMoeMaxTokens; ++s) {
+    for (int s = 0; s < Tokens; ++s) {
         acc[s][0] += __shfl_xor(acc[s][0], 1);
         acc[s][0] += __shfl_xor(acc[s][0], 2);
         acc[s][1] += __shfl_xor(acc[s][1], 1);
         acc[s][1] += __shfl_xor(acc[s][1], 2);
+    }
+    if constexpr (Partial) {
+        // part[slice][slot][col]: one plane, the down projection only.
+        if (a != 0) return;
+        const std::int32_t n = ex.down.n;
+        float* pd            = part +
+                    (static_cast<std::size_t>(slice) * kDecSlots +
+                     static_cast<std::size_t>(slots[0])) *
+                        static_cast<std::size_t>(n) +
+                    ntile * 16 + g;
+        pd[0] = acc[0][0];
+        pd[8] = acc[0][1];
+        return;
     }
     if (a == 0) {
         for (int s = 0; s < cnt; ++s) {
@@ -351,6 +441,83 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
         for (int i = 0; i < 4; ++i)
             dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
     }
+}
+
+// --------------------------------------------------------- split-K reduction + output transform
+// One wave per (slot, 128-column tile): add the k-slice partials in fixed slice order, then run
+// the same H128 / svh epilogue the fused kernel runs in-block. H128 is linear, so summing the
+// slices before the transform is the same quantity as the fused accumulation (fp32 regroup only)
+// and the fixed order keeps the result deterministic (no atomics).
+__global__ __launch_bounds__(32) void up_reduce_kernel(
+    const float* __restrict__ part, const Exl3Experts ex, const std::int32_t* __restrict__ uniq,
+    const std::uint64_t* __restrict__ uniq_mask, const std::int32_t* __restrict__ uniq_n,
+    std::uint16_t* __restrict__ act) {
+    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    const int lane       = static_cast<int>(threadIdx.x);
+    const int col0       = static_cast<int>(blockIdx.x) * 128;
+    const std::int32_t e = uniq[blockIdx.y];
+    std::int32_t slots[1];
+    if (mask_slots<1>(uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords, slots) == 0)
+        return;
+
+    const std::int32_t n = ex.gate.n;
+    const std::size_t slice_stride = static_cast<std::size_t>(kDecSlots) * n;
+    const float* pg = part + static_cast<std::size_t>(slots[0]) * n + col0 + lane * 4;
+    const float* pu = pg + static_cast<std::size_t>(kUpSlices) * slice_stride;
+    float vg[4], vu[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) vg[i] = vu[i] = 0.0f;
+    for (int s = 0; s < kUpSlices; ++s) {
+        const float* g = pg + static_cast<std::size_t>(s) * slice_stride;
+        const float* u = pu + static_cast<std::size_t>(s) * slice_stride;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vg[i] += g[i];
+            vu[i] += u[i];
+        }
+    }
+    exl3::had128_wave_scaled(vg, lane);
+    exl3::had128_wave_scaled(vu, lane);
+
+    const __half* svg = ex.gate.svh + static_cast<std::size_t>(e) * ex.gate_svh_stride + col0;
+    const __half* svu = ex.up.svh + static_cast<std::size_t>(e) * ex.up_svh_stride + col0;
+    std::uint16_t* row = act + static_cast<std::size_t>(slots[0]) * n + col0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c    = lane * 4 + i;
+        const float gv = vg[i] * __half2float(svg[c]);
+        const float uv = vu[i] * __half2float(svu[c]);
+        row[c]         = bf16_bits_of(silu(gv) * uv);
+    }
+}
+
+__global__ __launch_bounds__(32) void down_reduce_kernel(
+    const float* __restrict__ part, const Exl3Experts ex, const std::int32_t* __restrict__ uniq,
+    const std::uint64_t* __restrict__ uniq_mask, const std::int32_t* __restrict__ uniq_n,
+    float* __restrict__ yrot) {
+    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    const int lane       = static_cast<int>(threadIdx.x);
+    const int col0       = static_cast<int>(blockIdx.x) * 128;
+    const std::int32_t e = uniq[blockIdx.y];
+    std::int32_t slots[1];
+    if (mask_slots<1>(uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords, slots) == 0)
+        return;
+
+    const std::int32_t n = ex.down.n;
+    const std::size_t slice_stride = static_cast<std::size_t>(kDecSlots) * n;
+    const float* p = part + static_cast<std::size_t>(slots[0]) * n + col0 + lane * 4;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < kDnSlices; ++s) {
+        const float* q = p + static_cast<std::size_t>(s) * slice_stride;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] += q[i];
+    }
+    exl3::had128_wave_scaled(v, lane);
+
+    const __half* sv = ex.down.svh + static_cast<std::size_t>(e) * ex.down_svh_stride + col0;
+    float* dst       = yrot + static_cast<std::size_t>(slots[0]) * n + col0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
 }
 
 // ---------------------------------------------------------------------------------------- combine
@@ -981,6 +1148,10 @@ std::size_t exl3_moe_workspace_bytes(std::int32_t max_tokens) {
     bytes += 256;                                                      // hot_tiles_n
     bytes += align256(sizeof(int4) * prefill_max_hot_tiles(max_tokens));
     bytes += align256(sizeof(std::int32_t) * slots);  // slot_list
+    // T == 1 split-K partials: only the one-token dispatch uses them, so they are sized for the
+    // kTopK slots of that step, not for max_tokens.
+    bytes += align256(sizeof(float) * 2 * kUpSlices * kDecSlots * kInt);   // up_part
+    bytes += align256(sizeof(float) * kDnSlices * kDecSlots * kHid);       // down_part
     return bytes;
 }
 
@@ -1013,6 +1184,8 @@ Exl3MoeWorkspace make_exl3_moe_workspace(void* base, std::int32_t max_tokens) {
     ws.hot_tiles_n = static_cast<std::int32_t*>(take(256));
     ws.hot_tiles   = static_cast<int4*>(take(sizeof(int4) * prefill_max_hot_tiles(max_tokens)));
     ws.slot_list = static_cast<std::int32_t*>(take(sizeof(std::int32_t) * slots));
+    ws.up_part   = static_cast<float*>(take(sizeof(float) * 2 * kUpSlices * kDecSlots * kInt));
+    ws.down_part = static_cast<float*>(take(sizeof(float) * kDnSlices * kDecSlots * kHid));
     ws.hot_min   = kHotMin;
     ws.max_tokens = max_tokens;
     return ws;
@@ -1028,6 +1201,11 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
                 ws.uniq != nullptr && ws.uniq_mask != nullptr && ws.uniq_n != nullptr,
             "moe_up_decode: null buffer");
     const std::int32_t nslots = M * kTopK;
+    // QWR_MOE_T1_SPLIT=0 pins the T == 1 step to the fused verify kernel (A/B control only).
+    static const bool t1_split = [] {
+        const char* v = std::getenv("QWR_MOE_T1_SPLIT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
 
     const dim3 rot_grid(static_cast<unsigned>(kHid / 128),
                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
@@ -1036,10 +1214,43 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
 
     // uniq_n <= nslots; dispatching by the step's slot count keeps the T=8 grid at 64 blocks
     // while covering all 128 slots (and all unique experts) at T=16.
+    //
+    // T == 1 is the decode hot path (nslots == kTopK, so the partial buffer's slot bound is
+    // exact): 4 x 8 blocks of a 128-iteration serial k loop left 60 CUs idle. The split form runs
+    // kUpSlices x more blocks (4 x 8 x 8 = 256 CTAs) that only accumulate, and up_reduce_kernel
+    // sums the slices and runs the H128 / SwiGLU epilogue.
+    const bool split_k = t1_split && M == 1 && (ex.gate.k / 16) >= kUpSlices;
+    if (split_k) {
+        require(ws.up_part != nullptr, "moe_up_decode: null split-K workspace");
+        const dim3 sg(kUpTiles, static_cast<unsigned>(kDecSlots), static_cast<unsigned>(kUpSlices));
+        const dim3 rgrid(kUpTiles, static_cast<unsigned>(kDecSlots));
+        const std::int32_t kt_per_slice = (ex.gate.k / 16) / kUpSlices;
+#define QWR_EXL3_UP1(B)                                                                         \
+    up_decode_kernel<B, 1, true><<<sg, kThreads, 0, stream>>>(                                  \
+        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice)
+        switch (ex.gate.k_bits) {
+        case 1: QWR_EXL3_UP1(1); break;
+        case 2: QWR_EXL3_UP1(2); break;
+        case 3: QWR_EXL3_UP1(3); break;
+        case 4: QWR_EXL3_UP1(4); break;
+        case 5: QWR_EXL3_UP1(5); break;
+        case 6: QWR_EXL3_UP1(6); break;
+        case 7: QWR_EXL3_UP1(7); break;
+        default: QWR_EXL3_UP1(8); break;
+        }
+#undef QWR_EXL3_UP1
+        up_reduce_kernel<<<rgrid, 32, 0, stream>>>(ws.up_part, ex, ws.uniq, ws.uniq_mask,
+                                                   ws.uniq_n, ws.act);
+        if (hipGetLastError() != hipSuccess) {
+            throw std::runtime_error("exl3_moe_up_decode: launch failed");
+        }
+        return;
+    }
+
     const dim3 ugrid(kUpTiles, static_cast<unsigned>(nslots));
 #define QWR_EXL3_UP(B)                                                                          \
-    up_decode_kernel<B><<<ugrid, kThreads, 0, stream>>>(ws.xr, ex, ws.uniq, ws.uniq_mask,       \
-                                                        ws.uniq_n, nslots, ws.act)
+    up_decode_kernel<B, kMoeMaxTokens, false><<<ugrid, kThreads, 0, stream>>>(                   \
+        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0)
     switch (ex.gate.k_bits) {
     case 1: QWR_EXL3_UP(1); break;
     case 2: QWR_EXL3_UP(2); break;
@@ -1065,26 +1276,56 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
                 inj != nullptr && X != nullptr,
             "moe_down_combine_decode: null buffer");
     const std::int32_t nslots = M * kTopK;
+    static const bool t1_split = [] {
+        const char* v = std::getenv("QWR_MOE_T1_SPLIT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
 
     const dim3 rot_grid(static_cast<unsigned>(kInt / 128),
                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
     rot_down_kernel<<<rot_grid, kThreads, 0, stream>>>(ws.act, ex, ws.idx, ws.xr, nslots);
 
-    const dim3 dgrid(kDnTiles, static_cast<unsigned>(nslots));
+    // Same T == 1 split as the gate/up pass: 16 x 8 x 4 = 512 partial blocks instead of 128 that
+    // each walk the whole k = 512 reduction, then down_reduce_kernel adds the slices in order.
+    const bool split_k = t1_split && M == 1 && (ex.down.k / 16) >= kDnSlices;
+    if (split_k) {
+        require(ws.down_part != nullptr, "moe_down_combine_decode: null split-K workspace");
+        const dim3 sg(kDnTiles, static_cast<unsigned>(kDecSlots), static_cast<unsigned>(kDnSlices));
+        const dim3 rgrid(kDnTiles, static_cast<unsigned>(kDecSlots));
+        const std::int32_t kt_per_slice = (ex.down.k / 16) / kDnSlices;
+#define QWR_EXL3_DN1(B)                                                                         \
+    down_decode_kernel<B, 1, true><<<sg, kThreads, 0, stream>>>(                                \
+        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice)
+        switch (ex.down.k_bits) {
+        case 1: QWR_EXL3_DN1(1); break;
+        case 2: QWR_EXL3_DN1(2); break;
+        case 3: QWR_EXL3_DN1(3); break;
+        case 4: QWR_EXL3_DN1(4); break;
+        case 5: QWR_EXL3_DN1(5); break;
+        case 6: QWR_EXL3_DN1(6); break;
+        case 7: QWR_EXL3_DN1(7); break;
+        default: QWR_EXL3_DN1(8); break;
+        }
+#undef QWR_EXL3_DN1
+        down_reduce_kernel<<<rgrid, 32, 0, stream>>>(ws.down_part, ex, ws.uniq, ws.uniq_mask,
+                                                     ws.uniq_n, ws.yrot);
+    } else {
+        const dim3 dgrid(kDnTiles, static_cast<unsigned>(nslots));
 #define QWR_EXL3_DN(B)                                                                          \
-    down_decode_kernel<B><<<dgrid, kThreads, 0, stream>>>(ws.xr, ex, ws.uniq, ws.uniq_mask,     \
-                                                          ws.uniq_n, nslots, ws.yrot)
-    switch (ex.down.k_bits) {
-    case 1: QWR_EXL3_DN(1); break;
-    case 2: QWR_EXL3_DN(2); break;
-    case 3: QWR_EXL3_DN(3); break;
-    case 4: QWR_EXL3_DN(4); break;
-    case 5: QWR_EXL3_DN(5); break;
-    case 6: QWR_EXL3_DN(6); break;
-    case 7: QWR_EXL3_DN(7); break;
-    default: QWR_EXL3_DN(8); break;
-    }
+    down_decode_kernel<B, kMoeMaxTokens, false><<<dgrid, kThreads, 0, stream>>>(                \
+        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0)
+        switch (ex.down.k_bits) {
+        case 1: QWR_EXL3_DN(1); break;
+        case 2: QWR_EXL3_DN(2); break;
+        case 3: QWR_EXL3_DN(3); break;
+        case 4: QWR_EXL3_DN(4); break;
+        case 5: QWR_EXL3_DN(5); break;
+        case 6: QWR_EXL3_DN(6); break;
+        case 7: QWR_EXL3_DN(7); break;
+        default: QWR_EXL3_DN(8); break;
+        }
 #undef QWR_EXL3_DN
+    }
 
     const dim3 cgrid(kHid / 128, static_cast<unsigned>((M + kWarps - 1) / kWarps));
     combine_kernel<<<cgrid, kThreads, 0, stream>>>(ws.yrot, ws.wts, y_shared, ws.sh_gate, inj, X,

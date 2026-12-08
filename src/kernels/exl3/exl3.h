@@ -139,6 +139,8 @@ struct Exl3MoeWorkspace {
     int4* tiles              = nullptr;  // {expert, slot_begin, count, 0}
     std::int32_t* hot_tiles_n = nullptr; // [1]  64-slot expert-grouped tiles
     int4* hot_tiles           = nullptr; // {expert, slot_begin, 64, 0}
+    float* up_part            = nullptr; // T == 1 split-K partials: [2][8][kTopK][inter] fp32
+    float* down_part          = nullptr; // T == 1 split-K partials: [4][kTopK][hidden] fp32
     std::int32_t* slot_list  = nullptr;  // [slots]  slots bucketed by expert (prefill)
     std::int32_t hot_min     = 64;       // expert count that earns 64-slot tiles (0 disables)
     std::int32_t max_tokens  = 0;        // what the workspace was sized for (T / M bound)
