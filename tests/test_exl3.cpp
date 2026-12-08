@@ -1,0 +1,801 @@
+// EXL3 kernel acceptance test: the device kernels against an independent CPU reference of the
+// same math, on synthetic trellis data (random 16-bit states, which is what the real quantizer
+// emits: the trellis bits are the Viterbi states of the mcg hash, so they are uniformly random).
+//
+//   1. reconstruct_tile (original basis = suh*H*W_hat*H*svh) for K = 2, 3, 4, 6
+//   2. H128 rotation (exl3_had128)
+//   3. exl3_linear for T = 1, 8, 32 (wave32 GEMV + WMMA prefill), StoreF32 / StoreBf16 / GrWrite
+//   4. exl3_moe for T = 1, 8 (up decode, down+combine) and prefill vs decode
+//
+// The CPU reference reads the trellis bit by bit (state p = the 16-bit window ending at bit
+// (p+1)*K of the tile read MSB-first) and scatters with the (lane, j) -> (r, c) map; the kernels
+// extract the same window with a three-word funnel shift. They agree only if both are right.
+#include "kernels/exl3/exl3.h"
+#include "kernels/moe/moe.h"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace qwr::kernels;
+
+int g_failures = 0;
+
+void check(bool ok, const std::string& what, int line) {
+    if (!ok) {
+        std::printf("FAIL (line %d): %s\n", line, what.c_str());
+        ++g_failures;
+    }
+}
+#define CHECK(cond) check((cond), #cond, __LINE__)
+
+// ---------------------------------------------------------------------------------- fp16 helpers
+std::uint16_t f32_to_h(float f) {
+    std::uint32_t x;
+    std::memcpy(&x, &f, sizeof(x));
+    const std::uint32_t sign = (x >> 16) & 0x8000u;
+    const std::int32_t exp   = static_cast<std::int32_t>((x >> 23) & 0xffu) - 127 + 15;
+    std::uint32_t mant       = x & 0x7fffffu;
+    if (((x >> 23) & 0xffu) == 0xffu) {
+        return static_cast<std::uint16_t>(sign | 0x7c00u | (mant ? 0x200u : 0u));
+    }
+    if (exp >= 0x1f) return static_cast<std::uint16_t>(sign | 0x7c00u);
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<std::uint16_t>(sign);
+        mant |= 0x800000u;
+        const int sh           = 14 - exp;
+        std::uint32_t half     = mant >> sh;
+        const std::uint32_t rm = mant & ((1u << sh) - 1u);
+        const std::uint32_t hv = 1u << (sh - 1);
+        if (rm > hv || (rm == hv && (half & 1u))) ++half;
+        return static_cast<std::uint16_t>(sign | half);
+    }
+    std::uint16_t half = static_cast<std::uint16_t>(sign |
+                                                    (static_cast<std::uint32_t>(exp) << 10) |
+                                                    (mant >> 13));
+    const std::uint32_t rm = mant & 0x1fffu;
+    if (rm > 0x1000u || (rm == 0x1000u && (half & 1u))) ++half;
+    return half;
+}
+
+float h_to_f32(std::uint16_t h) {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    const std::uint32_t exp  = (h >> 10) & 0x1fu;
+    const std::uint32_t mant = h & 0x3ffu;
+    std::uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            int e           = -1;
+            std::uint32_t m = mant;
+            while ((m & 0x400u) == 0) {
+                m <<= 1;
+                ++e;
+            }
+            m    = m & 0x3ffu;
+            bits = sign | (static_cast<std::uint32_t>(127 - 15 - e) << 23) | (m << 13);
+        }
+    } else if (exp == 0x1f) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+float f16r(float x) { return h_to_f32(f32_to_h(x)); }
+
+std::uint16_t bf16_bits(float f) {
+    std::uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    const std::uint32_t r = ((u >> 16) & 1u) + 0x7fffu;
+    return static_cast<std::uint16_t>((u + r) >> 16);
+}
+
+float bf16_round(float f) {
+    const std::uint32_t u = static_cast<std::uint32_t>(bf16_bits(f)) << 16;
+    float out;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+float bf16_host(Bf16 v) { return bf16_to_float(v); }
+float bf16_host_bits(std::uint16_t b) { return bf16_to_float(bf16_from_bits(b)); }
+
+// -------------------------------------------------------------------------------- mcg + trellis
+float mcg_decode(std::uint16_t state) {
+    std::uint32_t u = static_cast<std::uint32_t>(state) * 0xCBAC1FEDu;
+    u               = (u & 0x8fff8fffu) ^ 0x3b603b60u;
+    const float lo  = h_to_f32(static_cast<std::uint16_t>(u & 0xffffu));
+    const float hi  = h_to_f32(static_cast<std::uint16_t>(u >> 16));
+    return f16r(lo + hi);
+}
+
+// Tile bit t (MSB-first inside each 32-bit word; the trellis is a little-endian uint16 array).
+bool tile_bit(const std::uint16_t* tile, int t, int bits) {
+    const int span = 256 * bits;
+    t              = ((t % span) + span) % span;
+    const std::uint32_t w = static_cast<std::uint32_t>(tile[2 * (t >> 5)]) |
+                            (static_cast<std::uint32_t>(tile[2 * (t >> 5) + 1]) << 16);
+    return ((w >> (31 - (t & 31))) & 1u) != 0u;
+}
+
+// The 16-bit codebook state of step p: the window that ends at bit (p+1)*bits, first bit = MSB.
+std::uint16_t tile_state(const std::uint16_t* tile, int p, int bits) {
+    const int end   = (p + 1) * bits;
+    std::uint32_t v = 0;
+    for (int k = 0; k < 16; ++k) v = (v << 1) | (tile_bit(tile, end - 16 + k, bits) ? 1u : 0u);
+    return static_cast<std::uint16_t>(v);
+}
+
+// Pack 256 states: state p's K bits are the tile's bits (p*K .. p*K+K-1), most significant first.
+void pack_tile(std::uint16_t* tile, const std::uint16_t* states, int bits) {
+    const int span = 256 * bits;
+    for (int i = 0; i < span / 16; ++i) tile[i] = 0;
+    for (int p = 0; p < 256; ++p) {
+        for (int k = 0; k < bits; ++k) {
+            if (((states[p] >> (bits - 1 - k)) & 1u) == 0u) continue;
+            const int t        = p * bits + k;
+            const int w        = t >> 5;
+            const int b        = 31 - (t & 31);
+            std::uint32_t word = static_cast<std::uint32_t>(tile[2 * w]) |
+                                 (static_cast<std::uint32_t>(tile[2 * w + 1]) << 16);
+            word |= (1u << b);
+            tile[2 * w]     = static_cast<std::uint16_t>(word & 0xffffu);
+            tile[2 * w + 1] = static_cast<std::uint16_t>(word >> 16);
+        }
+    }
+}
+
+// W_hat[r][c] of one 16x16 tile, straight from the bit stream.
+void tile_weights(const std::uint16_t* tile, int bits, float (&w)[16][16]) {
+    for (int p = 0; p < 256; ++p) {
+        const int lane = p >> 3;
+        const int j    = p & 7;
+        const int r    = 2 * (lane & 3) + (j & 1) + 8 * ((j >> 1) & 1);
+        const int c    = (lane >> 2) + 8 * (j >> 2);
+        w[r][c]        = mcg_decode(tile_state(tile, p, bits));
+    }
+}
+
+// ------------------------------------------------------------------------------------ hadamard
+void had128_ref(float* v) {
+    for (int h = 1; h < 128; h <<= 1) {
+        for (int i = 0; i < 128; i += 2 * h) {
+            for (int j = i; j < i + h; ++j) {
+                const float a = v[j], b = v[j + h];
+                v[j]                    = a + b;
+                v[j + h]                = a - b;
+            }
+        }
+    }
+    const float s = 1.0f / std::sqrt(128.0f);
+    for (int i = 0; i < 128; ++i) v[i] *= s;
+}
+
+// ------------------------------------------------------------------------------------- matrices
+struct CpuMatrix {
+    int k = 0, n = 0, bits = 0;
+    std::vector<std::uint16_t> trellis;
+    std::vector<std::uint16_t> suh, svh;
+    std::vector<float> what;  // [k][n] rotated-basis weights
+};
+
+void build_matrix(CpuMatrix& m, int k, int n, int bits, std::mt19937& rng, int sign_seed) {
+    m.k    = k;
+    m.n    = n;
+    m.bits = bits;
+    const int tile16 = 16 * bits;
+    m.trellis.assign(static_cast<std::size_t>(k / 16) * (n / 16) * tile16, 0);
+    std::uniform_int_distribution<int> st(0, 65535);
+    std::uniform_int_distribution<int> sg(0, 1);
+    std::mt19937 rng_sign(static_cast<unsigned>(sign_seed));
+    m.suh.resize(k);
+    m.svh.resize(n);
+    for (int i = 0; i < k; ++i) m.suh[i] = f32_to_h(sg(rng_sign) ? -1.0f : 1.0f);
+    for (int i = 0; i < n; ++i) m.svh[i] = f32_to_h(sg(rng_sign) ? -1.0f : 1.0f);
+
+    m.what.assign(static_cast<std::size_t>(k) * n, 0.0f);
+    std::vector<std::uint16_t> states(256);
+    for (int kt = 0; kt < k / 16; ++kt) {
+        for (int nt = 0; nt < n / 16; ++nt) {
+            std::uint16_t* tile =
+                m.trellis.data() + (static_cast<std::size_t>(kt) * (n / 16) + nt) * tile16;
+            for (int p = 0; p < 256; ++p) states[p] = static_cast<std::uint16_t>(st(rng));
+            pack_tile(tile, states.data(), bits);
+            float w[16][16];
+            tile_weights(tile, bits, w);
+            for (int r = 0; r < 16; ++r)
+                for (int c = 0; c < 16; ++c)
+                    m.what[static_cast<std::size_t>(kt * 16 + r) * n + nt * 16 + c] = w[r][c];
+        }
+    }
+}
+
+// y = H128(H128(x*suh) W_hat) * svh for one row (x and y in FP32).
+void ref_mv(const CpuMatrix& m, const float* x, float* y) {
+    std::vector<float> xr(m.k);
+    for (int c0 = 0; c0 < m.k; c0 += 128) {
+        for (int i = 0; i < 128; ++i) xr[c0 + i] = x[c0 + i] * h_to_f32(m.suh[c0 + i]);
+        had128_ref(&xr[c0]);
+        for (int i = 0; i < 128; ++i) xr[c0 + i] = f16r(xr[c0 + i]);  // the device holds fp16
+    }
+    std::vector<double> acc(m.n, 0.0);
+    for (int r = 0; r < m.k; ++r) {
+        const double xv  = xr[r];
+        const float* row = m.what.data() + static_cast<std::size_t>(r) * m.n;
+        for (int c = 0; c < m.n; ++c) acc[c] += xv * row[c];
+    }
+    for (int c0 = 0; c0 < m.n; c0 += 128) {
+        float v[128];
+        for (int i = 0; i < 128; ++i) v[i] = static_cast<float>(acc[c0 + i]);
+        had128_ref(v);
+        for (int i = 0; i < 128; ++i) y[c0 + i] = v[i] * h_to_f32(m.svh[c0 + i]);
+    }
+}
+
+// y = H128(xr @ what) * svh for an already rotated (fp16, sampled) input row.
+void ref_mv_rot(const CpuMatrix& m, const float* xr, float* y) {
+    std::vector<double> acc(m.n, 0.0);
+    for (int r = 0; r < m.k; ++r) {
+        const double xv  = xr[r];
+        const float* row = m.what.data() + static_cast<std::size_t>(r) * m.n;
+        for (int c = 0; c < m.n; ++c) acc[c] += xv * row[c];
+    }
+    for (int c0 = 0; c0 < m.n; c0 += 128) {
+        float v[128];
+        for (int i = 0; i < 128; ++i) v[i] = static_cast<float>(acc[c0 + i]);
+        had128_ref(v);
+        for (int i = 0; i < 128; ++i) y[c0 + i] = v[i] * h_to_f32(m.svh[c0 + i]);
+    }
+}
+
+double rel_rms(const std::vector<float>& a, const std::vector<float>& b) {
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - b[i];
+        num += d * d;
+        den += static_cast<double>(b[i]) * b[i];
+    }
+    return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num / a.size());
+}
+
+// ------------------------------------------------------------------------------------- device buf
+struct DevBuf {
+    void* p        = nullptr;
+    std::size_t sz = 0;
+    DevBuf()       = default;
+    explicit DevBuf(std::size_t n) { alloc(n); }
+    DevBuf(const DevBuf&)            = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    ~DevBuf() { release(); }
+    void alloc(std::size_t n) {
+        release();
+        sz = n ? n : 1;
+        if (hipMalloc(&p, sz) != hipSuccess) {
+            std::printf("FAIL: hipMalloc(%zu)\n", sz);
+            std::exit(1);
+        }
+    }
+    void release() {
+        if (p) hipFree(p);
+        p  = nullptr;
+        sz = 0;
+    }
+    template <class T>
+    T* as() const {
+        return static_cast<T*>(p);
+    }
+    void upload(const void* src, std::size_t bytes) {
+        if (p == nullptr) alloc(bytes);
+        if (hipMemcpy(p, src, bytes, hipMemcpyHostToDevice) != hipSuccess) std::printf("FAIL: upload\n");
+    }
+    void download(void* dst, std::size_t bytes) const {
+        if (hipMemcpy(dst, p, bytes, hipMemcpyDeviceToHost) != hipSuccess) std::printf("FAIL: download\n");
+    }
+};
+
+Exl3Weight bind(const CpuMatrix& m, DevBuf& tr, DevBuf& suh, DevBuf& svh) {
+    tr.alloc(m.trellis.size() * 2);
+    suh.alloc(m.suh.size() * 2);
+    svh.alloc(m.svh.size() * 2);
+    tr.upload(m.trellis.data(), m.trellis.size() * 2);
+    suh.upload(m.suh.data(), m.suh.size() * 2);
+    svh.upload(m.svh.data(), m.svh.size() * 2);
+    return Exl3Weight{tr.as<std::uint16_t>(), reinterpret_cast<const __half*>(suh.as<std::uint16_t>()),
+                      reinterpret_cast<const __half*>(svh.as<std::uint16_t>()), m.bits, m.n, m.k};
+}
+
+// -------------------------------------------------------------------------------------- 1. tiles
+void test_reconstruct() {
+    std::printf("[1] reconstruct_tile (original basis, K = 2, 3, 4, 6)\n");
+    for (int bits : {2, 3, 4, 6}) {
+        std::mt19937 rng(static_cast<unsigned>(0x1234 + bits));
+        CpuMatrix m;
+        build_matrix(m, 256, 256, bits, rng, 99 + bits);
+        DevBuf tr, suh, svh, out;
+        const Exl3Weight w = bind(m, tr, suh, svh);
+        out.alloc(static_cast<std::size_t>(m.k) * m.n * 2);
+        exl3_reconstruct_f16(w, out.as<std::uint16_t>(), 0, m.n, nullptr);
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+
+        std::vector<std::uint16_t> got(out.sz / 2);
+        out.download(got.data(), got.size() * 2);
+        double num = 0.0, den = 0.0;
+        int exact  = 0;
+        // Reference: row transform over n fused with svh, then the column transform over k fused
+        // with suh (suh cannot be applied before the k transform: that one mixes rows).
+        std::vector<float> want(static_cast<std::size_t>(m.k) * m.n);
+        for (int r = 0; r < m.k; ++r) {
+            for (int c = 0; c < m.n; c += 128) {
+                float row[128];
+                for (int i = 0; i < 128; ++i)
+                    row[i] = m.what[static_cast<std::size_t>(r) * m.n + c + i];
+                had128_ref(row);
+                for (int i = 0; i < 128; ++i)
+                    want[static_cast<std::size_t>(r) * m.n + c + i] = row[i] * h_to_f32(m.svh[c + i]);
+            }
+        }
+        for (int kb = 0; kb < m.k; kb += 128) {
+            for (int c = 0; c < m.n; ++c) {
+                float col[128];
+                for (int i = 0; i < 128; ++i)
+                    col[i] = want[static_cast<std::size_t>(kb + i) * m.n + c];
+                had128_ref(col);
+                for (int i = 0; i < 128; ++i)
+                    want[static_cast<std::size_t>(kb + i) * m.n + c] =
+                        col[i] * h_to_f32(m.suh[kb + i]);
+            }
+        }
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            const float g = h_to_f32(got[i]);
+            num += (static_cast<double>(g) - want[i]) * (static_cast<double>(g) - want[i]);
+            den += static_cast<double>(want[i]) * want[i];
+            exact += (got[i] == f32_to_h(f16r(want[i]))) ? 1 : 0;
+        }
+        const double rr = std::sqrt(num / den);
+        std::printf("    K=%d  rel_rms %.3e  exact %d/%d\n", bits, rr, exact, m.k * m.n);
+        CHECK(rr <= 1e-3);
+        CHECK(exact == m.k * m.n);
+
+        // Cross-check against the (already verified) linear path: a one-hot input row r yields
+        // W_orig[r][:] exactly like reconstruct does.
+        {
+            const int rows = 4;
+            std::vector<Bf16> xh(static_cast<std::size_t>(rows) * m.k, bf16_from_bits(0));
+            for (int r = 0; r < rows; ++r) xh[static_cast<std::size_t>(r) * m.k + r] = float_to_bf16(1.0f);
+            DevBuf dx, dout, dws;
+            dx.upload(xh.data(), xh.size() * 2);
+            dout.alloc(static_cast<std::size_t>(rows) * m.n * 4);
+            dws.alloc(exl3_linear_workspace_bytes(w, rows));
+            exl3_linear(dx.as<Bf16>(), rows, w, linear_store_f32(dout.as<float>()), dws.p, dws.sz,
+                        nullptr);
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+            std::vector<float> lin(static_cast<std::size_t>(rows) * m.n);
+            dout.download(lin.data(), lin.size() * 4);
+            std::vector<float> a(static_cast<std::size_t>(rows) * m.n), b = a;
+            for (int r = 0; r < rows; ++r)
+                for (int c = 0; c < m.n; ++c) {
+                    a[static_cast<std::size_t>(r) * m.n + c] =
+                        h_to_f32(got[static_cast<std::size_t>(r) * m.n + c]);
+                    b[static_cast<std::size_t>(r) * m.n + c] = lin[static_cast<std::size_t>(r) * m.n + c];
+                }
+            const double rl = rel_rms(a, b);
+            std::printf("    K=%d  reconstruct vs linear rel_rms %.3e\n", bits, rl);
+            CHECK(rl <= 2e-3);
+
+            // Both against the already-verified CPU matvec on the same one-hot rows.
+            std::vector<float> cref(static_cast<std::size_t>(rows) * m.n);
+            for (int r = 0; r < rows; ++r) {
+                std::vector<float> xf(static_cast<std::size_t>(m.k), 0.0f);
+                xf[static_cast<std::size_t>(r)] = 1.0f;
+                ref_mv(m, xf.data(), &cref[static_cast<std::size_t>(r) * m.n]);
+            }
+            std::printf("    K=%d  reconstruct vs ref rel_rms %.3e, linear vs ref rel_rms %.3e\n",
+                        bits, rel_rms(a, cref), rel_rms(b, cref));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------- 2. H128
+void test_had128() {
+    std::printf("[2] exl3_had128\n");
+    const int k = 384, rows = 5;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> sg(0, 1);
+    std::vector<std::uint16_t> suh(k);
+    std::vector<Bf16> x(static_cast<std::size_t>(rows) * k);
+    for (int i = 0; i < k; ++i) suh[i] = f32_to_h(sg(rng) ? -1.0f : 1.0f);
+    for (auto& v : x) v = float_to_bf16(u(rng));
+
+    DevBuf dx, dsuh, dout;
+    dx.upload(x.data(), x.size() * 2);
+    dsuh.upload(suh.data(), suh.size() * 2);
+    dout.alloc(static_cast<std::size_t>(16) * k * 2);
+    exl3_had128(dx.as<Bf16>(), rows, k, reinterpret_cast<const __half*>(dsuh.as<std::uint16_t>()),
+                dout.as<std::uint16_t>(), nullptr);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<std::uint16_t> got(static_cast<std::size_t>(16) * k);
+    dout.download(got.data(), got.size() * 2);
+
+    std::vector<float> a, b;
+    for (int t = 0; t < rows; ++t) {
+        for (int c0 = 0; c0 < k; c0 += 128) {
+            float v[128];
+            for (int i = 0; i < 128; ++i)
+                v[i] = bf16_host(x[static_cast<std::size_t>(t) * k + c0 + i]) *
+                       h_to_f32(suh[c0 + i]);
+            had128_ref(v);
+            for (int i = 0; i < 128; ++i) {
+                a.push_back(h_to_f32(got[static_cast<std::size_t>(t) * k + c0 + i]));
+                b.push_back(f16r(v[i]));
+            }
+        }
+    }
+    const double rr = rel_rms(a, b);
+    std::printf("    rel_rms %.3e\n", rr);
+    CHECK(rr <= 1e-3);
+    bool pad_zero = true;
+    for (int t = rows; t < 16; ++t)
+        for (int c = 0; c < k; ++c) pad_zero &= got[static_cast<std::size_t>(t) * k + c] == 0;
+    CHECK(pad_zero);
+}
+
+// --------------------------------------------------------------------------------------- 3. linear
+void test_linear() {
+    std::printf("[3] exl3_linear (T = 1, 8, 32)\n");
+    const int k = 512, n = 256;
+    for (int bits : {2, 3, 4, 6}) {
+        std::mt19937 rng(static_cast<unsigned>(0x500 + bits));
+        CpuMatrix m;
+        build_matrix(m, k, n, bits, rng, 11 * bits);
+        DevBuf tr, suh, svh;
+        const Exl3Weight w = bind(m, tr, suh, svh);
+        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+
+        for (int tokens : {1, 2, 3, 4, 5, 6, 7, 8, 32}) {
+            std::vector<Bf16> x(static_cast<std::size_t>(tokens) * k);
+            for (auto& v : x) v = float_to_bf16(u(rng));
+            std::vector<float> want(static_cast<std::size_t>(tokens) * n);
+            for (int t = 0; t < tokens; ++t) {
+                std::vector<float> xf(k);
+                for (int i = 0; i < k; ++i) xf[i] = bf16_host(x[static_cast<std::size_t>(t) * k + i]);
+                ref_mv(m, xf.data(), &want[static_cast<std::size_t>(t) * n]);
+            }
+
+            DevBuf dx, dout, dws;
+            dx.upload(x.data(), x.size() * 2);
+            dws.alloc(exl3_linear_workspace_bytes(w, tokens));
+
+            dout.alloc(static_cast<std::size_t>(tokens) * n * 4);
+            exl3_linear(dx.as<Bf16>(), tokens, w, linear_store_f32(dout.as<float>()), dws.p, dws.sz,
+                        nullptr);
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+            std::vector<float> got(static_cast<std::size_t>(tokens) * n);
+            dout.download(got.data(), got.size() * 4);
+            const double rr = rel_rms(got, want);
+            std::printf("    K=%d T=%2d store_f32  rel_rms %.3e\n", bits, tokens, rr);
+            CHECK(rr <= 1e-3);
+
+            // BF16 output: compare against the same values rounded to BF16.
+            std::vector<float> want16(want.size());
+            for (std::size_t i = 0; i < want.size(); ++i) want16[i] = bf16_round(want[i]);
+            dout.alloc(static_cast<std::size_t>(tokens) * n * 2);
+            exl3_linear(dx.as<Bf16>(), tokens, w,
+                        linear_store_bf16(reinterpret_cast<Bf16*>(dout.as<float>())), dws.p, dws.sz,
+                        nullptr);
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+            std::vector<std::uint16_t> got16(static_cast<std::size_t>(tokens) * n);
+            dout.download(got16.data(), got16.size() * 2);
+            std::vector<float> as_f(got16.size());
+            for (std::size_t i = 0; i < got16.size(); ++i) as_f[i] = bf16_host_bits(got16[i]);
+            const double rr16 = rel_rms(as_f, want16);
+            std::printf("    K=%d T=%2d store_bf16 rel_rms %.3e\n", bits, tokens, rr16);
+            CHECK(rr16 <= 1e-3);
+        }
+
+        // GrWrite: X[t][s] += inj[t][s] * y, one token (T = 1).
+        {
+            const int tokens = 1;
+            std::vector<Bf16> x(static_cast<std::size_t>(k));
+            for (auto& v : x) v = float_to_bf16(u(rng));
+            std::vector<float> want(n), xf(k);
+            for (int i = 0; i < k; ++i) xf[i] = bf16_host(x[static_cast<std::size_t>(i)]);
+            ref_mv(m, xf.data(), want.data());
+
+            std::vector<float> X(4 * static_cast<std::size_t>(n));
+            const std::vector<float> inj{0.5f, -1.25f, 2.0f, 0.125f};
+            for (auto& v : X) v = u(rng);
+            std::vector<float> wantX = X;
+            for (int s = 0; s < 4; ++s)
+                for (int c = 0; c < n; ++c)
+                    wantX[static_cast<std::size_t>(s) * n + c] +=
+                        inj[s] * want[static_cast<std::size_t>(c)];
+
+            DevBuf dx, dX, dinj, dws;
+            dx.upload(x.data(), x.size() * 2);
+            dX.upload(X.data(), X.size() * 4);
+            dinj.upload(inj.data(), inj.size() * 4);
+            dws.alloc(exl3_linear_workspace_bytes(w, tokens));
+            exl3_linear(dx.as<Bf16>(), tokens, w, linear_gr_write(dX.as<float>(), dinj.as<float>()),
+                        dws.p, dws.sz, nullptr);
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+            std::vector<float> got(X.size());
+            dX.download(got.data(), got.size() * 4);
+            const double rr = rel_rms(got, wantX);
+            std::printf("    K=%d T= 1 gr_write   rel_rms %.3e\n", bits, rr);
+            CHECK(rr <= 1e-3);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ 4. MoE
+struct CpuExpert {
+    CpuMatrix gate, up, down;
+};
+
+void pack_slab(std::vector<std::uint16_t>& dst, std::vector<std::uint16_t>& suh_dst,
+               std::vector<std::uint16_t>& svh_dst, const std::vector<const CpuMatrix*>& src) {
+    dst.clear();
+    suh_dst.clear();
+    svh_dst.clear();
+    for (auto* m : src) {
+        dst.insert(dst.end(), m->trellis.begin(), m->trellis.end());
+        suh_dst.insert(suh_dst.end(), m->suh.begin(), m->suh.end());
+        svh_dst.insert(svh_dst.end(), m->svh.begin(), m->svh.end());
+    }
+}
+
+void test_moe() {
+    std::printf("[4] exl3_moe (T = 1, 8)\n");
+    const int kHid = kMoeHidden, kInt = kMoeInter, kE = 8, topk = kMoeTopK;
+    std::mt19937 rng(0xbeef);
+
+    std::vector<CpuExpert> exps(kE);
+    for (int e = 0; e < kE; ++e) {
+        build_matrix(exps[e].gate, kHid, kInt, 3, rng, 1000 + e);
+        build_matrix(exps[e].up, kHid, kInt, 3, rng, 2000 + e);
+        build_matrix(exps[e].down, kInt, kHid, 3, rng, 3000 + e);
+    }
+    std::vector<const CpuMatrix*> g, up, dn;
+    for (int e = 0; e < kE; ++e) {
+        g.push_back(&exps[e].gate);
+        up.push_back(&exps[e].up);
+        dn.push_back(&exps[e].down);
+    }
+    std::vector<std::uint16_t> gtr, gsu, gsv, utr, usu, usv, dtr, dsu, dsv;
+    pack_slab(gtr, gsu, gsv, g);
+    pack_slab(utr, usu, usv, up);
+    pack_slab(dtr, dsu, dsv, dn);
+
+    DevBuf dgtr, dgsu, dgsv, dutr, dusu, dusv, ddtr, ddsu, ddsv;
+    dgtr.upload(gtr.data(), gtr.size() * 2);
+    dgsu.upload(gsu.data(), gsu.size() * 2);
+    dgsv.upload(gsv.data(), gsv.size() * 2);
+    dutr.upload(utr.data(), utr.size() * 2);
+    dusu.upload(usu.data(), usu.size() * 2);
+    dusv.upload(usv.data(), usv.size() * 2);
+    ddtr.upload(dtr.data(), dtr.size() * 2);
+    ddsu.upload(dsu.data(), dsu.size() * 2);
+    ddsv.upload(dsv.data(), dsv.size() * 2);
+
+    auto view = [](const DevBuf& tr, const DevBuf& su, const DevBuf& sv, int kk, int nn) {
+        return Exl3Weight{tr.as<std::uint16_t>(), reinterpret_cast<const __half*>(su.as<std::uint16_t>()),
+                          reinterpret_cast<const __half*>(sv.as<std::uint16_t>()), 3, nn, kk};
+    };
+    const Exl3Experts dev = exl3_experts_separate(view(dgtr, dgsu, dgsv, kHid, kInt),
+                                                  view(dutr, dusu, dusv, kHid, kInt),
+                                                  view(ddtr, ddsu, ddsv, kInt, kHid), kE);
+
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    const int max_tokens = 32;
+    DevBuf dws;
+    dws.alloc(exl3_moe_workspace_bytes(max_tokens));
+    const Exl3MoeWorkspace ws = make_exl3_moe_workspace(dws.p, max_tokens);
+
+    for (int M : {1, 8}) {
+        const int slots = M * topk;
+        std::vector<std::int32_t> idx(slots);
+        std::vector<float> wts(slots), sh_gate(M), inj(M * 4),
+            y_shared(static_cast<std::size_t>(M) * kHid);
+        for (int t = 0; t < M; ++t) {
+            for (int k = 0; k < topk; ++k) {
+                int e = (t * 3 + k * 2 + 1) % kE;
+                int bumps = 0;
+                while (std::find(idx.begin() + t * topk, idx.begin() + t * topk + k, e) !=
+                       idx.begin() + t * topk + k) {
+                    e = (e + 1) % kE;
+                    ++bumps;
+                    if (bumps > 64) break;
+                }
+                idx[t * topk + k] = e;
+                wts[t * topk + k] = 1.0f / topk;
+            }
+        }
+        std::vector<Bf16> x(static_cast<std::size_t>(M) * kHid);
+        for (auto& v : x) v = float_to_bf16(u(rng));
+        // The kernel contract reads ws.sh_gate as an already-sigmoided value.
+        for (auto& v : sh_gate) {
+            const float logit = 0.25f + 0.1f * u(rng);
+            v                 = 1.0f / (1.0f + expf(-logit));
+        }
+        for (auto& v : inj) v = u(rng);
+        for (auto& v : y_shared) v = u(rng);
+        std::vector<float> X(static_cast<std::size_t>(M) * 4 * kHid);
+        for (auto& v : X) v = u(rng);
+
+        // ---- CPU reference
+        std::vector<float> ref_act(static_cast<std::size_t>(slots) * kInt);
+        std::vector<float> ref_yrot(static_cast<std::size_t>(slots) * kHid);
+        for (int s = 0; s < slots; ++s) {
+            const int e = idx[s];
+            const int t = s / topk;
+            std::vector<float> xf(kHid);
+            for (int i = 0; i < kHid; ++i)
+                xf[i] = bf16_host(x[static_cast<std::size_t>(t) * kHid + i]);
+            std::vector<float> g(kInt), uu(kInt);
+            ref_mv(exps[e].gate, xf.data(), g.data());
+            ref_mv(exps[e].up, xf.data(), uu.data());
+            for (int c = 0; c < kInt; ++c) {
+                const float gv = g[c];
+                ref_act[static_cast<std::size_t>(s) * kInt + c] =
+                    bf16_round(gv / (1.0f + expf(-gv)) * uu[c]);
+            }
+            std::vector<float> ar(kInt);
+            for (int c0 = 0; c0 < kInt; c0 += 128) {
+                for (int i = 0; i < 128; ++i)
+                    ar[c0 + i] = ref_act[static_cast<std::size_t>(s) * kInt + c0 + i] *
+                                 h_to_f32(exps[e].down.suh[c0 + i]);
+                had128_ref(&ar[c0]);
+                for (int i = 0; i < 128; ++i) ar[c0 + i] = f16r(ar[c0 + i]);
+            }
+            ref_mv_rot(exps[e].down, ar.data(), &ref_yrot[static_cast<std::size_t>(s) * kHid]);
+        }
+        std::vector<float> refX = X;
+        for (int t = 0; t < M; ++t) {
+            for (int c = 0; c < kHid; ++c) {
+                double acc = 0.0;
+                for (int k = 0; k < topk; ++k) {
+                    const int s = t * topk + k;
+                    acc += static_cast<double>(wts[s]) *
+                           ref_yrot[static_cast<std::size_t>(s) * kHid + c];
+                }
+                acc += static_cast<double>(sh_gate[t]) *
+                       y_shared[static_cast<std::size_t>(t) * kHid + c];
+                const float y = static_cast<float>(acc);
+                for (int st = 0; st < 4; ++st)
+                    refX[(static_cast<std::size_t>(t) * 4 + st) * kHid + c] += inj[t * 4 + st] * y;
+            }
+        }
+
+        // ---- device
+        DevBuf dx, dX, dinj, dsh, dys;
+        dx.upload(x.data(), x.size() * 2);
+        dX.upload(X.data(), X.size() * 4);
+        dinj.upload(inj.data(), inj.size() * 4);
+        dsh.upload(sh_gate.data(), sh_gate.size() * 4);
+        dys.upload(y_shared.data(), y_shared.size() * 4);
+        hipMemcpy(ws.idx, idx.data(), sizeof(std::int32_t) * slots, hipMemcpyHostToDevice);
+        hipMemcpy(ws.wts, wts.data(), sizeof(float) * slots, hipMemcpyHostToDevice);
+        hipMemcpy(ws.sh_gate, sh_gate.data(), sizeof(float) * M, hipMemcpyHostToDevice);
+
+        exl3_moe_up_decode(dx.as<Bf16>(), M, dev, ws, nullptr);
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        std::vector<std::uint16_t> dact(static_cast<std::size_t>(slots) * kInt);
+        hipMemcpy(dact.data(), ws.act, dact.size() * 2, hipMemcpyDeviceToHost);
+        std::vector<float> act_f(dact.size());
+        for (std::size_t i = 0; i < dact.size(); ++i) act_f[i] = bf16_host_bits(dact[i]);
+        const double rr_act = rel_rms(act_f, ref_act);
+        std::printf("    T=%d act     rel_rms %.3e\n", M, rr_act);
+
+        CHECK(rr_act <= 1e-3);
+
+        exl3_moe_down_combine_decode(M, dev, dys.as<float>(), dinj.as<float>(), dX.as<float>(), ws,
+                                     nullptr);
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        {
+            std::vector<float> dyrot(static_cast<std::size_t>(slots) * kHid);
+            hipMemcpy((void*)dyrot.data(), (const void*)ws.yrot, dyrot.size() * 4,
+                      hipMemcpyDeviceToHost);
+            const double rr_y = rel_rms(dyrot, ref_yrot);
+            std::printf("    T=%d yrot    rel_rms %.3e\n", M, rr_y);
+            CHECK(rr_y <= 1e-3);
+
+        }
+        std::vector<float> gotX(X.size());
+        dX.download(gotX.data(), gotX.size() * 4);
+        const double rr_x = rel_rms(gotX, refX);
+        std::printf("    T=%d X       rel_rms %.3e\n", M, rr_x);
+        CHECK(rr_x <= 1e-3);
+    }
+
+    // Prefill (expert-grouped WMMA) must agree with the decode path on the same tokens, including
+    // with more slots per expert than the 16-wide prefill tile (T = 32 -> 256 slots).
+    for (int T : {8, 32}) {
+        const int slots = T * topk;
+        std::vector<std::int32_t> idx(slots);
+        std::vector<float> wts(slots, 1.0f / topk), sh_gate(T, 0.5f);
+        std::vector<float> inj(T * 4, 0.5f), y_shared(static_cast<std::size_t>(T) * kHid, 0.25f);
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < topk; ++k) idx[t * topk + k] = (t + k) % kE;
+        std::vector<Bf16> x(static_cast<std::size_t>(T) * kHid);
+        for (auto& v : x) v = float_to_bf16(u(rng));
+        std::vector<float> X(static_cast<std::size_t>(T) * 4 * kHid, 0.0f);
+
+        DevBuf dx, dinj, dsh, dys, dX;
+        dx.upload(x.data(), x.size() * 2);
+        dinj.upload(inj.data(), inj.size() * 4);
+        dsh.upload(sh_gate.data(), sh_gate.size() * 4);
+        dys.upload(y_shared.data(), y_shared.size() * 4);
+        dX.upload(X.data(), X.size() * 4);
+        hipMemcpy(ws.idx, idx.data(), sizeof(std::int32_t) * slots, hipMemcpyHostToDevice);
+        hipMemcpy(ws.wts, wts.data(), sizeof(float) * slots, hipMemcpyHostToDevice);
+        hipMemcpy(ws.sh_gate, sh_gate.data(), sizeof(float) * T, hipMemcpyHostToDevice);
+
+        // Decode reference on the first 8 tokens (the only path the decode kernels cover).
+        exl3_moe_up_decode(dx.as<Bf16>(), 8, dev, ws, nullptr);
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        std::vector<std::uint16_t> act_dec(static_cast<std::size_t>(8 * topk) * kInt);
+        hipMemcpy((void*)act_dec.data(), (const void*)ws.act, act_dec.size() * 2,
+                  hipMemcpyDeviceToHost);
+
+        exl3_moe_prefill(dx.as<Bf16>(), T, dev, dys.as<float>(), dinj.as<float>(), dX.as<float>(),
+                         ws, nullptr);
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        std::vector<std::uint16_t> act_pre(static_cast<std::size_t>(8 * topk) * kInt);
+        hipMemcpy((void*)act_pre.data(), (const void*)ws.act, act_pre.size() * 2,
+                  hipMemcpyDeviceToHost);
+        std::vector<float> a(act_dec.size()), b(act_dec.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            a[i] = bf16_host_bits(act_dec[i]);
+            b[i] = bf16_host_bits(act_pre[i]);
+        }
+        const double rr = rel_rms(a, b);
+        std::printf("    T=%d prefill vs decode act rel_rms %.3e\n", T, rr);
+        CHECK(rr <= 1e-3);
+        CHECK(hipMemset(dX.p, 0, dX.sz) == hipSuccess);
+    }
+}
+
+}  // namespace
+
+int main() {
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) {
+        std::printf("FAIL: no HIP device\n");
+        return 1;
+    }
+    hipDeviceProp_t prop{};
+    hipGetDeviceProperties(&prop, 0);
+    std::printf("EXL3 kernels on %s\n", prop.name);
+    std::fflush(stdout);
+    try {
+        test_reconstruct();
+        test_had128();
+        test_linear();
+        test_moe();
+    } catch (const std::exception& e) {
+        std::printf("FAIL: exception: %s\n", e.what());
+        ++g_failures;
+    }
+    std::fflush(stdout);
+    if (g_failures == 0) {
+        std::printf("test_exl3: all passed\n");
+        return 0;
+    }
+    std::printf("test_exl3: %d failure(s)\n", g_failures);
+    return 1;
+}

@@ -1,0 +1,349 @@
+﻿// Host dispatch and the prefill WMMA GEMM for the dense projections.
+//
+// Path selection (linear.h): T=1 dp4a GEMV, T=2..8 decode-once batched GEMV, T>=9 dequantize to
+// BF16 tiles + 16x16x16 WMMA with FP32 accumulate. StoreF32 writes the accumulator tile straight
+// to the caller's logits buffer; every other epilogue is applied by apply_epilogue_kernel over a
+// raw FP32 tile in the workspace.
+//
+// T <= 8 first quantizes every activation row to Q8_1 (`quantize_activations_q8_1`, one launch),
+// then runs a dp4a GEMV over those blocks: the T=1 kernel walks one row per warp, the T=2..8
+// kernel decodes each weight chunk once and dots it against all token rows. Both are templated on
+// the epilogue's unit count so the elementwise case carries only `MaxTokens` accumulators.
+#include "kernels/common/ggml_dequant.cuh"
+#include "kernels/common/mma_w32.cuh"
+#include "kernels/linear/gemv_q.cuh"
+#include "kernels/linear/linear.h"
+#include "kernels/linear/linear_output.cuh"
+
+#include <hip/hip_bfloat16.h>
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace qwr::kernels {
+namespace {
+
+using detail::epilogue_units;
+using detail::kBatchBlockThreads;
+using detail::kBatchWarps;
+using detail::kGemvBlockThreads;
+using detail::kGemvWarps;
+
+// ---------------------------------------------------------------------------------------------
+// Unquantized weights (BF16 / F16 / F32): SIMT dot, warp per row.
+
+template <ggml::GgmlType T, int Warps = kGemvWarps>
+__launch_bounds__(Warps * 32) __global__
+    void gemv_float_kernel(const void* __restrict__ w, const hip_bfloat16* __restrict__ x,
+                           std::int32_t k, std::int32_t n, std::int32_t tokens,
+                           LinearEpilogueParams params) {
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int row   = static_cast<int>(blockIdx.x) * Warps + warp;
+    const int units = n / epilogue_units(params.kind);
+    if (row >= units) return;
+
+    const int unit_rows = epilogue_units(params.kind);
+    for (int t = 0; t < tokens; ++t) {
+        float totals[detail::kMaxUnits];
+        for (int g = 0; g < unit_rows; ++g) {
+            const int wr = detail::epilogue_weight_row(params.kind, row, units, g);
+            const void* row_ptr;
+            if constexpr (T == GgmlType::F32) {
+                row_ptr = static_cast<const float*>(w) + static_cast<std::int64_t>(wr) * k;
+            } else if constexpr (T == GgmlType::BF16) {
+                row_ptr = static_cast<const hip_bfloat16*>(w) + static_cast<std::int64_t>(wr) * k;
+            } else {
+                row_ptr = static_cast<const __half*>(w) + static_cast<std::int64_t>(wr) * k;
+            }
+            const hip_bfloat16* xt = x + static_cast<std::int64_t>(t) * k;
+            float partial            = 0.0f;
+            for (int i = lane; i < k; i += 32) {
+                const float xv = bf16_to_float_d(xt[i]);
+                if constexpr (T == GgmlType::F32) {
+                    partial += static_cast<const float*>(row_ptr)[i] * xv;
+                } else if constexpr (T == GgmlType::BF16) {
+                    partial += bf16_to_float_d(static_cast<const hip_bfloat16*>(row_ptr)[i]) * xv;
+                } else {
+                    partial += __half2float(static_cast<const __half*>(row_ptr)[i]) * xv;
+                }
+            }
+            totals[g] = warp_sum(partial);
+        }
+        if (lane != 0) continue;
+        detail::apply_units(params, n, row, t, totals, unit_rows);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prefill: dequantize-to-BF16 tiles + 16x16x16 WMMA, FP32 accumulate.
+
+inline constexpr int kPrefillWarps = 4;
+inline constexpr int kPrefillKStep = 64;   // K values staged per iteration
+inline constexpr int kPrefillThreads = kPrefillWarps * 32;
+
+static_assert(kPrefillThreads <= 1024);
+static_assert(kPrefillWarps * 16 * kPrefillKStep * 2 * 2 < 64 * 1024,
+              "prefill LDS staging must stay under the 64 KB workgroup budget");
+
+template <ggml::GgmlType T>
+__launch_bounds__(kPrefillThreads) __global__
+    void gemm_q_wmma_kernel(const std::uint8_t* __restrict__ w,
+                            const hip_bfloat16* __restrict__ x, std::int32_t k, std::int32_t n,
+                            std::int32_t tokens, std::uint32_t row_bytes,
+                            float* __restrict__ raw) {
+    __shared__ hip_bfloat16 sA[kPrefillWarps][16][kPrefillKStep];
+    __shared__ hip_bfloat16 sB[kPrefillWarps][16][kPrefillKStep];
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+
+    const int row_tiles = (n + 15) / 16;
+    const int tok_tiles = (tokens + 15) / 16;
+    const int row_tile  = static_cast<int>(blockIdx.x) * kPrefillWarps + warp;
+    const int tok_tile  = static_cast<int>(blockIdx.y);
+
+    const bool active = row_tile < row_tiles && tok_tile < tok_tiles;
+    const int row0    = (active ? row_tile : 0) * 16;
+    const int tok0    = (active ? tok_tile : 0) * 16;
+
+    constexpr ggml::Traits<T> tr;
+    wmma::FragmentC acc{};
+
+    for (int k0 = 0; k0 < k; k0 += kPrefillKStep) {
+        // A tile: 16 rows x 64 K values, 2 chunks of 32 per lane.
+        {
+            const int row    = lane & 15;
+            const int half   = lane >> 4;  // 0 or 1
+            const int wr     = row0 + row;
+            const int base_c = (k0 + half * 32) / 32;
+            const int blk    = base_c / tr.kChunksPerBlock;
+            const int ch     = base_c % tr.kChunksPerBlock;
+            float y[32];
+            if (wr < n) {
+                ggml::dequant_chunk<T>(w + static_cast<std::int64_t>(wr) * row_bytes +
+                                           static_cast<std::int64_t>(blk) * tr.kBytesPerBlock,
+                                       ch, y);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 32; ++j) y[j] = 0.0f;
+            }
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                sA[warp][row][half * 32 + j] = bf16_from_float(y[j]);
+            }
+        }
+        // B tile: 16 tokens x 64 K values (RDNA3 WMMA takes B as [N=16][K=16] row-major).
+        for (int idx = lane; idx < 16 * kPrefillKStep; idx += 32) {
+            const int nn = idx / kPrefillKStep;
+            const int kk = idx % kPrefillKStep;
+            const int t  = tok0 + nn;
+            sB[warp][nn][kk] =
+                t < tokens ? x[static_cast<std::int64_t>(t) * k + k0 + kk] : bf16_from_float(0.0f);
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < kPrefillKStep; kk += 16) {
+            wmma::FragmentAB<hip_bfloat16> a;
+            wmma::FragmentAB<hip_bfloat16> b;
+            wmma::load_ldmatrix(a, &sA[warp][0][kk], kPrefillKStep);
+            wmma::load_ldmatrix(b, &sB[warp][0][kk], kPrefillKStep);
+            wmma::mma_f32(acc, a, b);
+        }
+        __syncthreads();
+    }
+
+    if (!active) return;
+
+    const int col_base = tok0;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        const int row = row0 + wmma::c_col(l, lane);
+        const int col = col_base + wmma::c_row(lane);
+        if (row < n && col < tokens) {
+            raw[static_cast<std::int64_t>(col) * n + row] = acc.x[l];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Launch helpers per weight type
+
+// Q8_1 decode path: one launch quantizes `tokens` activation rows, one launch runs the GEMV.
+// UnitRows (the epilogue's row group) and, for T > 1, the token count are compile-time so the
+// accumulator array stays in VGPRs and the epilogue never materializes unused units.
+template <ggml::GgmlType T, int MaxTokens>
+void launch_gemv_q8_1(const std::uint8_t* wbytes, const ggml::block_q8_1* acts, std::int32_t k,
+                      std::int32_t n, std::int32_t tokens, std::uint32_t row_bytes,
+                      const LinearEpilogueParams& ep, int unit_rows, hipStream_t stream) {
+    const int units = n / unit_rows;
+    if constexpr (MaxTokens == 1) {
+        const unsigned grid = static_cast<unsigned>((units + kGemvWarps - 1) / kGemvWarps);
+        switch (unit_rows) {
+        case 4:
+            detail::gemv_q_kernel<T, 4><<<grid, kGemvBlockThreads, 0, stream>>>(
+                wbytes, acts, k, n, row_bytes, ep);
+            break;
+        case 2:
+            detail::gemv_q_kernel<T, 2><<<grid, kGemvBlockThreads, 0, stream>>>(
+                wbytes, acts, k, n, row_bytes, ep);
+            break;
+        default:
+            detail::gemv_q_kernel<T, 1><<<grid, kGemvBlockThreads, 0, stream>>>(
+                wbytes, acts, k, n, row_bytes, ep);
+            break;
+        }
+    } else {
+        const unsigned grid = static_cast<unsigned>((units + kBatchWarps - 1) / kBatchWarps);
+        switch (unit_rows) {
+        case 4:
+            detail::gemv_q_batch_kernel<T, MaxTokens, 4><<<grid, kBatchBlockThreads, 0, stream>>>(
+                wbytes, acts, k, n, tokens, row_bytes, ep);
+            break;
+        case 2:
+            detail::gemv_q_batch_kernel<T, MaxTokens, 2><<<grid, kBatchBlockThreads, 0, stream>>>(
+                wbytes, acts, k, n, tokens, row_bytes, ep);
+            break;
+        default:
+            detail::gemv_q_batch_kernel<T, MaxTokens, 1><<<grid, kBatchBlockThreads, 0, stream>>>(
+                wbytes, acts, k, n, tokens, row_bytes, ep);
+            break;
+        }
+    }
+}
+
+template <ggml::GgmlType T>
+void launch_quantized(const hip_bfloat16* x, std::int32_t tokens, const QWeight& w,
+                      const LinearEpilogueParams& ep, void* workspace, std::size_t workspace_bytes,
+                      hipStream_t stream) {
+    const auto* wbytes = static_cast<const std::uint8_t*>(w.data);
+    if (tokens <= 8) {
+        const std::size_t need = q8_1_activation_bytes(tokens, w.k);
+        if (workspace == nullptr || workspace_bytes < need) {
+            throw std::invalid_argument("linear_q: Q8_1 workspace too small");
+        }
+        auto* acts = static_cast<ggml::block_q8_1*>(workspace);
+        quantize_activations_q8_1(x, tokens, w.k, acts, stream);
+        const int unit_rows = epilogue_units(ep.kind);
+        if (tokens == 1) {
+            launch_gemv_q8_1<T, 1>(wbytes, acts, w.k, w.n, tokens, w.row_bytes, ep, unit_rows,
+                                   stream);
+        } else {
+            launch_gemv_q8_1<T, 8>(wbytes, acts, w.k, w.n, tokens, w.row_bytes, ep, unit_rows,
+                                   stream);
+        }
+        return;
+    }
+
+    // Prefill: FP32 tile in the workspace (StoreF32 writes the caller's buffer directly).
+    const bool direct = ep.kind == LinearEpilogue::StoreF32;
+    float* raw        = direct ? static_cast<float*>(ep.out) : static_cast<float*>(workspace);
+    if (!direct) {
+        const std::size_t need = static_cast<std::size_t>(tokens) * w.n * sizeof(float);
+        if (workspace == nullptr || workspace_bytes < need) {
+            throw std::invalid_argument("linear_q: prefill workspace too small");
+        }
+    }
+    if ((w.k % kPrefillKStep) != 0) {
+        throw std::invalid_argument("linear_q: prefill requires k % 64 == 0");
+    }
+
+    const unsigned gx = static_cast<unsigned>(((w.n + 15) / 16 + kPrefillWarps - 1) / kPrefillWarps);
+    const unsigned gy = static_cast<unsigned>((tokens + 15) / 16);
+    gemm_q_wmma_kernel<T><<<dim3(gx, gy), kPrefillThreads, 0, stream>>>(
+        wbytes, x, w.k, w.n, tokens, w.row_bytes, raw);
+
+    if (!direct) {
+        const int units = w.n / epilogue_units(ep.kind);
+        const std::int64_t total = static_cast<std::int64_t>(units) * tokens;
+        const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>(
+            (total + 255) / 256, 4096));
+        detail::apply_epilogue_kernel<256><<<grid, 256, 0, stream>>>(raw, w.n, tokens, ep);
+    }
+}
+
+template <ggml::GgmlType T>
+void launch_float(const hip_bfloat16* x, std::int32_t tokens, const QWeight& w,
+                  const LinearEpilogueParams& ep, hipStream_t stream) {
+    const int units = w.n / epilogue_units(ep.kind);
+    const unsigned grid = static_cast<unsigned>((units + kGemvWarps - 1) / kGemvWarps);
+    if constexpr (T == GgmlType::F32) {
+        gemv_float_kernel<T><<<grid, kGemvBlockThreads, 0, stream>>>(
+            static_cast<const float*>(w.data), x, w.k, w.n, tokens, ep);
+    } else if constexpr (T == GgmlType::BF16) {
+        gemv_float_kernel<T><<<grid, kGemvBlockThreads, 0, stream>>>(
+            static_cast<const hip_bfloat16*>(w.data), x, w.k, w.n, tokens, ep);
+    } else {
+        gemv_float_kernel<T><<<grid, kGemvBlockThreads, 0, stream>>>(
+            static_cast<const __half*>(w.data), x, w.k, w.n, tokens, ep);
+    }
+}
+
+}  // namespace
+
+const char* linear_epilogue_name(LinearEpilogue epilogue) {
+    switch (epilogue) {
+    case LinearEpilogue::StoreBf16: return "store_bf16";
+    case LinearEpilogue::StoreF32: return "store_f32";
+    case LinearEpilogue::GrWrite: return "gr_write";
+    case LinearEpilogue::SwiGlu: return "swiglu";
+    case LinearEpilogue::SharedScale: return "shared_scale";
+    case LinearEpilogue::SiluQuarter: return "silu_quarter";
+    case LinearEpilogue::GrMix: return "gr_mix";
+    }
+    return "unknown";
+}
+
+std::size_t linear_workspace_bytes(const QWeight& weight, std::int32_t max_tokens) {
+    if (max_tokens <= 0) return 0;
+    switch (weight.type) {
+    case GgmlType::F32:
+    case GgmlType::F16:
+    case GgmlType::BF16: return 0;
+    default: break;
+    }
+    const std::size_t gemv = q8_1_activation_bytes(std::min(max_tokens, 8), weight.k);
+    const std::size_t prefill =
+        max_tokens > 8 ? static_cast<std::size_t>(max_tokens) * weight.n * sizeof(float) : 0;
+    return std::max(gemv, prefill);
+}
+
+void linear_q(const hip_bfloat16* x, std::int32_t tokens, const QWeight& weight,
+              const LinearEpilogueParams& epilogue, void* workspace, std::size_t workspace_bytes,
+              hipStream_t stream) {
+    if (tokens <= 0) return;
+    if (weight.n <= 0 || weight.k <= 0 || weight.data == nullptr) {
+        throw std::invalid_argument("linear_q: empty weight");
+    }
+    if ((weight.k % 32) != 0) {
+        throw std::invalid_argument("linear_q: k must be a multiple of 32");
+    }
+    if (weight.row_bytes == 0) {
+        throw std::invalid_argument("linear_q: row_bytes must be set");
+    }
+
+    switch (weight.type) {
+    case GgmlType::Q4_K: launch_quantized<GgmlType::Q4_K>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::Q5_K: launch_quantized<GgmlType::Q5_K>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::Q2_K: launch_quantized<GgmlType::Q2_K>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::Q8_0: launch_quantized<GgmlType::Q8_0>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::Q4_0: launch_quantized<GgmlType::Q4_0>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::IQ4_NL: launch_quantized<GgmlType::IQ4_NL>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::IQ2_XXS: launch_quantized<GgmlType::IQ2_XXS>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::IQ2_XS: launch_quantized<GgmlType::IQ2_XS>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::IQ2_S: launch_quantized<GgmlType::IQ2_S>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::IQ3_XXS: launch_quantized<GgmlType::IQ3_XXS>(x, tokens, weight, epilogue, workspace, workspace_bytes, stream); break;
+    case GgmlType::BF16: launch_float<GgmlType::BF16>(x, tokens, weight, epilogue, stream); break;
+    case GgmlType::F16: launch_float<GgmlType::F16>(x, tokens, weight, epilogue, stream); break;
+    case GgmlType::F32: launch_float<GgmlType::F32>(x, tokens, weight, epilogue, stream); break;
+    default:
+        throw std::invalid_argument(std::string("linear_q: unsupported ggml type ") +
+                                    std::to_string(static_cast<std::uint32_t>(weight.type)));
+    }
+}
+
+}  // namespace qwr::kernels

@@ -1,0 +1,168 @@
+// EXL3 (mcg codebook, H128 Walsh-Hadamard rotation) inference kernels for gfx1101 / wave32.
+//
+// Format (bit-exact with exllamav3's `reconstruct_had_tile`, i.e. the weights the 16 GB
+// Mia-AiLab/Qwen4-35B-A3B-EXL3 checkpoint was quantized to):
+//
+//   trellis  uint16 [k/16][n/16][16*k_bits]   one 16x16 tile per (k-block, n-block)
+//   suh      fp16   [k]                       k-side sign vector
+//   svh      fp16   [n]                       n-side sign vector
+//
+//   W = diag(suh) * H128 * W_hat * H128 * diag(svh)      (each H128 normalised by 1/sqrt(128))
+//
+// so for a row vector x [T][k]
+//
+//   y = H128( H128(x * suh) @ W_hat ) * svh
+//
+// H128 is the natural-order (Sylvester) Walsh-Hadamard transform of 128 contiguous values, and
+// both k and n are multiples of 128 for every tensor in the checkpoint (512/2048/4096/8192/12288/
+// 248320), so no padding rule is needed.
+//
+// The trellis stores, for each 16x16 tile, the 256 codebook states of a bit stream read MSB-first:
+// state p is the 16-bit window that ends at bit (p+1)*k_bits of the tile. State p belongs to weight
+// (r, c) of the tile with
+//
+//   lane = p >> 3, j = p & 7
+//   r    = 2*(lane & 3) + (j & 1) + 8*((j >> 1) & 1)        (k within the tile)
+//   c    = (lane >> 2) + 8*(j >> 2)                          (n within the tile)
+//
+// and the value is the `mcg` (cb = 1) decode of that 16-bit state:
+//   u = state * 0xCBAC1FED; u = (u & 0x8fff8fff) ^ 0x3b603b60; w = f16(u.lo) + f16(u.hi)
+//
+// All kernels are deterministic (fixed reduction order, no atomics), allocate nothing and
+// synchronise only inside a block, so they are HIP-graph capture safe.
+//
+// `Exl3Weight` is the frozen six-field layout the model loader (model/exl3_weights.h) also
+// declares: trellis, suh, svh, k_bits, n, k.
+#pragma once
+
+#include "kernels/common/gpu_types.h"
+#include "kernels/linear/linear.h"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace qwr::kernels {
+
+// One EXL3 matrix in `[k, n]` convention (k = in_features, n = out_features, both multiples of
+// 128). `suh` / `svh` are the fp16 sign vectors.
+struct Exl3Weight {
+    const std::uint16_t* trellis = nullptr;  // [k/16][n/16][16*k_bits]
+    const __half* suh            = nullptr;  // [k]
+    const __half* svh            = nullptr;  // [n]
+    std::int32_t k_bits          = 0;        // 1..8 (the checkpoint uses 2, 3, 4, 6, 8)
+    std::int32_t n               = 0;
+    std::int32_t k               = 0;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return trellis != nullptr && suh != nullptr && svh != nullptr && k > 0 && n > 0 &&
+               k_bits >= 1 && k_bits <= 8;
+    }
+};
+
+// uint16 elements of one matrix's trellis.
+[[nodiscard]] inline std::size_t exl3_trellis_elems(const Exl3Weight& w) noexcept {
+    return static_cast<std::size_t>(w.k / 16) * static_cast<std::size_t>(w.n / 16) * 16u *
+           static_cast<std::size_t>(w.k_bits);
+}
+
+// One expert-batched projection set. `gate` / `up` / `down` are the expert-0 views and each view's
+// `suh` / `svh` already point at that projection's region of the expert-0 slot; the per-expert
+// strides default to the loader's concatenated slab (`[expert][gate | up | down]`).
+struct Exl3Experts {
+    Exl3Weight gate;
+    Exl3Weight up;
+    Exl3Weight down;
+    std::int32_t experts = 0;
+    // uint16 / fp16 elements per expert for each of the three arrays.
+    std::size_t gate_trellis_stride = 0;
+    std::size_t up_trellis_stride   = 0;
+    std::size_t down_trellis_stride = 0;
+    std::size_t gate_suh_stride     = 0;
+    std::size_t up_suh_stride       = 0;
+    std::size_t down_suh_stride     = 0;
+    std::size_t gate_svh_stride     = 0;
+    std::size_t up_svh_stride       = 0;
+    std::size_t down_svh_stride     = 0;
+
+    [[nodiscard]] Exl3Weight gate_of(std::int32_t e) const;
+    [[nodiscard]] Exl3Weight up_of(std::int32_t e) const;
+    [[nodiscard]] Exl3Weight down_of(std::int32_t e) const;
+};
+
+// Strides for the loader's slab: trellis/suh/svh are [expert][gate | up | down] concatenated.
+[[nodiscard]] Exl3Experts exl3_experts_interleaved(const Exl3Weight& gate0, const Exl3Weight& up0,
+                                                   const Exl3Weight& down0,
+                                                   std::int32_t experts);
+// Strides for three independent per-expert slabs (one allocation per projection).
+[[nodiscard]] Exl3Experts exl3_experts_separate(const Exl3Weight& gate0, const Exl3Weight& up0,
+                                                const Exl3Weight& down0, std::int32_t experts);
+
+// ------------------------------------------------------------------------------------------ dense
+// out[t][k-chunk] = f16( H128( x[t][k-chunk] * suh ) ) for every 128-wide chunk of k.
+// `out` is fp16 and must hold `round_up(rows, 16) * k` values; the 9..16 row padding is zeroed.
+void exl3_had128(const Bf16* x, std::int32_t rows, std::int32_t k, const __half* suh,
+                 std::uint16_t* out, hipStream_t stream);
+
+// Original-basis weights `out[k][n_count]` (fp16, row-major, n_count a multiple of 128) starting at
+// output column `n_offset` (a multiple of 128): the fused suh/H/W_hat/H/svh reconstruct.
+void exl3_reconstruct_f16(const Exl3Weight& w, std::uint16_t* out, std::int32_t n_offset,
+                          std::int32_t n_count, hipStream_t stream);
+
+// Scratch for one exl3_linear() call over up to `max_tokens` rows.
+[[nodiscard]] std::size_t exl3_linear_workspace_bytes(const Exl3Weight& w, std::int32_t max_tokens);
+
+// out = epilogue(x [tokens][k] . W^T) with W = diag(suh) H W_hat H diag(svh).
+// Supported epilogues: StoreBf16, StoreF32, GrWrite (see linear/linear.h).
+void exl3_linear(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
+                 const LinearEpilogueParams& epilogue, void* workspace, std::size_t workspace_bytes,
+                 hipStream_t stream);
+
+// -------------------------------------------------------------------------------------------- MoE
+// Slot layout follows kernels/moe/moe.h: slot s = t * top_k + k, experts[idx[s]], weight wts[s].
+struct Exl3MoeWorkspace {
+    std::int32_t* idx        = nullptr;  // [slots]   routed expert per slot (caller filled)
+    float* wts               = nullptr;  // [slots]   renormalised routing weight (caller filled)
+    float* sh_gate           = nullptr;  // [tokens]  sigmoid(shared-expert gate) (caller filled)
+    std::uint16_t* act       = nullptr;  // [slots][inter] SwiGLU output, bf16 bits
+    std::uint16_t* xr        = nullptr;  // [2][slots + 1][max k] rotated activations (fp16)
+    float* yrot              = nullptr;  // [slots][hidden] rotated down output (fp32)
+    std::int32_t* uniq       = nullptr;  // [slots]  unique experts of the step
+    std::uint64_t* uniq_mask = nullptr;  // [slots]  slot mask per unique expert
+    std::int32_t* uniq_n     = nullptr;  // [1]
+    std::int32_t* counts     = nullptr;  // [experts]
+    std::int32_t* fill       = nullptr;  // [experts]
+    std::int32_t* tiles_n    = nullptr;  // [1]
+    int4* tiles              = nullptr;  // {expert, slot_begin, count, 0}
+    std::int32_t* slot_list  = nullptr;  // [slots]  slots bucketed by expert (prefill)
+    std::int32_t max_tokens  = 0;        // what the workspace was sized for (T / M bound)
+};
+
+[[nodiscard]] std::size_t exl3_moe_workspace_bytes(std::int32_t max_tokens);
+[[nodiscard]] Exl3MoeWorkspace make_exl3_moe_workspace(void* base, std::int32_t max_tokens);
+
+// Decode / verify (1 <= M <= 8): builds the (unique expert, slot mask) list, rotates x per expert
+// (H128(x * suh_gate) and H128(x * suh_up)), then gate/up + SwiGLU into ws.act.
+void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& experts,
+                        const Exl3MoeWorkspace& ws, hipStream_t stream);
+
+// Decode / verify: H128(act * suh_down) -> down -> H128(y) * svh -> weighted sum + shared expert
+// + 4-stream GR residual write into X (`inj` is FP32 [M][4]).
+void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& experts,
+                                  const float* y_shared, const float* inj, float* X,
+                                  const Exl3MoeWorkspace& ws, hipStream_t stream);
+
+// Eager prefill (T up to 512): expert-grouped gate/up and down matmuls over the routed slots,
+// then the same combine as the decode path.
+void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& experts,
+                      const float* y_shared, const float* inj, float* X,
+                      const Exl3MoeWorkspace& ws, hipStream_t stream);
+
+// Codebook bitrate of a trellis's innermost extent, for loader convenience.
+inline std::int32_t exl3_bits_from_trellis_cols(std::int64_t cols) {
+    return static_cast<std::int32_t>(cols / 16);
+}
+
+}  // namespace qwr::kernels

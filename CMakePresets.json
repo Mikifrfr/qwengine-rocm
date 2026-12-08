@@ -1,0 +1,56 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release binaries (gfx1101, ROCm clang, Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1101",
+        "QWR_BUILD_TESTS": "OFF",
+        "QWR_BUILD_BENCH": "OFF"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "Release binaries + tests (Gate G0/G1)",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build-dev",
+      "cacheVariables": {
+        "QWR_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "local",
+      "displayName": "This machine: ROCm SDK in rocm-venv, Ninja, tests on",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "C:/Users/brawl/llm/rocm-venv/Lib/site-packages/_rocm_sdk_devel",
+        "CMAKE_C_COMPILER": "C:/Users/brawl/llm/rocm-venv/Lib/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang.exe",
+        "CMAKE_CXX_COMPILER": "C:/Users/brawl/llm/rocm-venv/Lib/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.exe",
+        "CMAKE_HIP_COMPILER": "C:/Users/brawl/llm/rocm-venv/Lib/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.exe"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "local", "configurePreset": "local" }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "local",
+      "configurePreset": "local",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

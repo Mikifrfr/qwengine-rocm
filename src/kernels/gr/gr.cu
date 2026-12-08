@@ -1,0 +1,557 @@
+#include "kernels/gr/gr.h"
+
+#include "core/device.h"
+#include "core/model_dims.h"
+#include "kernels/common/math.cuh"
+#include "kernels/gdn/hip_common.cuh"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace qwr::kernels {
+namespace {
+
+using hip::BlockQ4K;
+using hip::load_vec;
+using hip::store_vec;
+
+constexpr int kHidden     = dims::kHidden;           // 2048
+constexpr int kStreams    = dims::kStreams;          // 4
+constexpr int kWidth      = dims::kStreamHidden;     // 8192
+constexpr int kLowRank    = dims::kGrLowRank;        // 256
+constexpr int kInjectRows = dims::kGrInjectRows;     // 4
+constexpr int kDownRows   = dims::kGrDownInjectRows; // 260
+
+constexpr int kGrThreads = 1024;
+constexpr int kGrWaves   = kGrThreads / hip::kWaveSize;  // 32
+constexpr int kPerStream = kHidden / kGrThreads;         // 2 values per thread per stream
+constexpr int kBlocksPerRow = kWidth / hip::kQkK;        // 32 Q4_K super-blocks per row
+constexpr int kRowsPerWave  = 2;                         // two 16-lane rows per wave
+constexpr int kRowsPerPass  = kGrWaves * kRowsPerWave;   // 64 rows per pass
+
+// ---------------------------------------------------------------------------------------------
+// dp4a activation staging
+//
+// The fused kernels stage the normalized 8192-value stream as a pair of Q8_1 int8 codes per
+// 32-value block instead of 32 FP32 lanes (72 B per block = 18 KiB for the whole row, against the
+// 32 KiB a FP32 stage needs). `q1` is the ordinary Q8_1 code (scale `d` = amax/127); `q2` is the
+// rounding residual, quantized at the fixed scale `d/128`, so
+//
+//     x[j] == d * (q1[j] + q2[j] / 128)          to within amax / (127 * 256)
+//
+// and a 4-value group dot becomes two `V_DOT4_I32_IU8` instead of four scalar FMAs. The residual
+// term costs one extra dp4a per group and keeps the projection error two orders of magnitude below
+// a single-term Q8_1 stage (which loses ~5e-3 relative), so the GR read path stays well inside the
+// 5e-3 budget the decoder is held to.
+// ---------------------------------------------------------------------------------------------
+struct alignas(8) GrQ8Block {
+    int   q[8][2];  // q[j][0] = high-term codes of values 4j..4j+3, q[j][1] = residual codes
+    float d;        // amax / 127 of this block
+    float sum;      // exact FP32 sum of the 32 values (Q4_K/Q4_0 min term); adjacent to `d`
+};
+
+constexpr int kActBlockValues = 32;
+constexpr int kActBlocks      = kWidth / kActBlockValues;  // 256 blocks per 8192-value row
+
+__device__ __forceinline__ int gr_rni(float v) { return static_cast<int>(rintf(v)); }
+
+// Quantize `v` into the Q8_1 pair (`q1` at scale d, `q2` at scale d/128) for a block of scale `inv`.
+__device__ __forceinline__ void gr_quant_pair(float v, float inv, int& q1, int& q2) {
+    const float u = v * inv;
+    q1            = gr_rni(u);
+    q2            = gr_rni((u - static_cast<float>(q1)) * 128.0f);
+}
+
+// Both Q8_1 terms of one 32-value block: the two values of this thread land in bytes
+// `2 * half` / `2 * half + 1` of the code words, written as one 16-bit store per term.
+__device__ __forceinline__ void gr_store_pair(GrQ8Block& blk, int half, int a1, int a2, int b1,
+                                              int b2) {
+    const int j     = half >> 1;   // dword of the 32-value block
+    const int sub16 = half & 1;
+    auto* q1        = reinterpret_cast<std::uint16_t*>(&blk.q[j][0]);
+    auto* q2        = reinterpret_cast<std::uint16_t*>(&blk.q[j][1]);
+    q1[sub16]       = static_cast<std::uint16_t>((a1 & 0xFF) | ((a2 & 0xFF) << 8));
+    q2[sub16]       = static_cast<std::uint16_t>((b1 & 0xFF) | ((b2 & 0xFF) << 8));
+}
+
+static_assert(kHidden % kGrThreads == 0);
+static_assert(kWidth % kGrThreads == 0);
+static_assert(kWidth % hip::kQkK == 0);
+static_assert(kGrThreads <= 1024);
+static_assert(kGrWaves * kRowsPerWave == kRowsPerPass);
+
+void require(bool condition, const char* op, const char* message) {
+    if (!condition) throw std::invalid_argument(std::string(op) + ": " + message);
+}
+
+bool aligned(const void* pointer, std::uintptr_t alignment) {
+    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
+}
+
+// Phase A: group RMSNorm of the four streams into `dst` (global FP32 for the standalone kernel or
+// the owning fused workgroup) and, when `stage` is non-null, the same values quantized into the
+// Q8_1 pair LDS blocks. Per stream: 2048 values over 1024 threads, one deterministic block sum.
+// The FP32 form is always the value that is written out; the int8 pair is only what the fused dot
+// consumes, so `xn` stays exactly what the standalone kernel produces.
+__device__ __forceinline__ void norm_streams(const float* __restrict__ xt,
+                                             const float* __restrict__ hc_norm,
+                                             float* __restrict__ dst,
+                                             GrQ8Block* __restrict__ stage, float* s_red, int tid) {
+    const int half     = tid & 15;   // 16 lanes share one 32-value block, two values each
+    const int blk_free = tid >> 4;   // block index inside one stream (0..63)
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        const int d0 = tid * kPerStream;
+        const float a = xt[s * kHidden + d0];
+        const float b = xt[s * kHidden + d0 + 1];
+        const float ss = hip::block_sum<kGrWaves>(fmaf(a, a, b * b), s_red);
+        const float r  = rsqrtf(ss * (1.0f / static_cast<float>(kHidden)) + dims::kRmsEps);
+        const float n0 = a * r * hc_norm[s * kHidden + d0];
+        const float n1 = b * r * hc_norm[s * kHidden + d0 + 1];
+        if (dst != nullptr) {   // only the owning row group writes the FP32 `xn`
+            dst[s * kHidden + d0]     = n0;
+            dst[s * kHidden + d0 + 1] = n1;
+        }
+        if (stage == nullptr) continue;
+
+        // Block amax and exact sum over the 16 lanes that own the block (xor tree, offsets 1..8 stay
+        // inside the aligned 16-lane group).
+        float mx = fmaxf(fabsf(n0), fabsf(n1));
+        float sx = n0 + n1;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            mx = fmaxf(mx, __shfl_xor_sync(hip::kWaveMask, mx, off));
+            sx += __shfl_xor_sync(hip::kWaveMask, sx, off);
+        }
+        const bool  live = mx >= 1e-20f;   // a denormal or zero block contributes nothing
+        const float inv  = live ? (127.0f / mx) : 0.0f;
+        const float d1   = live ? (mx * (1.0f / 127.0f)) : 0.0f;
+        int a1 = 0, a2 = 0, b1 = 0, b2 = 0;
+        gr_quant_pair(n0, inv, a1, b1);
+        gr_quant_pair(n1, inv, a2, b2);
+        GrQ8Block& blk = stage[s * (kHidden / kActBlockValues) + blk_free];
+        gr_store_pair(blk, half, a1, a2, b1, b2);
+        if (half == 0) {
+            blk.d   = d1;
+            blk.sum = sx;
+        }
+    }
+}
+
+// Lane dot of one Q4_K row against the LDS-staged Q8_1 pair. 16 lanes per row, each lane owns 4
+// consecutive values of every 64-value chunk, so one dp4a per (4 values, term) replaces the four
+// scalar FMAs the FP32 stage needed, and the packed code bytes of a 32-value half are still one
+// coalesced 4-byte load per lane per chunk.
+__device__ __forceinline__ float q4k_row_dot(const BlockQ4K* __restrict__ row,
+                                             const GrQ8Block* __restrict__ xs, int lane_in_row) {
+    const int sub                = lane_in_row & 7;
+    const bool hi                = lane_in_row >= 8;
+    const std::uint32_t half_sel = hi ? 1u : 0u;
+    const float d2scale          = 1.0f / 128.0f;
+    float acc = 0.0f;
+#pragma unroll 1
+    for (int sb = 0; sb < kBlocksPerRow; ++sb) {
+        const BlockQ4K& b = row[sb];
+        const float dall  = hip::f16_to_f32(b.d);
+        const float dmin  = hip::f16_to_f32(b.dmin);
+        const GrQ8Block* a0 = xs + sb * 8;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            std::uint8_t sc = 0;
+            std::uint8_t mn = 0;
+            const int j     = 2 * c + static_cast<int>(half_sel);
+            hip::get_scale_min_k4(j, b.scales, sc, mn);
+            const GrQ8Block* a = a0 + j;
+            const std::uint32_t raw =
+                load_vec<std::uint32_t>(reinterpret_cast<const std::uint32_t*>(b.qs + 32 * c + 4 * sub));
+            const std::uint32_t packed = hi ? ((raw >> 4) & 0x0f0f0f0fu) : (raw & 0x0f0f0f0fu);
+            // One 8-byte LDS read yields both dp4a operands, one more yields (scale, block sum).
+            const int2   qq = load_vec<int2>(&a->q[sub][0]);
+            const float2 ds = load_vec<float2>(&a->d);
+            const int i1 = __builtin_amdgcn_sudot4(true, static_cast<int>(packed), true, qq.x, 0,
+                                                   false);
+            const int i2 = __builtin_amdgcn_sudot4(true, static_cast<int>(packed), true, qq.y, 0,
+                                                   false);
+            const float codes = static_cast<float>(i1) + d2scale * static_cast<float>(i2);
+            acc               = fmaf(dall * static_cast<float>(sc) * ds.x, codes, acc);
+            // The K-quant min term is per 32-value sub-block and `sum` is that block's exact FP32
+            // sum, so exactly one of the eight lanes that share the block may subtract it (the
+            // lane-level reduction then yields the block sum, not eight times it).
+            if (sub == 0) acc = fmaf(-dmin * static_cast<float>(mn), ds.y, acc);
+        }
+    }
+    return acc;
+}
+
+// 4-lane quad sum, then the four quads of the 16-lane row (offsets 4 and 8 stay inside the half
+// wave, so the two rows of a wave never mix).
+__device__ __forceinline__ float reduce_row_16(float acc) {
+    acc = hip::warp_sum_n<4>(acc);
+    acc += __shfl_xor_sync(hip::kWaveMask, acc, 4);
+    acc += __shfl_xor_sync(hip::kWaveMask, acc, 8);
+    return acc;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Standalone grouped RMSNorm (prefill / diagnostics). grid = tokens.
+// ---------------------------------------------------------------------------------------------
+static __global__ void __launch_bounds__(kGrThreads)
+    gr_norm_kernel(const float* __restrict__ x, const float* __restrict__ hc_norm,
+                   float* __restrict__ xn) {
+    __shared__ float s_red[kGrWaves];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int t   = static_cast<int>(blockIdx.x);
+    norm_streams(x + static_cast<std::int64_t>(t) * kWidth, hc_norm,
+                 xn + static_cast<std::int64_t>(t) * kWidth, nullptr, s_red, tid);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fused grouped RMSNorm + 260-row Q4_K down GEMV with the split epilogue. Single 1024-thread
+// workgroup per (token, row group); the normalized row is staged once as a Q8_1 int8 pair
+// (18 KiB, against 32 KiB of FP32) and reused by every row, and the FP32 copy goes straight to
+// `xn` while it is computed.
+// ---------------------------------------------------------------------------------------------
+template <bool Inject>
+static __global__ void __launch_bounds__(kGrThreads)
+    gr_norm_down_kernel(const float* __restrict__ x, const float* __restrict__ hc_norm,
+                        const BlockQ4K* __restrict__ w, int rows, int row_groups,
+                        float* __restrict__ xn, float* __restrict__ lo, float* __restrict__ inj) {
+    __shared__ GrQ8Block s_act[kActBlocks];
+    __shared__ float s_red[kGrWaves];
+
+    static_assert(sizeof(s_act) + sizeof(s_red) < 64 * 1024, "gr fused LDS budget");
+
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int lane        = tid & (hip::kWaveSize - 1);
+    const int wave        = tid >> 5;
+    const int lane_in_row = lane & 15;
+    const int slot        = (wave * kRowsPerWave) + (lane >> 4);
+    const int t           = static_cast<int>(blockIdx.x);
+    const int group       = static_cast<int>(blockIdx.y);
+    const int lo_rows     = rows - (Inject ? kInjectRows : 0);
+
+    // Only the first row group owns the FP32 `xn` write; every group stages its own int8 copy.
+    float* xn_dst = (group == 0) ? (xn + static_cast<std::int64_t>(t) * kWidth) : nullptr;
+    norm_streams(x + static_cast<std::int64_t>(t) * kWidth, hc_norm, xn_dst, s_act, s_red, tid);
+    __syncthreads();
+
+    const int my_rows = (rows - group + row_groups - 1) / row_groups;
+    for (int base = 0; base < my_rows; base += kRowsPerPass) {
+        const int idx   = base + slot;
+        const bool valid = idx < my_rows;
+        float acc        = 0.0f;
+        int row          = 0;
+        if (valid) {
+            row = group + idx * row_groups;
+            acc = q4k_row_dot(w + static_cast<std::int64_t>(row) * kBlocksPerRow, s_act,
+                              lane_in_row);
+        }
+        acc = reduce_row_16(acc);
+        if (valid && lane_in_row == 0) {
+            if (row < lo_rows) {
+                lo[static_cast<std::int64_t>(t) * lo_rows + row] = hip::silu(acc * 0.25f);
+            } else if constexpr (Inject) {
+                inj[static_cast<std::int64_t>(t) * kInjectRows + (row - lo_rows)] =
+                    2.0f * hip::sigmoid(acc * 0.25f);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Q4_K up projection + GrMix. One block per (token, dim group): 32 groups of 8 lanes, one lane per
+// 32-value sub-block of the single Q4_K super-block that forms a K = 256 row. `lo` (K = 256) is
+// quantized once per block into the Q8_1 pair in LDS (8 blocks, 576 B) and every row reuses it, so
+// a lane's 32-value dot is 16 dp4a instead of 32 scalar FMAs.
+// ---------------------------------------------------------------------------------------------
+constexpr int kUpThreads      = 256;
+constexpr int kUpLanesPerRow  = 8;
+constexpr int kUpDimsPerBlock = kUpThreads / kUpLanesPerRow;  // 32 dims in flight per block
+constexpr int kUpBlocks       = kLowRank / kActBlockValues;   // 8 Q8_1 pair blocks
+
+// Stage `lo` (256 values) as Q8_1 pairs: warp w owns block w, one lane per value.
+static __device__ __forceinline__ void gr_stage_lo(const float* __restrict__ lo_t,
+                                                   GrQ8Block* __restrict__ s_lo, int tid) {
+    const int w = tid >> 5;
+    const int l = tid & 31;
+    if (w >= kUpBlocks) return;
+    const int   idx = w * kActBlockValues + l;
+    const float v   = lo_t[idx];
+    float mx = fabsf(v);
+    float sx = v;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(hip::kWaveMask, mx, off));
+        sx += __shfl_xor_sync(hip::kWaveMask, sx, off);
+    }
+    const bool  live = mx >= 1e-20f;
+    const float inv  = live ? (127.0f / mx) : 0.0f;
+    int q1 = 0, q2 = 0;
+    gr_quant_pair(v, inv, q1, q2);
+    auto* p1 = reinterpret_cast<std::int8_t*>(&s_lo[w].q[l >> 2][0]) + (l & 3);
+    auto* p2 = reinterpret_cast<std::int8_t*>(&s_lo[w].q[l >> 2][1]) + (l & 3);
+    *p1 = static_cast<std::int8_t>(q1);
+    *p2 = static_cast<std::int8_t>(q2);
+    if (l == 0) {
+        s_lo[w].d   = live ? (mx * (1.0f / 127.0f)) : 0.0f;
+        s_lo[w].sum = sx;
+    }
+}
+
+static __global__ void __launch_bounds__(kUpThreads)
+    gr_up_mix_kernel(const BlockQ4K* __restrict__ up, const float* __restrict__ lo,
+                     const float* __restrict__ xn, float* __restrict__ mix) {
+    __shared__ GrQ8Block s_lo[kUpBlocks];
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int lane8  = tid & (kUpLanesPerRow - 1);
+    const int group  = tid / kUpLanesPerRow;
+    const int c      = lane8 >> 1;
+    const bool hi    = (lane8 & 1) != 0;
+    const int sub    = 2 * c + (hi ? 1 : 0);
+    const int t      = static_cast<int>(blockIdx.x);
+    const int stride = kUpDimsPerBlock * static_cast<int>(gridDim.y);
+    const float* lo_t = lo + static_cast<std::int64_t>(t) * kLowRank;
+    const float* xn_t = xn + static_cast<std::int64_t>(t) * kWidth;
+
+    gr_stage_lo(lo_t, s_lo, tid);
+    __syncthreads();
+
+    for (int d = static_cast<int>(blockIdx.y) * kUpDimsPerBlock + group; d < kHidden;
+         d += stride) {
+        float gate[kStreams];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const BlockQ4K& b = up[static_cast<std::int64_t>(s) * kHidden + d];
+            const float dall  = hip::f16_to_f32(b.d);
+            const float dmin  = hip::f16_to_f32(b.dmin);
+            std::uint8_t sc   = 0;
+            std::uint8_t mn   = 0;
+            hip::get_scale_min_k4(sub, b.scales, sc, mn);
+            const GrQ8Block& a = s_lo[sub];
+            const std::uint32_t* qw = reinterpret_cast<const std::uint32_t*>(b.qs + 32 * c);
+            int i1 = 0;
+            int i2 = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const std::uint32_t raw = load_vec<std::uint32_t>(qw + j);
+                const int codes = static_cast<int>(hi ? ((raw >> 4) & 0x0f0f0f0fu)
+                                                      : (raw & 0x0f0f0f0fu));
+                const int2 qq = load_vec<int2>(&a.q[j][0]);
+                i1 = __builtin_amdgcn_sudot4(true, codes, true, qq.x, i1, false);
+                i2 = __builtin_amdgcn_sudot4(true, codes, true, qq.y, i2, false);
+            }
+            const float ds    = dall * static_cast<float>(sc) * a.d;
+            const float ms    = dmin * static_cast<float>(mn);
+            const float codes = static_cast<float>(i1) + (1.0f / 128.0f) * static_cast<float>(i2);
+            gate[s] = hip::warp_sum_n<kUpLanesPerRow>(fmaf(ds, codes, -ms * a.sum));
+        }
+        if (lane8 == 0) {
+            float mixed = 0.0f;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                mixed = fmaf(hip::sigmoid(gate[s]), xn_t[s * kHidden + d], mixed);
+            }
+            mix[static_cast<std::int64_t>(t) * kHidden + d] = mixed * 0.25f;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Residual write of one block output into all four streams.
+// ---------------------------------------------------------------------------------------------
+constexpr int kPostThreads = 256;
+constexpr int kPostPerThread = kHidden / kPostThreads;  // 8
+
+static __global__ void __launch_bounds__(kPostThreads)
+    gr_post_kernel(const float* __restrict__ block_out, const float* __restrict__ residual,
+                   const float* __restrict__ inject, float* __restrict__ dst) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int t   = static_cast<int>(blockIdx.x);
+    const int s   = static_cast<int>(blockIdx.y);
+    const float w = inject[static_cast<std::int64_t>(t) * kStreams + s];
+    const float* b = block_out + static_cast<std::int64_t>(t) * kHidden;
+    const std::int64_t off = (static_cast<std::int64_t>(t) * kStreams + s) * kHidden;
+    const float* r         = residual + off;
+    float* o               = dst + off;
+#pragma unroll
+    for (int j = 0; j < kPostPerThread; j += 4) {
+        const int d0   = tid * kPostPerThread + j;
+        const float4 bv = hip::ld_f4(b + d0);
+        const float4 rv = hip::ld_f4(r + d0);
+        hip::st_f4(o + d0, make_float4(rv.x + bv.x * w, rv.y + bv.y * w, rv.z + bv.z * w,
+                                       rv.w + bv.w * w));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// EXL3 split epilogue: raw 256-row down output + 4-row BF16 inject output -> lo / inj.
+// ---------------------------------------------------------------------------------------------
+static __global__ void __launch_bounds__(256)
+    gr_split_exl3_kernel(const float* __restrict__ down_raw, const float* __restrict__ inject_raw,
+                         float* __restrict__ lo, float* __restrict__ inj) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+    if (r < kLowRank) {
+        const float v = down_raw[static_cast<std::int64_t>(t) * kLowRank + r] * 0.25f;
+        lo[static_cast<std::int64_t>(t) * kLowRank + r] = v / (1.0f + __expf(-v));
+    }
+    if (r < kInjectRows && inject_raw != nullptr && inj != nullptr) {
+        const float v = inject_raw[static_cast<std::int64_t>(t) * kInjectRows + r] * 0.25f;
+        inj[static_cast<std::int64_t>(t) * kInjectRows + r] = 2.0f / (1.0f + __expf(-v));
+    }
+}
+
+static __global__ void __launch_bounds__(128)
+    gr_inject_bf16_kernel(const hip_bfloat16* __restrict__ inject,
+                          const hip_bfloat16* __restrict__ xn, float* __restrict__ y) {
+    __shared__ hip_bfloat16 sxn[kWidth];
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int t    = static_cast<int>(blockIdx.x);
+    for (int i = static_cast<int>(threadIdx.x); i < kWidth; i += 128) {
+        sxn[i] = xn[static_cast<std::int64_t>(t) * kWidth + i];
+    }
+    __syncthreads();
+    if (warp < kInjectRows) {
+        const hip_bfloat16* w = inject + static_cast<std::int64_t>(warp) * kWidth;
+        float acc = 0.0f;
+        for (int i = lane; i < kWidth; i += 32) {
+            acc = fmaf(bf16_to_float_d(sxn[i]), bf16_to_float_d(w[i]), acc);
+        }
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
+        if (lane == 0) y[static_cast<std::int64_t>(t) * kStreams + warp] = acc;
+    }
+}
+
+}  // namespace
+
+void gr_inject_bf16(const hip_bfloat16* inject, const hip_bfloat16* xn, std::int32_t tokens,
+                    float* y, hipStream_t stream) {
+    constexpr const char* kOp = "gr_inject_bf16";
+    require(tokens >= 1, kOp, "tokens must be positive");
+    require(inject != nullptr && xn != nullptr && y != nullptr, kOp, "null pointer");
+    gr_inject_bf16_kernel<<<static_cast<unsigned>(tokens), 128, 0, stream>>>(inject, xn, y);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+static __global__ void __launch_bounds__(128)
+    gr_gate_f32_kernel(const float* __restrict__ w, const hip_bfloat16* __restrict__ x,
+                       float* __restrict__ y) {
+    __shared__ hip_bfloat16 sxn[kHidden];
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int t    = static_cast<int>(blockIdx.x);
+    for (int i = static_cast<int>(threadIdx.x); i < kHidden; i += 128) {
+        sxn[i] = x[static_cast<std::int64_t>(t) * kHidden + i];
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float acc = 0.0f;
+        for (int i = lane; i < kHidden; i += 32) {
+            acc = fmaf(bf16_to_float_d(sxn[i]), w[i], acc);
+        }
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
+        if (lane == 0) y[t] = acc;
+    }
+}
+
+void gr_gate_f32(const float* w, const hip_bfloat16* x, std::int32_t tokens, float* y,
+                 hipStream_t stream) {
+    constexpr const char* kOp = "gr_gate_f32";
+    require(tokens >= 1, kOp, "tokens must be positive");
+    require(w != nullptr && x != nullptr && y != nullptr, kOp, "null pointer");
+    gr_gate_f32_kernel<<<static_cast<unsigned>(tokens), 128, 0, stream>>>(w, x, y);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm, float* Xn,
+             hipStream_t stream) {
+    constexpr const char* kOp = "gr_norm";
+    require(tokens >= 1, kOp, "tokens must be positive");
+    require(X != nullptr && hc_norm != nullptr && Xn != nullptr, kOp, "null pointer");
+    require(aligned(X, 16) && aligned(hc_norm, 16) && aligned(Xn, 16), kOp,
+            "pointers must be 16-byte aligned");
+    gr_norm_kernel<<<tokens, kGrThreads, 0, stream>>>(X, hc_norm, Xn);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
+                  const void* down_inject_q4k, std::int32_t down_rows, std::int32_t row_groups,
+                  float* Xn, float* lo, float* inj, hipStream_t stream) {
+    constexpr const char* kOp = "gr_norm_down";
+    require(tokens >= 1 && tokens <= kGrMaxTokens, kOp, "tokens must be in [1, 16]");
+    require(down_rows == kLowRank || down_rows == kDownRows, kOp,
+            "down_rows must be 256 (head mixer) or 260 (trunk mixer)");
+    require(X != nullptr && hc_norm != nullptr && down_inject_q4k != nullptr && Xn != nullptr &&
+                lo != nullptr,
+            kOp, "null pointer");
+    require(down_rows != kDownRows || inj != nullptr, kOp, "the 260-row mixer writes inject");
+    require(aligned(X, 16) && aligned(hc_norm, 16) && aligned(down_inject_q4k, 16) &&
+                aligned(Xn, 16) && aligned(lo, 16) && (down_rows == kLowRank || aligned(inj, 16)),
+            kOp, "pointers must be 16-byte aligned");
+    if (row_groups <= 0) row_groups = tokens <= 2 ? 4 : 1;
+    require(row_groups >= 1 && row_groups <= 4, kOp, "row_groups must be in [1, 4]");
+    // A workgroup walks 64 rows per pass, so one group per 64 rows is the widest split that never
+    // idles a lane: 260 rows -> 5 groups (one pass each) instead of 4 groups (two passes, the
+    // second with a single live row). It also lifts T = 8 from 8 to 40 resident workgroups.
+    const int groups = std::max(row_groups, (down_rows + kRowsPerPass - 1) / kRowsPerPass);
+    const auto* w = static_cast<const BlockQ4K*>(down_inject_q4k);
+    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(groups));
+    if (down_rows == kDownRows) {
+        gr_norm_down_kernel<true><<<grid, kGrThreads, 0, stream>>>(X, hc_norm, w, down_rows, groups,
+                                                                   Xn, lo, inj);
+    } else {
+        gr_norm_down_kernel<false><<<grid, kGrThreads, 0, stream>>>(X, hc_norm, w, down_rows, groups,
+                                                                    Xn, lo, inj);
+    }
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void gr_up_mix(const void* up_q4k, const float* lo, const float* Xn, float* mix,
+               std::int32_t tokens, hipStream_t stream) {
+    constexpr const char* kOp = "gr_up_mix";
+    require(tokens >= 1 && tokens <= kGrMaxTokens, kOp, "tokens must be in [1, 16]");
+    require(up_q4k != nullptr && lo != nullptr && Xn != nullptr && mix != nullptr, kOp,
+            "null pointer");
+    require(aligned(up_q4k, 16) && aligned(lo, 16) && aligned(Xn, 16) && aligned(mix, 16), kOp,
+            "pointers must be 16-byte aligned");
+    // One workgroup per (token, dim group): 32 dims are in flight per block, so the default 8
+    // workgroups at T = 8 only ever busied 8 of the 60 CUs. Widen the split to fill the device.
+    const int groups = std::max(tokens <= 2 ? 4 : 1, std::min(16, 128 / tokens));
+    const auto* w    = static_cast<const BlockQ4K*>(up_q4k);
+    gr_up_mix_kernel<<<dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(groups)),
+                       kUpThreads, 0, stream>>>(w, lo, Xn, mix);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void gr_post(const float* block_out, const float* residual, const float* inject, float* dst,
+             std::int32_t tokens, hipStream_t stream) {
+    constexpr const char* kOp = "gr_post";
+    require(tokens >= 1 && tokens <= kGrMaxTokens, kOp, "tokens must be in [1, 16]");
+    require(block_out != nullptr && residual != nullptr && inject != nullptr && dst != nullptr, kOp,
+            "null pointer");
+    require(aligned(block_out, 16) && aligned(residual, 16) && aligned(inject, 16) &&
+                aligned(dst, 16),
+            kOp, "pointers must be 16-byte aligned");
+    gr_post_kernel<<<dim3(static_cast<unsigned>(tokens), kStreams), kPostThreads, 0, stream>>>(
+        block_out, residual, inject, dst);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void gr_split_exl3(const float* down_raw, const float* inject_raw, std::int32_t tokens, float* lo,
+                   float* inj, hipStream_t stream) {
+    constexpr const char* kOp = "gr_split_exl3";
+    require(tokens >= 1 && tokens <= 512, kOp, "tokens must be in [1, 512]");
+    require(down_raw != nullptr && lo != nullptr, kOp, "null pointer");
+    require(inject_raw == nullptr || inj != nullptr, kOp, "inject output is required");
+    const dim3 grid(static_cast<unsigned>(tokens), 1);
+    gr_split_exl3_kernel<<<grid, 256, 0, stream>>>(down_raw, inject_raw, lo, inj);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+}  // namespace qwr::kernels

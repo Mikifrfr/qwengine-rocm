@@ -1,0 +1,78 @@
+#pragma once
+
+// Gated residual (hyper-connection) read side of Qwen4-35B-A3B, GGUF `qwen4exp` numerics. The four
+// residual streams are kept as F32 [T][4][2048] (`res_hc` in the graph); every weight below is the
+// fused GGUF Q4_K tensor, bound as-is:
+//
+//   gr_norm / gr_norm_down
+//     Xn[t][s*2048 + d] = rms_norm_2048(X[t][s][.]) * hc_norm[s*2048 + d]      (hc_norm = 1 + w)
+//     y[r][t]           = down_inject_q4k[r] . Xn[t]                            (K = 8192)
+//     lo[t][r]          = silu(y[r][t] / 4)                     r < down_rows - 4
+//     inj[t][s]         = 2 * sigmoid(y[down_rows - 4 + s][t] / 4)   (only when down_rows = 260)
+//   gr_up_mix
+//     gate[t][s*2048 + d] = hc_up_q4k[s*2048 + d] . lo[t]                       (K = 256)
+//     mix[t][d]           = 0.25 * sum_s sigmoid(gate[t][s*2048 + d]) * Xn[t][s*2048 + d]
+//   gr_post
+//     dst[t][s][d] = residual[t][s][d] + block_out[t][d] * inj[t][s]
+//
+// `lo`, `Xn`, `mix` and `inj` are F32 because the GGUF graph keeps every activation F32; the only
+// quantized tensors are the two Q4_K weight matrices. `down_rows` is 260 for the trunk mixers
+// (256 lo + 4 inject) and 256 for the final head mixer, which passes `inj == nullptr` and then
+// reads `mix` only.
+//
+// gr_norm_down runs ONE 1024-thread workgroup per (token, row group): the normalized 8192-value
+// stream is staged once in LDS (32 KiB) and reused by every row, rows are walked 16 lanes at a time
+// (2 rows per wave, 64 values per lane iteration), and the split epilogue is applied by the row's
+// lane 0. `row_groups` (1..4) splits the 260 rows over that many workgroups, which raises decode
+// occupancy at T=1 without changing any row's summation order, so results are identical for any
+// value.
+//
+// Every kernel here is HIP-graph capturable: no allocation, no synchronization, no host callback.
+
+#include <hip/hip_bfloat16.h>
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+
+namespace qwr::kernels {
+
+// hc_norm F32 [8192] (1 + w), X F32 [T][4][2048]; Xn F32 [T][8192].
+void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm, float* Xn,
+             hipStream_t stream);
+
+// Fused norm + 260-row (or 256-row) Q4_K down GEMV with the split silu/sigmoid epilogue.
+// down_inject_q4k is the GGUF Q4_K matrix [down_rows][8192] (row-major, 4608 B per row).
+void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
+                  const void* down_inject_q4k, std::int32_t down_rows, std::int32_t row_groups,
+                  float* Xn, float* lo, float* inj, hipStream_t stream);
+
+// Q4_K up projection [8192][256] plus the GrMix epilogue: mix F32 [T][2048].
+void gr_up_mix(const void* up_q4k, const float* lo, const float* Xn, float* mix,
+               std::int32_t tokens, hipStream_t stream);
+
+// Per-stream residual write: dst F32 [T][4][2048], block_out F32 [T][2048], inject F32 [T][4]
+// (already the 2*sigmoid form produced by gr_norm_down).
+void gr_post(const float* block_out, const float* residual, const float* inject, float* dst,
+             std::int32_t tokens, hipStream_t stream);
+
+// EXL3 trunk GR inject: raw logits y[t][s] = inject[s] . xn[t] for the 4-row BF16
+// `block_inject_weight` [4][8192]. One 128-thread block per token, xn staged once in LDS.
+void gr_inject_bf16(const hip_bfloat16* inject, const hip_bfloat16* xn, std::int32_t tokens,
+                    float* y, hipStream_t stream);
+
+// Shared-expert gate logit: y[t] = w . x[t] for one F32 row w [2048] and BF16 x [T][2048].
+void gr_gate_f32(const float* w, const hip_bfloat16* x, std::int32_t tokens, float* y,
+                 hipStream_t stream);
+
+// EXL3 trunk GR split epilogue: `down_raw` F32 [T][256] is the RAW EXL3 down output and
+// `inject_raw` F32 [T][4] the RAW BF16 block-inject output. Writes
+//   lo[t][r]  = silu(down_raw[t][r] / 4)
+//   inj[t][s] = 2 * sigmoid(inject_raw[t][s] / 4)
+// `inject_raw` may be null for the 256-row final mixer.
+void gr_split_exl3(const float* down_raw, const float* inject_raw, std::int32_t tokens, float* lo,
+                   float* inj, hipStream_t stream);
+
+// Upper bound on the token width the decode/verify kernels are launched with.
+inline constexpr std::int32_t kGrMaxTokens = 16;
+
+}  // namespace qwr::kernels

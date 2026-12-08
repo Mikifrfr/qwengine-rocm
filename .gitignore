@@ -1,0 +1,11 @@
+build/
+build-dev/
+build-install/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.exe
+compile_commands.json
+.cache/

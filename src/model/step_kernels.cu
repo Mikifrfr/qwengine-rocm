@@ -1,0 +1,653 @@
+#include "model/step_kernels.h"
+
+#include "core/device.h"
+#include "core/model_dims.h"
+#include "kernels/common/pdl.cuh"
+
+#include <stdexcept>
+
+namespace qwr::model {
+namespace {
+
+constexpr int kThreads = 1024;
+static_assert(kThreads <= 1024, "step workgroup limit");
+static_assert(kThreads * int(sizeof(float)) < 64 * 1024, "sample LDS budget");
+static_assert(kThreads * int(sizeof(std::int32_t)) < 64 * 1024, "sample index LDS budget");
+static_assert(32 * int(sizeof(unsigned long long)) < 64 * 1024, "reduction LDS budget");
+
+__device__ __forceinline__ unsigned long long order_key(float s, std::int32_t id) {
+    const std::uint32_t f = __float_as_uint(s);
+    const std::uint32_t o = (f & 0x80000000u) ? ~f : (f | 0x80000000u);
+    return (static_cast<unsigned long long>(o) << 32) |
+           static_cast<unsigned long long>(0xFFFFFFFFu - std::uint32_t(id));
+}
+__device__ __forceinline__ std::int32_t key_id(unsigned long long k) {
+    return std::int32_t(0xFFFFFFFFu - std::uint32_t(k & 0xFFFFFFFFu));
+}
+
+__device__ __forceinline__ unsigned long long warp_max_key(unsigned long long v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const unsigned long long o = __shfl_down(v, off);
+        if (o > v) v = o;
+    }
+    return v;
+}
+// One 1024-thread workgroup: 32 warp partials in shared, warp 0 reduces them.
+__device__ __forceinline__ unsigned long long block_max_key(unsigned long long v,
+                                                           unsigned long long* smem) {
+    v = warp_max_key(v);
+    const int lane = int(threadIdx.x) & 31;
+    const int warp = int(threadIdx.x) >> 5;
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    unsigned long long out = 0ull;
+    if (warp == 0) {
+        out = (lane < 32) ? smem[lane] : 0ull;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const unsigned long long o = __shfl_down(out, off);
+            if (o > out) out = o;
+        }
+    }
+    __syncthreads();
+    return out;
+}
+
+__global__ void copy16_kernel(int4* dst, const int4* src, int n) {
+    for (int i = int(threadIdx.x) + int(blockIdx.x) * int(blockDim.x); i < n;
+         i += int(blockDim.x) * int(gridDim.x)) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void finish_single_kernel(const StepInDev* in, StepOutDev* out) {
+    if (threadIdx.x != 0) return;
+    out->licensed_count = 1;
+    out->accepted       = 0;
+    out->anchor         = out->licensed[0];
+    out->length         = in->length + 1;
+}
+
+__global__ void set_commit_kernel(const StepOutDev* out, kernels::GdnStepControl* control) {
+    if (threadIdx.x == 0) control->commit = out->accepted + 1;
+}
+
+__global__ void logit_gaps_kernel(const float* logits, StepOutDev* out) {
+    __shared__ float first[kThreads];
+    __shared__ float second[kThreads];
+    const int lane = int(threadIdx.x);
+    const float* row = logits + std::size_t(blockIdx.x) * dims::kVocab;
+    float a = -INFINITY, b = -INFINITY;
+    for (int i = lane; i < dims::kVocab; i += kThreads) {
+        const float v = row[i];
+        if (v >= a) { b = a; a = v; } else b = fmaxf(b, v);
+    }
+    first[lane] = a;
+    second[lane] = b;
+    __syncthreads();
+    for (int stride = kThreads / 2; stride; stride >>= 1) {
+        if (lane < stride) {
+            second[lane] = fmaxf(fminf(first[lane], first[lane + stride]),
+                                 fmaxf(second[lane], second[lane + stride]));
+            first[lane] = fmaxf(first[lane], first[lane + stride]);
+        }
+        __syncthreads();
+    }
+    if (lane == 0) out->target_gap[blockIdx.x] = first[0] - second[0];
+}
+
+__global__ void mtp_transition_kernel(const StepInDev* in, const StepOutDev* out, int32_t T,
+                                      StepScratch* scratch) {
+    const int32_t A = out->accepted;
+    const int j     = int(threadIdx.x);
+    if (j < T) scratch->alignment_ids[j] = j < A ? in->tokens[j + 1] : out->anchor;
+    if (j < 4) scratch->ar_positions[j] = in->positions[0] + A + 1 + j;
+    if (j == 0) scratch->bridge_pos = in->positions[0] + A;
+}
+
+__global__ void select_hidden_kernel(const float* src, const StepOutDev* out, float* dst) {
+    const int32_t A = out->accepted;
+    const float4* s = reinterpret_cast<const float4*>(src + std::size_t(A) * dims::kStreamHidden);
+    float4* d       = reinterpret_cast<float4*>(dst);
+    for (int i = int(threadIdx.x) + int(blockIdx.x) * int(blockDim.x);
+         i < dims::kStreamHidden / 4; i += int(blockDim.x) * int(gridDim.x)) {
+        d[i] = s[i];
+    }
+}
+
+__global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* qkv,
+                                      hip_bfloat16* q_idx, float* inj, const float* x_mtp,
+                                      const StepOutDev* out, float* x_ar) {
+    kernels::pdl_wait();
+    kernels::pdl_trigger();
+    constexpr int kXVecs   = dims::kStreamHidden / 4;
+    constexpr int kQVecs   = dims::kQsaAttnOut / 8;
+    constexpr int kQkvVecs = dims::kQsaQProjRows / 8;
+    constexpr int kQkvRowV = dims::kQsaQkvRows / 8;
+    constexpr int kIdxVecs = (dims::kIndexerHeads * dims::kIndexerHeadDim) / 8;
+    const int32_t A = kernels::pdl_coherent(out)->accepted;
+    const int tid   = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (tid < kXVecs) {
+        reinterpret_cast<float4*>(x_ar)[tid] =
+            reinterpret_cast<const float4*>(kernels::pdl_coherent(x_mtp))[std::size_t(A) * kXVecs + tid];
+        return;
+    }
+    if (A == 0) return;
+    int off = tid - kXVecs;
+    if (off < kQVecs) {
+        auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(q));
+        v[off]  = v[std::size_t(A) * kQVecs + off];
+        return;
+    }
+    off -= kQVecs;
+    if (off < kQkvVecs) {
+        auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(qkv));
+        v[off]  = v[std::size_t(A) * kQkvRowV + off];
+        return;
+    }
+    off -= kQkvVecs;
+    if (off < kIdxVecs) {
+        auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(q_idx));
+        v[off]  = v[std::size_t(A) * kIdxVecs + off];
+        return;
+    }
+    if (off == kIdxVecs) {
+        auto* v = reinterpret_cast<float4*>(kernels::pdl_coherent(inj));
+        v[0]    = v[A];
+    }
+}
+
+__global__ void ar_advance_kernel(const float* src, float* dst, StepOutDev* out,
+                                  StepScratch* scratch, int32_t slot) {
+    if (dst != nullptr && src != nullptr) {
+        const float4* s = reinterpret_cast<const float4*>(src);
+        float4* d       = reinterpret_cast<float4*>(dst);
+        for (int t = int(threadIdx.x) + int(blockIdx.x) * int(blockDim.x);
+             t < dims::kStreamHidden / 4; t += int(blockDim.x) * int(gridDim.x)) {
+            d[t] = s[t];
+        }
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const int32_t tok       = scratch->mtp_token[0];
+        out->mtp_drafts[slot]   = tok;
+        scratch->ar_token[slot] = tok;
+    }
+}
+
+// ---- single-workgroup raw greedy -------------------------------------------------------------
+__global__ __launch_bounds__(kThreads) void greedy_decode_1_kernel(
+    const float* __restrict__ logits, int32_t vocab, const StepInDev* __restrict__ in,
+    StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
+    const kernels::SamplingConfig* __restrict__ config, int32_t do_mtp) {
+    kernels::pdl_wait();
+    kernels::pdl_trigger();
+    logits = kernels::pdl_coherent(logits);
+    in     = kernels::pdl_coherent(in);
+    __shared__ unsigned long long red[32];
+    unsigned long long best = 0ull;
+    const int tid = int(threadIdx.x);
+    for (int i = tid; i < vocab; i += kThreads) {
+        const unsigned long long k = order_key(logits[i], i);
+        if (k > best) best = k;
+    }
+    const unsigned long long win = block_max_key(best, red);
+    if (tid != 0) return;
+    const int32_t picked = key_id(win);
+    out->licensed[0]     = picked;
+    out->licensed_count  = 1;
+    out->accepted        = 0;
+    out->anchor          = picked;
+    out->length          = in->length + 1;
+    if (config->token_counts) atomicAdd(&config->token_counts[picked], 1);
+    if (do_mtp) {
+        const int32_t p0 = in->positions[0];
+        scratch->alignment_ids[0] = picked;
+        scratch->bridge_pos = p0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + 1 + j;
+    }
+}
+
+__global__ __launch_bounds__(kThreads) void greedy_verify_accept_kernel(
+    const float* __restrict__ logits, int32_t T, int32_t vocab, const StepInDev* __restrict__ in,
+    StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
+    kernels::GdnStepControl* __restrict__ gdn_control,
+    const kernels::SamplingConfig* __restrict__ config, int32_t do_mtp) {
+    kernels::pdl_wait();
+    kernels::pdl_trigger();
+    logits = kernels::pdl_coherent(logits);
+    in     = kernels::pdl_coherent(in);
+    __shared__ unsigned long long red[32];
+    const int tid = int(threadIdx.x);
+    for (int32_t col = 0; col < T; ++col) {
+        const float* row = logits + std::size_t(col) * dims::kVocab;
+        unsigned long long best = 0ull;
+        for (int i = tid; i < vocab; i += kThreads) {
+            const unsigned long long k = order_key(row[i], i);
+            if (k > best) best = k;
+        }
+        const unsigned long long win = block_max_key(best, red);
+        if (tid == 0) out->target[col] = key_id(win);
+        __syncthreads();
+    }
+    if (tid != 0) return;
+    const int32_t k = T - 1;
+    int32_t extent  = in->k;
+    if (extent < 0) extent = 0;
+    if (extent > k) extent = k;
+    int32_t a = 0;
+    while (a < extent && out->target[a] == in->drafts[a]) ++a;
+    const int32_t terminal = out->target[a];
+    for (int32_t i = 0; i <= k; ++i) out->licensed[i] = 0;
+    for (int32_t i = 0; i < a; ++i) out->licensed[i] = in->drafts[i];
+    out->licensed[a]    = terminal;
+    const int32_t prod  = a + 1;
+    out->licensed_count = prod;
+    out->accepted       = a;
+    out->anchor         = terminal;
+    out->length         = in->length + prod;
+    if (config->token_counts) {
+        for (int32_t i = 0; i < prod; ++i) atomicAdd(&config->token_counts[out->licensed[i]], 1);
+    }
+    gdn_control->commit = prod;
+    if (do_mtp) {
+        const int32_t p0 = in->positions[0];
+        for (int32_t j = 0; j < T; ++j) {
+            scratch->alignment_ids[j] = j < a ? in->tokens[j + 1] : terminal;
+        }
+        scratch->bridge_pos = p0 + a;
+#pragma unroll
+        for (int32_t j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + a + 1 + j;
+    }
+}
+
+__global__ __launch_bounds__(kThreads) void greedy_draft_advance_kernel(
+    const float* __restrict__ logits, int32_t vocab, const int32_t* __restrict__ id_map,
+    const float* __restrict__ src_hidden, float* __restrict__ dst_hidden,
+    StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
+    kernels::DraftDistribution* __restrict__ dist, int32_t slot) {
+    kernels::pdl_wait();
+    kernels::pdl_trigger();
+    logits = kernels::pdl_coherent(logits);
+    const int tid = int(threadIdx.x);
+    if (src_hidden && dst_hidden) {
+        const float4* s = reinterpret_cast<const float4*>(src_hidden);
+        float4* d       = reinterpret_cast<float4*>(dst_hidden);
+        for (int i = tid; i < dims::kStreamHidden / 4; i += kThreads) d[i] = s[i];
+    }
+    __shared__ unsigned long long red[32];
+    unsigned long long best = 0ull;
+    for (int i = tid; i < vocab; i += kThreads) {
+        const unsigned long long k = order_key(logits[i], i);
+        if (k > best) best = k;
+    }
+    const unsigned long long win = block_max_key(best, red);
+    if (tid != 0) return;
+    const int32_t row    = key_id(win);
+    const int32_t picked = id_map ? id_map[row] : row;
+    out->mtp_drafts[slot]   = picked;
+    scratch->ar_token[slot] = picked;
+    if (dist) dist->n = 0;
+}
+
+// ---- sampled T=1 ------------------------------------------------------------------------------
+__device__ __forceinline__ std::uint64_t splitmix(std::uint64_t& state) {
+    state += 0x9E3779B97F4A7C15ull;
+    std::uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+__device__ __forceinline__ float uniform01(std::uint64_t seed, std::int32_t pos,
+                                           std::int32_t purpose) {
+    std::uint64_t s = seed ^ (std::uint64_t(std::uint32_t(pos)) << 32) ^
+                      std::uint64_t(std::uint32_t(purpose));
+    const std::uint64_t v = splitmix(s);
+    return float((v >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+__global__ __launch_bounds__(kThreads) void sample_kernel(const float* __restrict__ logits,
+                                                          int32_t vocab,
+                                                          const kernels::SamplingConfig* __restrict__ cfg,
+                                                          const std::int32_t* __restrict__ position,
+                                                          int32_t purpose, std::int32_t* out) {
+    __shared__ float sval[kThreads];
+    __shared__ std::int32_t sidx[kThreads];
+    __shared__ unsigned long long red[32];
+    const int tid = int(threadIdx.x);
+    const kernels::SamplingConfig c = *cfg;
+    const std::int32_t* counts = c.token_counts;
+    auto adjusted = [&](int i) {
+        float v = logits[i];
+        if (counts) {
+            const int cc = counts[i];
+            if (cc > 0) v -= c.presence_penalty + c.frequency_penalty * float(cc);
+        }
+        return v;
+    };
+    if (!(c.temperature > 0.0f)) {
+        unsigned long long best = 0ull;
+        for (int i = tid; i < vocab; i += kThreads) {
+            const unsigned long long k = order_key(adjusted(i), i);
+            if (k > best) best = k;
+        }
+        const unsigned long long win = block_max_key(best, red);
+        if (tid == 0) {
+            const int32_t picked = key_id(win);
+            out[0] = picked;
+            if (counts) atomicAdd(&const_cast<std::int32_t*>(counts)[picked], 1);
+        }
+        return;
+    }
+    constexpr int K = 20;
+    float vals[K];
+    std::int32_t ids[K];
+    float prev = INFINITY;
+    std::int32_t prev_id = -1;
+    for (int k = 0; k < K; ++k) {
+        float bv = -INFINITY;
+        std::int32_t bi = vocab;
+        for (int i = tid; i < vocab; i += kThreads) {
+            const float v = adjusted(i);
+            if ((v < prev || (v == prev && i > prev_id)) && (v > bv || (v == bv && i < bi))) {
+                bv = v;
+                bi = i;
+            }
+        }
+        sval[tid] = bv;
+        sidx[tid] = bi;
+        __syncthreads();
+        for (int stride = kThreads / 2; stride; stride >>= 1) {
+            if (tid < stride) {
+                const float ov = sval[tid + stride];
+                const std::int32_t oi = sidx[tid + stride];
+                if (ov > sval[tid] || (ov == sval[tid] && oi < sidx[tid])) {
+                    sval[tid] = ov;
+                    sidx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        prev    = sval[0];
+        prev_id = sidx[0];
+        if (tid == 0) {
+            vals[k] = prev;
+            ids[k]  = prev_id;
+        }
+        __syncthreads();
+    }
+    if (tid != 0) return;
+    float mx = vals[0];
+    for (int k = 1; k < K; ++k) mx = fmaxf(mx, vals[k]);
+    const float inv_t = 1.0f / c.temperature;
+    float probs[K];
+    float z = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        probs[k] = __expf((vals[k] - mx) * inv_t);
+        z += probs[k];
+    }
+    float maxp = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        probs[k] /= z;
+        maxp = fmaxf(maxp, probs[k]);
+    }
+    // min-p, then top-p over the descending list.
+    int n = K;
+    if (c.min_p > 0.0f) {
+        while (n > 1 && probs[n - 1] < c.min_p * maxp) --n;
+    }
+    if (c.top_p < 1.0f) {
+        float cum = 0.0f;
+        int keep = 1;
+        for (int k = 0; k < n; ++k) {
+            cum += probs[k];
+            keep = k + 1;
+            if (cum >= c.top_p) break;
+        }
+        n = keep;
+    }
+    float sum = 0.0f;
+    for (int k = 0; k < n; ++k) sum += probs[k];
+    const float u = uniform01(c.seed, *position, purpose);
+    float cdf = 0.0f;
+    std::int32_t picked = ids[n - 1];
+    for (int k = 0; k < n; ++k) {
+        cdf += probs[k] / sum;
+        if (u < cdf) { picked = ids[k]; break; }
+    }
+    out[0] = picked;
+    if (counts) atomicAdd(&const_cast<std::int32_t*>(counts)[picked], 1);
+}
+
+__global__ void ablate_delta_add_kernel(float* __restrict__ X, const float* __restrict__ delta,
+                                        const float* __restrict__ dir1,
+                                        const float* __restrict__ weight1_ptr,
+                                        const float* __restrict__ dir2,
+                                        const float* __restrict__ weight2_ptr) {
+    const int idx = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const float w1 = *weight1_ptr;
+    const float w2 = (dir2 && weight2_ptr) ? *weight2_ptr : 0.0f;
+    float* xrow    = X + std::size_t(idx) * dims::kHidden;
+    const float* drow = delta + std::size_t(idx) * dims::kHidden;
+    if (w1 == 0.0f && w2 == 0.0f) {
+        for (int d = tid; d < dims::kHidden; d += int(blockDim.x)) xrow[d] += drow[d];
+        return;
+    }
+    float acc1 = 0.0f, acc2 = 0.0f;
+    for (int d = tid; d < dims::kHidden; d += int(blockDim.x)) {
+        const float v = drow[d];
+        if (w1 != 0.0f) acc1 += dir1[d] * v;
+        if (w2 != 0.0f) acc2 += dir2[d] * v;
+    }
+    __shared__ float smem1[256], smem2[256];
+    smem1[tid] = acc1;
+    smem2[tid] = acc2;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) { smem1[tid] += smem1[tid + stride]; smem2[tid] += smem2[tid + stride]; }
+        __syncthreads();
+    }
+    const float s1 = w1 * smem1[0], s2 = w2 * smem2[0];
+    for (int d = tid; d < dims::kHidden; d += int(blockDim.x)) {
+        float v = drow[d];
+        if (w1 != 0.0f) v -= s1 * dir1[d];
+        if (w2 != 0.0f) v -= s2 * dir2[d];
+        xrow[d] += v;
+    }
+}
+
+__global__ void log_softmax_topk_kernel(const float* __restrict__ logits, int32_t vocab, int32_t K,
+                                        float* __restrict__ out_vals,
+                                        std::int32_t* __restrict__ out_ids) {
+    const int row = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const float* x = logits + std::size_t(row) * vocab;
+    __shared__ float sval[256];
+    __shared__ std::int32_t sidx[256];
+    float lmax = -INFINITY;
+    for (int i = tid; i < vocab; i += 256) lmax = fmaxf(lmax, x[i]);
+    sval[tid] = lmax;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sval[tid] = fmaxf(sval[tid], sval[tid + s]);
+        __syncthreads();
+    }
+    const float rmax = sval[0];
+    float lsum = 0.0f;
+    for (int i = tid; i < vocab; i += 256) lsum += expf(x[i] - rmax);
+    sval[tid] = lsum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sval[tid] += sval[tid + s];
+        __syncthreads();
+    }
+    const float lse = rmax + logf(sval[0]);
+    float prev_val  = INFINITY;
+    std::int32_t prev_id = -1;
+    for (int k = 0; k < K; ++k) {
+        float bv = -INFINITY;
+        std::int32_t bi = vocab;
+        for (int i = tid; i < vocab; i += 256) {
+            const float v = x[i];
+            if ((v < prev_val || (v == prev_val && i > prev_id)) &&
+                (v > bv || (v == bv && i < bi))) { bv = v; bi = i; }
+        }
+        sval[tid] = bv;
+        sidx[tid] = bi;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                const float ov = sval[tid + s];
+                const std::int32_t oi = sidx[tid + s];
+                if (ov > sval[tid] || (ov == sval[tid] && oi < sidx[tid])) {
+                    sval[tid] = ov;
+                    sidx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        prev_val = sval[0];
+        prev_id  = sidx[0];
+        if (tid == 0) {
+            out_vals[std::size_t(row) * K + k] = prev_val - lse;
+            out_ids[std::size_t(row) * K + k]  = prev_id;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void log_softmax_gather_kernel(const float* __restrict__ logits, int32_t vocab,
+                                          const std::int32_t* __restrict__ ref_ids, int32_t K,
+                                          float* __restrict__ out_lp,
+                                          std::int32_t* __restrict__ out_argmax) {
+    const int row = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const float* x = logits + std::size_t(row) * vocab;
+    __shared__ float sval[256];
+    __shared__ std::int32_t sidx[256];
+    float bv = -INFINITY;
+    std::int32_t bi = vocab;
+    for (int i = tid; i < vocab; i += 256) {
+        const float v = x[i];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    sval[tid] = bv;
+    sidx[tid] = bi;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float ov = sval[tid + s];
+            const std::int32_t oi = sidx[tid + s];
+            if (ov > sval[tid] || (ov == sval[tid] && oi < sidx[tid])) {
+                sval[tid] = ov; sidx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    const float rmax = sval[0];
+    if (tid == 0 && out_argmax) out_argmax[row] = sidx[0];
+    float lsum = 0.0f;
+    for (int i = tid; i < vocab; i += 256) lsum += expf(x[i] - rmax);
+    sval[tid] = lsum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sval[tid] += sval[tid + s];
+        __syncthreads();
+    }
+    const float lse = rmax + logf(sval[0]);
+    const std::int32_t* ids = ref_ids + std::size_t(row) * K;
+    float* dst = out_lp + std::size_t(row) * K;
+    for (int k = tid; k < K; k += 256) dst[k] = x[ids[k]] - lse;
+}
+
+}  // namespace
+
+void step_copy(void* dst, const void* src, std::size_t bytes, hipStream_t s) {
+    if (bytes % 16 != 0) throw std::invalid_argument("step_copy: size must be a multiple of 16");
+    copy16_kernel<<<1, 32, 0, s>>>(static_cast<int4*>(dst), static_cast<const int4*>(src),
+                                   int(bytes / 16));
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_finish_single(const StepInDev* in, StepOutDev* out, hipStream_t s) {
+    finish_single_kernel<<<1, 32, 0, s>>>(in, out);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_logit_gaps(const float* logits, std::int32_t rows, StepOutDev* out, hipStream_t s) {
+    logit_gaps_kernel<<<unsigned(rows), kThreads, 0, s>>>(logits, out);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, hipStream_t s) {
+    set_commit_kernel<<<1, 32, 0, s>>>(out, control);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_mtp_transition(const StepInDev* in, const StepOutDev* out, int32_t T,
+                         StepScratch* scratch, hipStream_t s) {
+    mtp_transition_kernel<<<1, 32, 0, s>>>(in, out, T, scratch);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hipStream_t s) {
+    select_hidden_kernel<<<4, 256, 0, s>>>(src, out, dst);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* qkv, hip_bfloat16* q_idx, float* inj,
+                         const float* x_mtp, const StepOutDev* out, float* x_ar, hipStream_t s) {
+    select_mtp_qsa_kernel<<<15, 256, 0, s>>>(q, qkv, q_idx, inj, x_mtp, out, x_ar);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
+                     int32_t slot, hipStream_t s) {
+    const bool copy = dst != nullptr && src != nullptr;
+    ar_advance_kernel<<<copy ? 4 : 1, copy ? 256 : 32, 0, s>>>(src, dst, out, scratch, slot);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_greedy_decode_1(const float* logits, std::int32_t vocab, const StepInDev* in,
+                          StepOutDev* out, StepScratch* scratch,
+                          const kernels::SamplingConfig* config, bool do_mtp, hipStream_t s) {
+    greedy_decode_1_kernel<<<1, kThreads, 0, s>>>(logits, vocab, in, out, scratch, config,
+                                                  do_mtp ? 1 : 0);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_greedy_verify_accept(const float* logits, std::int32_t T, std::int32_t vocab,
+                               const StepInDev* in, StepOutDev* out, StepScratch* scratch,
+                               kernels::GdnStepControl* gdn_control,
+                               const kernels::SamplingConfig* config, bool do_mtp, hipStream_t s) {
+    greedy_verify_accept_kernel<<<1, kThreads, 0, s>>>(logits, T, vocab, in, out, scratch,
+                                                       gdn_control, config, do_mtp ? 1 : 0);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const std::int32_t* id_map,
+                               const float* src_hidden, float* dst_hidden, StepOutDev* out,
+                               StepScratch* scratch, kernels::DraftDistribution* dist, int32_t slot,
+                               hipStream_t s) {
+    greedy_draft_advance_kernel<<<1, kThreads, 0, s>>>(logits, vocab, id_map, src_hidden,
+                                                       dst_hidden, out, scratch, dist, slot);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_sample(const float* logits, std::int32_t vocab, const kernels::SamplingConfig* config,
+                 const std::int32_t* position, std::int32_t purpose, std::int32_t* out,
+                 hipStream_t s) {
+    sample_kernel<<<1, kThreads, 0, s>>>(logits, vocab, config, position, purpose, out);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,
+                           int32_t T, hipStream_t s, const float* dir2, const float* weight2) {
+    ablate_delta_add_kernel<<<unsigned(T * dims::kStreams), 256, 0, s>>>(X, delta, dir, weight,
+                                                                        dir2, weight2);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_log_softmax_topk(const float* logits, std::int32_t rows, std::int32_t vocab, int32_t K,
+                           float* out_vals, std::int32_t* out_ids, hipStream_t s) {
+    log_softmax_topk_kernel<<<unsigned(rows), 256, 0, s>>>(logits, vocab, K, out_vals, out_ids);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_log_softmax_gather(const float* logits, std::int32_t rows, std::int32_t vocab,
+                             const std::int32_t* ref_ids, int32_t K, float* out_logprobs,
+                             std::int32_t* out_argmax, hipStream_t s) {
+    log_softmax_gather_kernel<<<unsigned(rows), 256, 0, s>>>(logits, vocab, ref_ids, K,
+                                                            out_logprobs, out_argmax);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+}  // namespace qwr::model

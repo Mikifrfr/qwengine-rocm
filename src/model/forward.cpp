@@ -1,0 +1,900 @@
+#include "model/forward.h"
+
+#include "core/device.h"
+#include "core/model_dims.h"
+#include "kernels/dflash/dflash.h"
+#include "kernels/dflash/dflash_weights.h"
+#include "kernels/exl3/exl3.h"
+#include "kernels/gdn/gdn.h"
+#include "kernels/gr/gr.h"
+#include "kernels/moe/moe.h"
+#include "kernels/ple/ple.h"
+#include "kernels/qsa/qsa.h"
+#include "model/exl3_weights.h"
+#include "model/state.h"
+#include "model/workspace.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <stdexcept>
+#include <vector>
+
+namespace qwr::model {
+namespace k = qwr::kernels;
+
+namespace {
+void check(hipError_t e, const char* what) {
+    if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
+}
+k::DFType map_df_type(k::GgmlType t) {
+    using T = k::GgmlType;
+    switch (t) {
+    case T::F32: return k::DFType::F32;
+    case T::F16: return k::DFType::F16;
+    case T::BF16: return k::DFType::BF16;
+    case T::Q4_0: return k::DFType::Q4_0;
+    case T::Q8_0: return k::DFType::Q8_0;
+    case T::Q4_K: return k::DFType::Q4_K;
+    case T::Q5_K: return k::DFType::Q5_K;
+    case T::IQ4_NL: return k::DFType::IQ4_NL;
+    default: return k::DFType::Q8_0;
+    }
+}
+
+k::Exl3Weight exl3_view(const Exl3Weight& w) {
+    return k::Exl3Weight{w.trellis, w.suh, w.svh, w.k_bits, w.n, w.k};
+}
+k::Exl3Experts exl3_experts(const Exl3Experts& e) {
+    return k::exl3_experts_interleaved(exl3_view(e.gate), exl3_view(e.up), exl3_view(e.down),
+                                       dims::kExperts);
+}
+QWeight f32_weight(const F32View& v, std::int32_t n, std::int32_t k) {
+    return QWeight{v.data, k::GgmlType::F32, n, k, std::uint32_t(k) * 4u,
+                   reinterpret_cast<const float*>(v.data)};
+}
+QWeight bf16_weight(const Bf16View& v, std::int32_t n, std::int32_t k) {
+    return QWeight{v.data, k::GgmlType::BF16, n, k, std::uint32_t(k) * 2u, nullptr,
+                   reinterpret_cast<const Bf16*>(v.data)};
+}
+
+// QWR_DEBUG_GR=1 prints the RMS of the gated-residual intermediates (kept in the tree because it
+// is the fastest way to isolate an EXL3 GR mismatch from an attention/MoE mismatch).
+void debug_rms(const char* tag, const void* data, std::size_t count, bool bf16, hipStream_t s) {
+    static const bool enabled = std::getenv("QWR_DEBUG_GR") != nullptr;
+    if (!enabled || data == nullptr || count == 0) return;
+    check(hipStreamSynchronize(s), "debug_rms sync");
+    std::vector<float> f(count);
+    if (bf16) {
+        std::vector<std::uint16_t> h(count);
+        check(hipMemcpy(h.data(), data, count * 2, hipMemcpyDeviceToHost), "debug_rms bf16");
+        for (std::size_t i = 0; i < count; ++i) f[i] = k::bf16_to_float(k::bf16_from_bits(h[i]));
+    } else {
+        check(hipMemcpy(f.data(), data, count * 4, hipMemcpyDeviceToHost), "debug_rms f32");
+    }
+    double sq = 0.0;
+    for (float v : f) sq += double(v) * double(v);
+    std::printf("[gr %s] rms=%.5f x=%.4f %.4f %.4f %.4f\n", tag,
+                std::sqrt(sq / double(count)), f[0], f[1], f[2], f[3]);
+}
+
+// Raw device->host dump (BF16 stays raw) for the one-off Python cross-check.
+void debug_dump(const char* name, const void* data, std::size_t bytes, hipStream_t s) {
+    if (std::getenv("QWR_DEBUG_GR_DUMP") == nullptr || data == nullptr) return;
+    check(hipStreamSynchronize(s), "debug_dump sync");
+    std::vector<std::uint8_t> h(bytes);
+    check(hipMemcpy(h.data(), data, bytes, hipMemcpyDeviceToHost), "debug_dump copy");
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / (std::string("qwr_") + name + ".bin");
+    std::FILE* f = std::fopen(path.string().c_str(), "wb");
+    if (f == nullptr) return;
+    std::fwrite(h.data(), 1, h.size(), f);
+    std::fclose(f);
+    std::printf("[gr dump] %s -> %s (%zu B)\n", name, path.string().c_str(), bytes);
+}
+}  // namespace
+
+Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
+    if ((!ctx_.weights && !ctx_.exl3) || !ctx_.state || !ctx_.ws) {
+        throw std::invalid_argument("Forward: weights (GGUF or EXL3), state and workspace are required");
+    }
+    if (ctx_.bg_stream) {
+        check(hipEventCreateWithFlags(&bg_fork_, hipEventDisableTiming), "bg fork");
+        check(hipEventCreateWithFlags(&bg_join_, hipEventDisableTiming), "bg join");
+    }
+}
+Forward::~Forward() {
+    if (bg_fork_) (void)hipEventDestroy(bg_fork_);
+    if (bg_join_) (void)hipEventDestroy(bg_join_);
+}
+
+hipStream_t Forward::fork_background(hipStream_t s) {
+    (void)s;
+    return nullptr;  // single-stream captured bodies
+}
+void Forward::join_background(hipStream_t) { bg_pending_ = false; }
+hipStream_t Forward::fork_aux(const StepIo&, hipStream_t) { return nullptr; }
+void Forward::join_aux(hipStream_t) {}
+
+void Forward::linear(const QWeight& w, const Bf16* x, std::int32_t rows,
+                     const k::LinearEpilogueParams& ep, hipStream_t s) {
+    if (rows <= 0 || w.data == nullptr) return;
+    Workspace& ws = *ctx_.ws;
+    const std::size_t need = k::linear_workspace_bytes(w, rows);
+    if (need > ws.linear_ws_bytes) throw std::runtime_error("linear: workspace too small");
+    k::linear_q(x, rows, w, ep, ws.linear_ws, ws.linear_ws_bytes, s);
+}
+
+void Forward::embed(const StepIo& io, hipStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    const EmbeddingTable& t = embedding_table();
+    k::embed_gather(t.data, t.type, t.cols, io.tokens, io.T, ws.X, ws.emb, s);
+}
+
+const EmbeddingTable& Forward::embedding_table() const {
+    return ctx_.exl3 ? ctx_.exl3->embedding() : ctx_.weights->embedding();
+}
+
+void Forward::gr_read(const GrWeights& w, const float* X, std::int32_t T, Bf16* mix_out,
+                      hipStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    if (T <= k::kGrMaxTokens) {
+        k::gr_norm_down(X, T, w.hc_norm.data, w.down_inject.data, dims::kGrDownInjectRows,
+                        /*row_groups=*/4, ws.Xn, ws.lo, ws.inj, s);
+        k::gr_up_mix(w.up.data, ws.lo, ws.Xn, ws.mix, T, s);
+    } else {
+        k::gr_norm(X, T, w.hc_norm.data, ws.Xn, s);
+        k::dflash_f32_to_bf16(ws.Xn, ws.Xn_bf16, T * dims::kStreamHidden, s);
+        linear(w.down_inject, ws.Xn_bf16, T, k::linear_store_f32(ws.gr_down), s);
+        k::dflash_gr_split(ws.gr_down, T, dims::kGrDownInjectRows, ws.lo, ws.inj, s);
+        k::dflash_f32_to_bf16(ws.lo, ws.lo_bf16, T * dims::kGrLowRankPadded, s);
+        linear(w.up, ws.lo_bf16, T, k::linear_store_f32(ws.gr_up), s);
+        k::dflash_gr_mix(ws.gr_up, T, ws.Xn, ws.mix, dims::kHidden, s);
+    }
+    const std::int32_t row = T - 1;
+    k::dflash_f32_to_bf16(ws.mix, ws.mix_bf16, T * dims::kHidden, s);
+    if (mix_out != ws.mix_bf16) {
+        check(hipMemcpyAsync(mix_out, ws.mix_bf16, std::size_t(T) * dims::kHidden * sizeof(Bf16),
+                             hipMemcpyDeviceToDevice, s),
+              "gr mix copy");
+    }
+    debug_rms("gguf.XnN", ws.Xn + std::size_t(row) * dims::kStreamHidden, dims::kStreamHidden,
+              false, s);
+    debug_rms("gguf.loN", ws.lo + std::size_t(row) * dims::kGrLowRank, dims::kGrLowRank, false, s);
+    debug_rms("gguf.injN", ws.inj + std::size_t(row) * dims::kStreams, dims::kStreams, false, s);
+    debug_rms("gguf.mixN", ws.mix + std::size_t(row) * dims::kHidden, dims::kHidden, false, s);
+}
+
+void Forward::final_mixer(const MixerWeights& w, const float* X, std::int32_t rows,
+                          Bf16* mix_out, hipStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    if (rows <= k::kGrMaxTokens) {
+        k::gr_norm_down(X, rows, w.hc_norm.data, w.down.data, dims::kGrLowRankPadded,
+                        /*row_groups=*/1, ws.Xn, ws.lo, nullptr, s);
+        k::gr_up_mix(w.up.data, ws.lo, ws.Xn, ws.mix, rows, s);
+    } else {
+        k::gr_norm(X, rows, w.hc_norm.data, ws.Xn, s);
+        k::dflash_f32_to_bf16(ws.Xn, ws.Xn_bf16, rows * dims::kStreamHidden, s);
+        linear(w.down, ws.Xn_bf16, rows, k::linear_store_f32(ws.gr_down), s);
+        k::dflash_gr_split(ws.gr_down, rows, dims::kGrLowRankPadded, ws.lo, nullptr, s);
+        k::dflash_f32_to_bf16(ws.lo, ws.lo_bf16, rows * dims::kGrLowRankPadded, s);
+        linear(w.up, ws.lo_bf16, rows, k::linear_store_f32(ws.gr_up), s);
+        k::dflash_gr_mix(ws.gr_up, rows, ws.Xn, ws.mix, dims::kHidden, s);
+    }
+    k::dflash_f32_to_bf16(ws.mix, mix_out, rows * dims::kHidden, s);
+}
+
+void Forward::lm_head(const Bf16* mix, std::int32_t rows, float* logits, hipStream_t s) {
+    if (rows > ctx_.ws->options.logit_rows) throw std::invalid_argument("lm_head: too many rows");
+    Workspace& ws = *ctx_.ws;
+    if (ctx_.exl3) {
+        static const bool kProfile = std::getenv("QWR_PROFILE_HEAD") != nullptr;
+        if (kProfile) check(hipStreamSynchronize(s), "profile head start");
+        const auto t0 = std::chrono::steady_clock::now();
+        exl3_linear(ctx_.exl3->lm_head(), mix, rows, k::linear_store_f32(logits), s);
+        if (kProfile) {
+            check(hipStreamSynchronize(s), "profile head end");
+            const auto t1 = std::chrono::steady_clock::now();
+            std::printf("[prof lm_head] rows=%d %.2f ms\n", rows,
+                        std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        static bool dumped = false;
+        if (!dumped) {
+            dumped = true;
+            debug_dump("exl3_logits", logits, std::size_t(rows) * dims::kVocab * 4, s);
+        }
+        return;
+    }
+    k::lm_head(mix, rows, ctx_.weights->lm_head(), logits, ws.linear_ws, ws.linear_ws_bytes, s);
+}
+
+void Forward::exl3_linear(const Exl3Weight& w, const Bf16* x, std::int32_t rows,
+                          const k::LinearEpilogueParams& ep, hipStream_t s) {
+    if (rows <= 0 || !w.valid()) return;
+    Workspace& ws     = *ctx_.ws;
+    const auto kw     = exl3_view(w);
+    const std::size_t need = k::exl3_linear_workspace_bytes(kw, rows);
+    if (need > ws.linear_ws_bytes) throw std::runtime_error("exl3_linear: workspace too small");
+    k::exl3_linear(x, rows, kw, ep, ws.linear_ws, ws.linear_ws_bytes, s);
+}
+
+void Forward::final_mixer_auto(const float* X, std::int32_t rows, Bf16* mix_out, hipStream_t s) {
+    if (ctx_.exl3) {
+        exl3_final_mixer(ctx_.exl3->mixer(), X, rows, mix_out, s);
+        return;
+    }
+    final_mixer(ctx_.weights->mixer(), X, rows, mix_out, s);
+}
+
+void Forward::exl3_final_mixer(const Exl3MixerWeights& w, const float* X, std::int32_t rows,
+                               Bf16* mix_out, hipStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    k::gr_norm(X, rows, w.hc_norm.data, ws.Xn, s);
+    k::dflash_f32_to_bf16(ws.Xn, ws.Xn_bf16, rows * dims::kStreamHidden, s);
+    linear(bf16_weight(w.down, dims::kGrLowRank, dims::kStreamHidden), ws.Xn_bf16, rows,
+           k::linear_store_f32(ws.exl3_lo), s);
+    k::gr_split_exl3(ws.exl3_lo, nullptr, rows, ws.exl3_lo, nullptr, s);
+    k::dflash_f32_to_bf16(ws.exl3_lo, ws.exl3_lo_bf16, rows * dims::kGrLowRank, s);
+    linear(bf16_weight(w.up, dims::kStreamHidden, dims::kGrLowRank), ws.exl3_lo_bf16, rows,
+           k::linear_store_f32(ws.gr_up), s);
+    k::dflash_gr_mix(ws.gr_up, rows, ws.Xn, ws.mix, dims::kHidden, s);
+    k::dflash_f32_to_bf16(ws.mix, mix_out, rows * dims::kHidden, s);
+    debug_dump("exl3_finalXn", ws.Xn + std::size_t(rows - 1) * dims::kStreamHidden,
+               std::size_t(dims::kStreamHidden) * 4, s);
+    debug_dump("exl3_finallo", ws.exl3_lo + std::size_t(rows - 1) * dims::kGrLowRank,
+               std::size_t(dims::kGrLowRank) * 4, s);
+    debug_dump("exl3_finalup", ws.gr_up + std::size_t(rows - 1) * dims::kStreamHidden,
+               std::size_t(dims::kStreamHidden) * 4, s);
+    debug_dump("exl3_finalX", X + std::size_t(rows - 1) * dims::kStreamHidden,
+               std::size_t(dims::kStreamHidden) * 4, s);
+    debug_dump("exl3_finalmix", mix_out + std::size_t(rows - 1) * dims::kHidden,
+               std::size_t(dims::kHidden) * 2, s);
+}
+
+void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t T, Bf16* mix_out,
+                           hipStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    static const bool prof = std::getenv("QWR_GR_PROFILE") != nullptr;
+    static hipEvent_t ev[9] = {};
+    if (prof && ev[0] == nullptr) {
+        for (auto& e : ev) (void)hipEventCreate(&e);
+    }
+    auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
+    mark(0);
+    k::gr_norm(X, T, w.hc_norm.data, ws.Xn, s);
+    mark(1);
+    k::dflash_f32_to_bf16(ws.Xn, ws.Xn_bf16, T * dims::kStreamHidden, s);
+    mark(2);
+    exl3_linear(w.down, ws.Xn_bf16, T, k::linear_store_f32(ws.exl3_lo), s);
+    mark(3);
+    k::gr_inject_bf16(reinterpret_cast<const Bf16*>(w.inject.data), ws.Xn_bf16, T,
+                      ws.exl3_inject, s);
+    mark(4);
+    const std::int32_t row = T - 1;
+    debug_rms("exl3.XnN", ws.Xn + std::size_t(row) * dims::kStreamHidden, dims::kStreamHidden,
+              false, s);
+    debug_rms("exl3.downN", ws.exl3_lo + std::size_t(row) * dims::kGrLowRank, dims::kGrLowRank,
+              false, s);
+    debug_rms("exl3.injrawN", ws.exl3_inject + std::size_t(row) * dims::kStreams, dims::kStreams,
+              false, s);
+    k::gr_split_exl3(ws.exl3_lo, ws.exl3_inject, T, ws.exl3_lo, ws.inj, s);
+    mark(5);
+    k::dflash_f32_to_bf16(ws.exl3_lo, ws.exl3_lo_bf16, T * dims::kGrLowRank, s);
+    mark(6);
+    exl3_linear(w.up, ws.exl3_lo_bf16, T, k::linear_store_f32(ws.gr_up), s);
+    mark(7);
+    k::dflash_gr_mix(ws.gr_up, T, ws.Xn, ws.mix, dims::kHidden, s);
+    k::dflash_f32_to_bf16(ws.mix, mix_out, T * dims::kHidden, s);
+    mark(8);
+    if (prof) {
+        (void)hipStreamSynchronize(s);
+        float t[8];
+        for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+        std::printf("[gr] T=%d norm=%.2f bf16=%.2f down=%.2f inject=%.2f split=%.2f lo=%.2f up=%.2f "
+                    "mix=%.2f ms\n",
+                    T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+    }
+    debug_rms("exl3.loN", ws.exl3_lo + std::size_t(row) * dims::kGrLowRank, dims::kGrLowRank,
+              false, s);
+    debug_rms("exl3.injN", ws.inj + std::size_t(row) * dims::kStreams, dims::kStreams, false, s);
+    debug_rms("exl3.upN", ws.gr_up + std::size_t(row) * dims::kStreamHidden, dims::kStreamHidden,
+              false, s);
+    debug_rms("exl3.mixN", ws.mix + std::size_t(row) * dims::kHidden, dims::kHidden, false, s);
+}
+
+void Forward::ple(const StepIo& io, hipStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    const PleWeights& w = ctx_.weights->ple();
+    if (!ctx_.ple_rows || w.key.data == nullptr) return;
+    k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+    linear(w.key, ws.E, io.T, k::linear_store_bf16(ws.K), s);
+    linear(w.value, ws.E, io.T, k::linear_store_bf16(ws.V), s);
+    const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data,
+                               ctx_.ple_conv_f32};
+    k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(), ws.c_record, io.T,
+               /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s);
+}
+
+void Forward::gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
+    Workspace& ws       = *ctx_.ws;
+    ModelState& st      = *ctx_.state;
+    const GdnWeights& w = ctx_.weights->layer(l).gdn;
+    const std::int32_t gi = dims::gdn_index(l);
+    const std::int32_t T  = io.T;
+    linear(w.qkvz, ws.mix_bf16, T, k::linear_store_bf16(ws.qkvz), s);
+    linear(w.ab, ws.mix_bf16, T, k::linear_store_f32(ws.ab), s);
+    switch (io.pass) {
+    case Pass::Prefill:
+        k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi), st.gdn_conv(gi), ws.conv_out, T,
+                            s);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi), st.gdn_recurrent(gi),
+                       ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
+        break;
+    case Pass::Decode:
+        k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(), ws.conv_out,
+                           s);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(),
+                                ws.core, s);
+        break;
+    case Pass::Verify:
+        k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(),
+                           st.gdn_records(), T, ws.conv_out, s);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(),
+                                st.gdn_records(), T, ws.core, s);
+        break;
+    }
+    k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, w.norm.data,
+                    ws.normed, T, s);
+    linear(w.out, ws.normed, T, k::linear_gr_write(ws.X, ws.inj), s);
+    {
+        static bool dumped = false;
+        if (!dumped) {
+            dumped = true;
+            debug_dump("gguf_qkvz", ws.qkvz, std::size_t(T) * dims::kGdnQkvzRows * 2, s);
+            debug_dump("gguf_core", ws.core, std::size_t(T) * dims::kGdnValueDim * 2, s);
+            debug_dump("gguf_normed", ws.normed, std::size_t(T) * dims::kGdnValueDim * 2, s);
+        }
+    }
+    debug_rms("gguf.XafterGdnN", ws.X + std::size_t(T - 1) * dims::kStreamHidden,
+              dims::kStreamHidden, false, s);
+}
+
+void Forward::qsa(const QsaWeights& w, std::int32_t cache, std::int32_t layer_idx, float* X,
+                  const StepIo& io, hipStream_t s) {
+    Workspace& ws           = *ctx_.ws;
+    const QsaLayerState& st = ctx_.state->qsa(cache);
+    const std::int32_t T    = io.T;
+    const std::int32_t max_blocks = io.pass == Pass::Prefill
+                                        ? std::max<std::int32_t>(1, (io.last_position + 1) / 4)
+                                        : ctx_.state->max_blocks();
+    linear(w.q, ws.mix_bf16, T, k::linear_store_bf16(ws.q_stage), s);
+    linear(w.k, ws.mix_bf16, T, k::linear_store_bf16(ws.k), s);
+    linear(w.v, ws.mix_bf16, T, k::linear_store_bf16(ws.attn), s);  // v staging
+    k::dflash_pack_qkv(ws.q_stage, ws.k, ws.attn, ws.qkv, T, s);
+    linear(w.idx_q, ws.mix_bf16, T, k::linear_store_bf16(ws.q_idx), s);
+    linear(w.idx_k, ws.mix_bf16, T, k::linear_store_bf16(ws.q), s);  // idx_k staging
+    k::dflash_pack_indexer(ws.q_idx, ws.q, ws.idx, T, s);
+
+    k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T,
+                                  ws.q, ws.k, s);
+    k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
+                       st.block_keys, ws.q_idx, s);
+    k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
+                          ws.score_ws_bytes, ws.selected, ws.counts, s);
+    k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
+                     ws.attn_ws_bytes, ws.attn, s);
+    linear(w.o, ws.attn, T, k::linear_gr_write(X, ws.inj), s);
+    (void)layer_idx;
+}
+
+void Forward::moe(const MoeWeights& w, std::int32_t l, float* X, const StepIo& io, hipStream_t s) {
+    Workspace& ws   = *ctx_.ws;
+    const std::int32_t T = io.T;
+    const LayerWeights& L = ctx_.weights->layer(l);
+    const auto* xq = reinterpret_cast<const std::uint16_t*>(ws.mix_bf16);
+    QWeight router{w.router.data, k::GgmlType::F32, dims::kExperts, dims::kHidden,
+                   std::uint32_t(dims::kHidden * sizeof(float)),
+                   reinterpret_cast<const float*>(w.router.data)};
+    linear(router, ws.mix_bf16, T, k::linear_store_f32(ws.router), s);
+    QWeight sgate{w.shared_gate.data, k::GgmlType::F32, 1, dims::kHidden,
+                  std::uint32_t(dims::kHidden * sizeof(float)),
+                  reinterpret_cast<const float*>(w.shared_gate.data)};
+    linear(sgate, ws.mix_bf16, T, k::linear_store_f32(ws.shexp_gate), s);
+    linear(w.shared_gate_w, ws.mix_bf16, T, k::linear_store_bf16(ws.shared_h), s);
+    linear(w.shared_up_w, ws.mix_bf16, T, k::linear_store_bf16(ws.shared_up), s);
+    debug_rms("gguf.shGateN", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
+              dims::kSharedInter, true, s);
+    {
+        static bool dumped = false;
+        if (!dumped) {
+            dumped = true;
+            debug_dump("gguf_shgate", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
+                       std::size_t(dims::kSharedInter) * 2, s);
+            debug_dump("gguf_mix", ws.mix_bf16 + std::size_t(T - 1) * dims::kHidden,
+                       std::size_t(dims::kHidden) * 2, s);
+        }
+    }
+    debug_rms("gguf.shUpN", ws.shared_up + std::size_t(T - 1) * dims::kSharedInter,
+              dims::kSharedInter, true, s);
+    k::dflash_swiglu(ws.shared_h, ws.shared_up, T, dims::kSharedInter, ws.shared_h, s);
+    debug_rms("gguf.shHidN", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
+              dims::kSharedInter, true, s);
+    linear(w.shared_down_w, ws.shared_h, T, k::linear_store_f32(ws.y_shared), s);
+
+    k::IqExperts ke{};
+    ke.gate = L.experts.gate;
+    ke.up = L.experts.up;
+    ke.down = L.experts.down;
+    ke.gate_type = io::GgmlType(static_cast<std::uint32_t>(L.experts.gate_type));
+    ke.up_type   = io::GgmlType(static_cast<std::uint32_t>(L.experts.up_type));
+    ke.down_type = io::GgmlType(static_cast<std::uint32_t>(L.experts.down_type));
+    ke.gate_row_bytes = L.experts.gate_row_bytes;
+    ke.up_row_bytes = L.experts.up_row_bytes;
+    ke.down_row_bytes = L.experts.down_row_bytes;
+    ke.gate_expert_bytes = L.experts.gate_expert_bytes;
+    ke.up_expert_bytes = L.experts.up_expert_bytes;
+    ke.down_expert_bytes = L.experts.down_expert_bytes;
+    if (io.pass == Pass::Prefill) {
+        k::moe_prefill(xq, ws.router, dims::kRouterRows, ws.shexp_gate, T, ke, ws.y_shared,
+                       ws.inj, X, ws.moe_prefill, true, s);
+    } else {
+        k::moe_route_decode(ws.router, dims::kRouterRows, ws.shexp_gate, xq, T, ws.moe_decode,
+                            true, s);
+        k::moe_up_decode(T, ke, ws.moe_decode, true, s);
+        k::moe_down_combine_decode(T, ke, ws.y_shared, ws.inj, X, ws.moe_decode, true, s);
+    }
+    debug_rms("gguf.ySharedN", ws.y_shared + std::size_t(T - 1) * dims::kHidden, dims::kHidden,
+              false, s);
+    if (std::getenv("QWR_DEBUG_GR") != nullptr) {
+        check(hipStreamSynchronize(s), "moe debug sync");
+        float w[8] = {};
+        check(hipMemcpy(w, ws.moe_decode.wts + std::size_t(T - 1) * dims::kTopK, sizeof(w),
+                        hipMemcpyDeviceToHost),
+              "moe debug wts");
+        std::printf("[gr gguf.wtsN] %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n", w[0], w[1],
+                    w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+    debug_rms("gguf.XafterMoeN", ws.X + std::size_t(T - 1) * dims::kStreamHidden,
+              dims::kStreamHidden, false, s);
+}
+
+void Forward::exl3_ple(const StepIo& io, hipStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    const Exl3PleWeights& w = ctx_.exl3->ple();
+    if (!ctx_.ple_rows || !w.present) return;
+    k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+    exl3_linear(w.key, ws.E, io.T, k::linear_store_bf16(ws.K), s);
+    exl3_linear(w.value, ws.E, io.T, k::linear_store_bf16(ws.V), s);
+    const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data,
+                               ctx_.ple_conv_f32};
+    k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(), ws.c_record, io.T,
+               /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s);
+}
+
+void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
+    Workspace& ws           = *ctx_.ws;
+    ModelState& st          = *ctx_.state;
+    const Exl3GdnWeights& w = ctx_.exl3->layer(l).gdn;
+    const std::int32_t gi   = dims::gdn_index(l);
+    const std::int32_t T    = io.T;
+    static const bool prof = std::getenv("QWR_GDN_PROFILE") != nullptr;
+    static hipEvent_t ev[9] = {};
+    if (prof && ev[0] == nullptr) {
+        for (auto& e : ev) (void)hipEventCreate(&e);
+    }
+    auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
+    mark(0);
+    {
+        auto ep   = k::linear_store_bf16(ws.qkvz);
+        ep.out_ld = dims::kGdnQkvzRows;
+        exl3_linear(w.qkv, ws.mix_bf16, T, ep, s);
+    }
+    mark(1);
+    {
+        auto ep   = k::linear_store_bf16(ws.qkvz + dims::kGdnConvChannels);
+        ep.out_ld = dims::kGdnQkvzRows;
+        exl3_linear(w.z, ws.mix_bf16, T, ep, s);
+    }
+    mark(2);
+    linear(f32_weight(w.ab, 2 * dims::kGdnValueHeads, dims::kHidden), ws.mix_bf16, T,
+           k::linear_store_f32(ws.ab), s);
+    mark(3);
+    switch (io.pass) {
+    case Pass::Prefill:
+        k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi), st.gdn_conv(gi), ws.conv_out, T,
+                            s);
+        mark(4);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        mark(5);
+        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi), st.gdn_recurrent(gi),
+                       ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
+        mark(6);
+        break;
+    case Pass::Decode:
+        k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(), ws.conv_out,
+                           s);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(),
+                                ws.core, s);
+        break;
+    case Pass::Verify:
+        k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(),
+                           st.gdn_records(), T, ws.conv_out, s);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(),
+                                st.gdn_records(), T, ws.core, s);
+        break;
+    }
+    mark(7);
+    k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, w.norm.data,
+                    ws.normed, T, s);
+    mark(8);
+    exl3_linear(w.out, ws.normed, T, k::linear_gr_write(ws.X, ws.inj), s);
+    if (prof && io.pass == Pass::Prefill) {
+        (void)hipStreamSynchronize(s);
+        float t[8];
+        for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+        std::printf("[gdn] T=%d qkv=%.2f z=%.2f ab=%.2f conv=%.2f gate=%.2f recur=%.2f norm=%.2f "
+                    "out=%.2f ms\n",
+                    T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+    }
+    {
+        static bool dumped = false;
+        if (!dumped) {
+            dumped = true;
+            debug_dump("exl3_qkvz", ws.qkvz, std::size_t(T) * dims::kGdnQkvzRows * 2, s);
+            debug_dump("exl3_core", ws.core, std::size_t(T) * dims::kGdnValueDim * 2, s);
+            debug_dump("exl3_normed", ws.normed, std::size_t(T) * dims::kGdnValueDim * 2, s);
+        }
+    }
+    debug_rms("exl3.XafterGdnN", ws.X + std::size_t(T - 1) * dims::kStreamHidden,
+              dims::kStreamHidden, false, s);
+}
+
+void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, const StepIo& io,
+                       hipStream_t s) {
+    Workspace& ws           = *ctx_.ws;
+    const QsaLayerState& st = ctx_.state->qsa(cache);
+    const std::int32_t T    = io.T;
+    const std::int32_t max_blocks = io.pass == Pass::Prefill
+                                        ? std::max<std::int32_t>(1, (io.last_position + 1) / 4)
+                                        : ctx_.state->max_blocks();
+    static const bool prof = std::getenv("QWR_QSA_PROFILE") != nullptr;
+    static hipEvent_t ev[11] = {};
+    if (prof && ev[0] == nullptr) {
+        for (auto& e : ev) (void)hipEventCreate(&e);
+    }
+    auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
+    mark(0);
+    exl3_linear(w.q, ws.mix_bf16, T, k::linear_store_bf16(ws.q_stage), s);
+    mark(1);
+    exl3_linear(w.k, ws.mix_bf16, T, k::linear_store_bf16(ws.k), s);
+    mark(2);
+    exl3_linear(w.v, ws.mix_bf16, T, k::linear_store_bf16(ws.attn), s);
+    mark(3);
+    k::dflash_pack_qkv(ws.q_stage, ws.k, ws.attn, ws.qkv, T, s);
+    // HF/EXL3 stores the indexer as [4*128 query | 1*128 key], which is exactly ws.idx's layout.
+    exl3_linear(w.idx_qk, ws.mix_bf16, T, k::linear_store_bf16(ws.idx), s);
+    mark(4);
+
+    k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T,
+                                  ws.q, ws.k, s);
+    mark(5);
+    k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
+                       st.block_keys, ws.q_idx, s);
+    mark(6);
+    k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
+                          ws.score_ws_bytes, ws.selected, ws.counts, s);
+    mark(7);
+    k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
+                     ws.attn_ws_bytes, ws.attn, s);
+    mark(8);
+    exl3_linear(w.o, ws.attn, T, k::linear_gr_write(ws.X, ws.inj), s);
+    if (prof && io.pass == Pass::Prefill) {
+        (void)hipStreamSynchronize(s);
+        float t[8];
+        for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+        std::printf("[qsa] T=%d q=%.2f k=%.2f v=%.2f pack=%.2f rope=%.2f prep=%.2f topk=%.2f "
+                    "attn=%.2f ms\n",
+                    T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+    }
+}
+
+void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipStream_t s) {
+    Workspace& ws   = *ctx_.ws;
+    const std::int32_t T = io.T;
+    static const bool prof = std::getenv("QWR_MOE_DEC_PROFILE") != nullptr;
+    static hipEvent_t ev[9] = {};
+    if (prof && ev[0] == nullptr) {
+        for (auto& e : ev) (void)hipEventCreate(&e);
+    }
+    auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
+    mark(0);
+    linear(f32_weight(w.router, dims::kExperts, dims::kHidden), ws.mix_bf16, T,
+           k::linear_store_f32(ws.router), s);
+    mark(1);
+    k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
+    mark(2);
+    exl3_linear(w.shared_gate_w, ws.mix_bf16, T, k::linear_store_bf16(ws.shared_h), s);
+    mark(3);
+    exl3_linear(w.shared_up_w, ws.mix_bf16, T, k::linear_store_bf16(ws.shared_up), s);
+    mark(4);
+    debug_rms("exl3.shGateN", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
+              dims::kSharedInter, true, s);
+    {
+        static bool dumped = false;
+        if (!dumped) {
+            dumped = true;
+            debug_dump("exl3_shgate", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
+                       std::size_t(dims::kSharedInter) * 2, s);
+            debug_dump("exl3_mix", ws.mix_bf16 + std::size_t(T - 1) * dims::kHidden,
+                       std::size_t(dims::kHidden) * 2, s);
+        }
+    }
+    debug_rms("exl3.shUpN", ws.shared_up + std::size_t(T - 1) * dims::kSharedInter,
+              dims::kSharedInter, true, s);
+    k::dflash_swiglu(ws.shared_h, ws.shared_up, T, dims::kSharedInter, ws.shared_h, s);
+    mark(5);
+    debug_rms("exl3.shHidN", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
+              dims::kSharedInter, true, s);
+    exl3_linear(w.shared_down_w, ws.shared_h, T, k::linear_store_f32(ws.y_shared), s);
+    mark(6);
+
+    k::moe_route_prefill(ws.router, dims::kRouterRows, ws.shexp_gate, T, ws.exl3_moe.idx,
+                         ws.exl3_moe.wts, ws.exl3_moe.sh_gate, ws.exl3_moe.counts, s);
+    mark(7);
+    const k::Exl3Experts ex = exl3_experts(w.experts);
+    const auto* xq = reinterpret_cast<const Bf16*>(ws.mix_bf16);
+    if (io.pass == Pass::Prefill) {
+        k::exl3_moe_prefill(xq, T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s);
+    } else {
+        k::exl3_moe_up_decode(xq, T, ex, ws.exl3_moe, s);
+        k::exl3_moe_down_combine_decode(T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s);
+    }
+    mark(8);
+    if (prof && io.pass != Pass::Prefill) {
+        (void)hipStreamSynchronize(s);
+        float t[8];
+        for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+        std::printf("[moe.dec] T=%d router=%.2f sgate=%.2f sg=%.2f su=%.2f swig=%.2f sd=%.2f "
+                    "route=%.2f experts=%.2f ms\n",
+                    T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+    }
+    debug_rms("exl3.ySharedN", ws.y_shared + std::size_t(T - 1) * dims::kHidden, dims::kHidden,
+              false, s);
+    if (std::getenv("QWR_DEBUG_GR") != nullptr) {
+        check(hipStreamSynchronize(s), "moe debug sync");
+        float w[8] = {};
+        check(hipMemcpy(w, ws.exl3_moe.wts + std::size_t(T - 1) * dims::kTopK, sizeof(w),
+                        hipMemcpyDeviceToHost),
+              "moe debug wts");
+        std::printf("[gr exl3.wtsN] %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n", w[0], w[1],
+                    w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+    debug_rms("exl3.XafterMoeN", ws.X + std::size_t(T - 1) * dims::kStreamHidden,
+              dims::kStreamHidden, false, s);
+}
+
+void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool capture_dflash) {
+    Workspace& ws = *ctx_.ws;
+    const Exl3LayerWeights& L = ctx_.exl3->layer(l);
+    static const bool skip_gr   = std::getenv("QWR_SKIP_GR") != nullptr;
+    static const bool skip_attn = std::getenv("QWR_SKIP_ATTN") != nullptr;
+    static const bool skip_moe  = std::getenv("QWR_SKIP_MOE") != nullptr;
+    static const bool kProfile = std::getenv("QWR_PROFILE_LAYER") != nullptr;
+    static double t_gr = 0.0, t_attn = 0.0, t_moe = 0.0;
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto ms  = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    if (capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
+        const std::int32_t slot = ctx_.dflash->tap_slot_for_layer(l);
+        if (slot >= 0) {
+            const std::int32_t row_off = std::max<std::int32_t>(0, io.T - ws.dflash_max_ctx_rows);
+            k::dflash_capture_tap(ws.X, io.T, row_off, slot, ws.dflash_feat, s);
+        }
+    }
+    if (l == dims::kPleLayer) exl3_ple(io, s);
+    auto m0 = now();
+    if (kProfile) check(hipStreamSynchronize(s), "profile sync");
+    if (!skip_gr) exl3_gr_read(L.attn_gr, ws.X, io.T, ws.mix_bf16, s);
+    auto m1 = now();
+    if (kProfile) check(hipStreamSynchronize(s), "profile sync");
+    if (!skip_attn) {
+        if (L.qsa) {
+            exl3_qsa(L.attn, dims::qsa_index(l), ws.X, io, s);
+        } else {
+            exl3_gdn(l, io, s);
+        }
+    }
+    auto m2 = now();
+    if (kProfile) check(hipStreamSynchronize(s), "profile sync");
+    if (!skip_gr) exl3_gr_read(L.mlp_gr, ws.X, io.T, ws.mix_bf16, s);
+    auto m2b = now();
+    if (kProfile) check(hipStreamSynchronize(s), "profile sync");
+    if (!skip_moe) exl3_moe(L.moe, ws.X, io, s);
+    auto m3 = now();
+    if (kProfile) {
+        check(hipStreamSynchronize(s), "profile sync");
+        t_gr += ms(m0, m1) + ms(m2, m2b);
+        t_attn += ms(m1, m2);
+        t_moe += ms(m2b, m3);
+        std::printf("[prof L%02d] gr=%.2f attn=%.2f moe=%.2f\n", l, ms(m0, m1) + ms(m2, m2b),
+                    ms(m1, m2), ms(m2b, m3));
+        if (l + 1 == dims::kLayers) {
+            std::printf("[prof step T=%d] gr=%.2f attn=%.2f moe=%.2f\n", io.T, t_gr, t_attn,
+                        t_moe);
+            t_gr = t_attn = t_moe = 0.0;
+        }
+    }
+}
+
+void Forward::layer(std::int32_t l, const StepIo& io, hipStream_t s, bool capture_dflash) {
+    if (ctx_.exl3) {
+        exl3_layer(l, io, s, capture_dflash);
+        return;
+    }
+    Workspace& ws         = *ctx_.ws;
+    const LayerWeights& L = ctx_.weights->layer(l);
+    if (capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
+        const std::int32_t slot = ctx_.dflash->tap_slot_for_layer(l);
+        if (slot >= 0) {
+            const std::int32_t row_off = std::max<std::int32_t>(0, io.T - ws.dflash_max_ctx_rows);
+            k::dflash_capture_tap(ws.X, io.T, row_off, slot, ws.dflash_feat, s);
+        }
+    }
+    if (l == dims::kPleLayer) ple(io, s);
+    gr_read(L.attn_gr, ws.X, io.T, ws.mix_bf16, s);
+    if (L.qsa) {
+        qsa(L.attn, dims::qsa_index(l), l, ws.X, io, s);
+    } else {
+        gdn(l, io, s);
+    }
+    gr_read(L.mlp_gr, ws.X, io.T, ws.mix_bf16, s);
+    moe(L.moe, l, ws.X, io, s);
+}
+
+void Forward::all_layers(const StepIo& io, hipStream_t s,
+                         const std::function<void(std::int32_t)>& after_layer) {
+    for (std::int32_t l = 0; l < dims::kLayers; ++l) {
+        layer(l, io, s, /*capture_dflash=*/true);
+        if (after_layer) after_layer(l);
+    }
+}
+
+void Forward::dflash_context_materialize(std::int32_t T, const std::int32_t* pos0_dev,
+                                         const std::int32_t* valid_count_dev,
+                                         std::int32_t pos0_host, hipStream_t s) {
+    if (!ctx_.dflash || !ctx_.dflash->loaded()) {
+        throw std::logic_error("dflash_context_materialize: DFlash2 is not loaded");
+    }
+    static const bool kProfile = std::getenv("QWR_PROFILE_LAYER") != nullptr;
+    const auto p0 = std::chrono::steady_clock::now();
+    Workspace& ws           = *ctx_.ws;
+    ModelState& st          = *ctx_.state;
+    const k::DFlashWeights& df = *ctx_.dflash;
+    const k::DFlashConfig& cfg = df.config();
+    const std::int32_t Tmat    = std::min(T, ws.dflash_max_ctx_rows);
+    const std::int32_t pos_start = pos0_host + (T - Tmat);
+    if (Tmat <= 0) return;
+    // Materialize in 8-row slices: the drafter GEMV's dp4a fast path covers 2..8 rows and reads
+    // each weight block once per slice. A 512-row chunk used to take the generic single-row path
+    // and re-read every weight 512 times (measured 6.1 s per 512-token prefill chunk).
+    constexpr std::int32_t kSlice = 8;
+    for (std::int32_t t0 = 0; t0 < Tmat; t0 += kSlice) {
+        const std::int32_t rows = std::min(kSlice, Tmat - t0);
+        const hip_bfloat16* feat =
+            ws.dflash_feat + std::size_t(t0) * k::kDflashNumTaps * k::kDflashHidden;
+        hip_bfloat16* ctx = ws.dflash_ctx + std::size_t(t0) * k::kDflashHidden;
+        hip_bfloat16* ctx_kv =
+            ws.dflash_ctx_kv + std::size_t(t0) * 2 * k::kDflashKvDim;
+        k::dflash_gemv_bf16(df.fc(), feat, rows, ctx, s);
+        k::dflash_rmsnorm_bf16(ctx, df.hidden_norm(), rows, cfg.rms_norm_eps, ctx, s);
+        for (std::int32_t l = 0; l < k::kDflashLayers; ++l) {
+            const auto& L = df.layer(l);
+            k::dflash_gemv_bf16_strided(L.k_proj, ctx, rows, ctx_kv, 2 * k::kDflashKvDim, s);
+            k::dflash_gemv_bf16_strided(L.v_proj, ctx, rows, ctx_kv + k::kDflashKvDim, 2 * k::kDflashKvDim,
+                                        s);
+            k::dflash_context_kv_write(ctx_kv, L.k_norm, pos0_dev, valid_count_dev, rows,
+                                       pos_start + t0, k::kDflashRingCapacity, cfg.rms_norm_eps,
+                                       st.dflash_k_ring(l), st.dflash_v_ring(l), s);
+        }
+    }
+    if (kProfile) {
+        check(hipStreamSynchronize(s), "profile dflash ctx");
+        const auto p1 = std::chrono::steady_clock::now();
+        std::printf("[prof dflash.ctx] T=%d %.2f ms\n", T,
+                    std::chrono::duration<double, std::milli>(p1 - p0).count());
+    }
+}
+
+void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int32_t* pos0_dev,
+                                 const std::int32_t* add_count_dev, const std::uint32_t* seq_dev,
+                                 const k::SamplingConfig* sampling_cfg, std::int32_t* drafts_out,
+                                 k::DraftDistribution* dists_out, hipStream_t s) {
+    if (!ctx_.dflash || !ctx_.dflash->loaded()) {
+        throw std::logic_error("dflash_draft_block: DFlash2 is not loaded");
+    }
+    static const bool kProfile = std::getenv("QWR_PROFILE_LAYER") != nullptr;
+    const auto q0 = std::chrono::steady_clock::now();
+    Workspace& ws              = *ctx_.ws;
+    ModelState& st             = *ctx_.state;
+    const k::DFlashWeights& df = *ctx_.dflash;
+    const k::DFlashConfig& cfg = df.config();
+    constexpr std::int32_t B   = k::kDflashBlockSize;
+    constexpr std::int32_t S   = k::kDflashDraftSlots;
+    const EmbeddingTable& et   = embedding_table();
+    const k::DFMat table{static_cast<const std::uint8_t*>(et.data), map_df_type(et.type),
+                         et.rows, et.cols, et.row_bytes, nullptr, nullptr};
+
+    k::dflash_embed_block_table(table, anchor_dev, cfg.mask_token_id,
+                                df.layer(0).input_layernorm, B, cfg.rms_norm_eps, ws.dflash_x,
+                                ws.dflash_n, pos0_dev, add_count_dev, ws.dflash_frontier, s);
+    for (std::int32_t l = 0; l < k::kDflashLayers; ++l) {
+        const auto& L = df.layer(l);
+        k::dflash_gemv_bf16(L.attention_conv.kernel_projection, ws.dflash_n, B,
+                            ws.dflash_conv_proj, s);
+        k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj, L.attention_conv.base_kernel, B,
+                               ws.dflash_conv_in, s);
+        k::dflash_gemv_bf16(L.q_proj, ws.dflash_conv_in, B, ws.dflash_q, s);
+        k::dflash_gemv_bf16(L.k_proj, ws.dflash_conv_in, B, ws.dflash_qk_tmp, s);
+        k::dflash_gemv_bf16(L.v_proj, ws.dflash_conv_in, B, ws.dflash_vk_tmp, s);
+        k::dflash_qk_norm_rope(ws.dflash_q, ws.dflash_qk_tmp, ws.dflash_vk_tmp, L.q_norm, L.k_norm,
+                               ws.dflash_frontier, B, cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k,
+                               ws.dflash_v, s);
+        k::dflash_swa_attention(ws.dflash_q, ws.dflash_k, ws.dflash_v, st.dflash_k_ring(l),
+                                st.dflash_v_ring(l), ws.dflash_frontier, B, cfg.sliding_window,
+                                k::kDflashRingCapacity, cfg.is_causal, ws.dflash_attn_out,
+                                ws.dflash_attn_ws, s);
+        k::dflash_gemv_bf16(L.o_proj, ws.dflash_attn_out, B, ws.dflash_sub_out, s);
+        k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
+                                          L.attention_conv.base_kernel, ws.dflash_x,
+                                          L.post_attention_layernorm, B, 0, cfg.rms_norm_eps,
+                                          ws.dflash_n, s);
+        k::dflash_gemv_bf16(L.mlp_conv.kernel_projection, ws.dflash_n, B, ws.dflash_conv_proj, s);
+        k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj, L.mlp_conv.base_kernel, B,
+                               ws.dflash_conv_in, s);
+        k::dflash_gemv_bf16(L.gate_proj, ws.dflash_conv_in, B, ws.dflash_mlp_gate, s);
+        k::dflash_gemv_bf16(L.up_proj, ws.dflash_conv_in, B, ws.dflash_mlp_up, s);
+        k::dflash_swiglu(ws.dflash_mlp_gate, ws.dflash_mlp_up, B, 6144, ws.dflash_mlp_h, s);
+        k::dflash_gemv_bf16(L.down_proj, ws.dflash_mlp_h, B, ws.dflash_sub_out, s);
+        const bool last = (l + 1 == k::kDflashLayers);
+        const hip_bfloat16* next_norm = last ? df.norm() : df.layer(l + 1).input_layernorm;
+        k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
+                                          L.mlp_conv.base_kernel, ws.dflash_x, next_norm, B,
+                                          last ? 1 : 0, cfg.rms_norm_eps, ws.dflash_n, s);
+    }
+
+    const auto qmid = [&] {
+        if (kProfile) check(hipStreamSynchronize(s), "profile dflash layers");
+        return std::chrono::steady_clock::now();
+    }();
+    lm_head(ws.dflash_n, S, ws.logits, s);
+    const auto qh = [&] {
+        if (kProfile) check(hipStreamSynchronize(s), "profile dflash lm_head");
+        return std::chrono::steady_clock::now();
+    }();
+    k::dflash_topk16(ws.logits, S, dims::kVocab, nullptr, ws.dflash_topk_ws, ws.dflash_topk_vals,
+                     ws.dflash_topk_ids, s);
+    k::dflash_gemv(df.selector().hidden_projection, ws.dflash_n, S, ws.dflash_g, s);
+    k::dflash_select_candidates(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
+                                df.selector().predecessor_codebook,
+                                df.selector().successor_codebook, anchor_dev, ws.dflash_frontier,
+                                seq_dev, sampling_cfg, S, drafts_out, dists_out, s);
+    if (kProfile) {
+        check(hipStreamSynchronize(s), "profile dflash draft");
+        const auto q1 = std::chrono::steady_clock::now();
+        std::printf("[prof dflash.draft] layers=%.2f lm_head=%.2f topk+sel=%.2f ms\n",
+                    std::chrono::duration<double, std::milli>(qmid - q0).count(),
+                    std::chrono::duration<double, std::milli>(qh - qmid).count(),
+                    std::chrono::duration<double, std::milli>(q1 - qh).count());
+    }
+}
+
+}  // namespace qwr::model
