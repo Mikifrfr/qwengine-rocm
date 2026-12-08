@@ -129,6 +129,7 @@ struct Exl3MoeWorkspace {
     std::uint16_t* act       = nullptr;  // [slots][inter] SwiGLU output, bf16 bits
     std::uint16_t* xr        = nullptr;  // [2][slots + 1][max k] rotated activations (fp16)
     float* yrot              = nullptr;  // [slots][hidden] rotated down output (fp32)
+    float* gscratch          = nullptr;  // [slots][inter] fp32 gate output of the hot up pass
     std::int32_t* uniq       = nullptr;  // [slots]  unique experts of the step
     std::uint64_t* uniq_mask = nullptr;  // [slots]  slot mask per unique expert
     std::int32_t* uniq_n     = nullptr;  // [1]
@@ -136,7 +137,10 @@ struct Exl3MoeWorkspace {
     std::int32_t* fill       = nullptr;  // [experts]
     std::int32_t* tiles_n    = nullptr;  // [1]
     int4* tiles              = nullptr;  // {expert, slot_begin, count, 0}
+    std::int32_t* hot_tiles_n = nullptr; // [1]  64-slot expert-grouped tiles
+    int4* hot_tiles           = nullptr; // {expert, slot_begin, 64, 0}
     std::int32_t* slot_list  = nullptr;  // [slots]  slots bucketed by expert (prefill)
+    std::int32_t hot_min     = 64;       // expert count that earns 64-slot tiles (0 disables)
     std::int32_t max_tokens  = 0;        // what the workspace was sized for (T / M bound)
 };
 

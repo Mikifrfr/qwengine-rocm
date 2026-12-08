@@ -4,7 +4,9 @@
 // is not required.
 #include "core/model_dims.h"
 #include "kernels/dflash/dflash.h"
+#include "kernels/exl3/exl3.h"
 #include "kernels/gr/gr.h"
+#include "kernels/moe/moe.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
 
@@ -15,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <hip/hip_runtime.h>
 #include <string>
@@ -44,6 +47,7 @@ int main(int argc, char** argv) {
     bool trace                 = false;
     bool bench_head            = false;
     bool micro                 = false;
+    bool micro_moe             = false;
     bool micro_mem             = false;
     std::int32_t force_drafts  = 0;
     std::string prompt_ids_str;
@@ -79,6 +83,8 @@ int main(int argc, char** argv) {
             bench_head = true;
         } else if (a == "--micro") {
             micro = true;
+        } else if (a == "--micro-moe") {
+            micro_moe = true;
         } else if (a == "--micro-mem") {
             micro_mem = true;
         } else if (a == "--force-drafts") {
@@ -166,9 +172,9 @@ int main(int argc, char** argv) {
             std::printf("fresh memoryType=%d isManaged=%d\n", int(attr.type), int(attr.isManaged));
             return 0;
         }
-        if (micro) {
+        if (micro || micro_moe) {
             if (!rt.has_exl3()) {
-                std::fprintf(stderr, "--micro requires --exl3\n");
+                std::fprintf(stderr, "--micro/--micro-moe requires --exl3\n");
                 return 2;
             }
             auto cv = [](const qwr::model::Exl3Weight& w) {
@@ -224,11 +230,121 @@ int main(int argc, char** argv) {
                 std::printf("%-22s T=%3d  %8.3f ms  %7.1f GB/s  (k_bits %d)\n", c.name, T, ms,
                             bytes / ms / 1e6, c.w.k_bits);
             };
-            for (const auto& c : cases) {
-                if (c.head) {
-                    for (std::int32_t T : {1, 2, 8, 16}) run(c, T);
-                } else {
-                    for (std::int32_t T : {1, 2, 8, 16, 64, 128, 512}) run(c, T);
+            if (!micro_moe) {
+                for (const auto& c : cases) {
+                    if (c.head) {
+                        for (std::int32_t T : {1, 2, 8, 16}) run(c, T);
+                    } else {
+                        for (std::int32_t T : {1, 2, 8, 16, 64, 128, 512}) run(c, T);
+                    }
+                }
+            }
+            // MoE prefill micro: the layer-0 expert weights, 512 tokens of synthetic routing with a
+            // production-like skew (16 hot experts hold ~70% of the 4096 slots, 50 experts idle).
+            {
+                constexpr std::int32_t T = 512;
+                auto& mws                = rt.ws().exl3_moe;
+                const std::size_t slots =
+                    static_cast<std::size_t>(T) * qwr::kernels::kMoeTopK;
+                if (mws.idx != nullptr && mws.max_tokens >= T) {
+                    static const std::int32_t kHot[16] = {420, 350, 300, 260, 230, 200, 180, 160,
+                                                          140, 125, 110, 100, 90,  80,  70,  60};
+                    std::vector<std::int32_t> counts(qwr::kernels::kMoeExperts, 0);
+                    std::int32_t used = 0;
+                    for (int i = 0; i < 16; ++i) {
+                        counts[i] = kHot[i];
+                        used += kHot[i];
+                    }
+                    std::int32_t left = static_cast<std::int32_t>(slots) - used;
+                    for (int i = 0; i < 90; ++i) {
+                        counts[16 + i] = 1 + (i % 8);
+                        left -= counts[16 + i];
+                    }
+                    for (int i = 0; i < 100; ++i) {
+                        counts[156 + i] = left / 100 + (i < left % 100 ? 1 : 0);
+                    }
+                    std::vector<std::int32_t> idx(slots);
+                    std::size_t at = 0;
+                    for (int e = 0; e < qwr::kernels::kMoeExperts; ++e) {
+                        for (std::int32_t c = 0; c < counts[e]; ++c) idx[at++] = e;
+                    }
+                    std::vector<float> wts(slots, 1.0f / qwr::kernels::kMoeTopK);
+                    std::vector<float> injh(static_cast<std::size_t>(T) * qwr::dims::kStreams,
+                                            0.5f);
+                    qwr::DeviceBuffer yshared(static_cast<std::size_t>(T) *
+                                              qwr::dims::kHidden * sizeof(float));
+                    qwr::DeviceBuffer inj(static_cast<std::size_t>(T) * qwr::dims::kStreams *
+                                          sizeof(float));
+                    yshared.fill(0);
+                    inj.copy_from_host(injh.data(), injh.size() * sizeof(float));
+                    (void)hipMemcpy(mws.idx, idx.data(), idx.size() * sizeof(std::int32_t),
+                                    hipMemcpyHostToDevice);
+                    (void)hipMemcpy(mws.wts, wts.data(), wts.size() * sizeof(float),
+                                    hipMemcpyHostToDevice);
+                    (void)hipMemset(mws.sh_gate, 0, static_cast<std::size_t>(T) * sizeof(float));
+                    auto launch = [&] {
+                        qwr::kernels::exl3_moe_prefill(
+                            rt.ws().mix_bf16, T, experts, static_cast<float*>(yshared.p),
+                            static_cast<float*>(inj.p), rt.ws().X, mws, rt.stream());
+                    };
+                    // The real layer-0 experts are 2-bit gate/up and 3-bit down. Confirm the hot
+                    // path is bit-identical to the cold path on them (same slots, new grouping).
+                    {
+                        auto fetch = [&](std::int32_t hot_min, std::vector<std::uint16_t>& act,
+                                         std::vector<float>& yrot, std::vector<float>& X) {
+                            mws.hot_min = hot_min;
+                            (void)hipMemsetAsync(
+                                rt.ws().X, 0,
+                                sizeof(float) * static_cast<std::size_t>(T) *
+                                    qwr::dims::kStreamHidden,
+                                rt.stream());
+                            launch();
+                            if (hipStreamSynchronize(rt.stream()) != hipSuccess) {
+                                std::printf("moe.prefill check: launch failed\n");
+                                return;
+                            }
+                            act.resize(slots * qwr::kernels::kMoeInter);
+                            yrot.resize(slots * qwr::dims::kHidden);
+                            X.resize(static_cast<std::size_t>(T) * qwr::dims::kStreamHidden);
+                            (void)hipMemcpy(act.data(), mws.act, act.size() * 2,
+                                            hipMemcpyDeviceToHost);
+                            (void)hipMemcpy(yrot.data(), mws.yrot, yrot.size() * 4,
+                                            hipMemcpyDeviceToHost);
+                            (void)hipMemcpy(X.data(), rt.ws().X, X.size() * 4,
+                                            hipMemcpyDeviceToHost);
+                        };
+                        std::vector<std::uint16_t> act_c, act_h;
+                        std::vector<float> y_c, y_h, X_c, X_h;
+                        fetch(0, act_c, y_c, X_c);
+                        fetch(64, act_h, y_h, X_h);
+                        const bool same_act =
+                            std::memcmp(act_c.data(), act_h.data(), act_c.size() * 2) == 0;
+                        const bool same_y =
+                            std::memcmp(y_c.data(), y_h.data(), y_c.size() * 4) == 0;
+                        const bool same_x =
+                            std::memcmp(X_c.data(), X_h.data(), X_c.size() * 4) == 0;
+                        std::printf("moe.prefill hot-vs-cold (layer-0 weights): act %s yrot %s "
+                                    "X %s\n", same_act ? "same" : "DIFF",
+                                    same_y ? "same" : "DIFF", same_x ? "same" : "DIFF");
+                    }
+                    for (int i = 0; i < 32; ++i) launch();
+                    (void)hipStreamSynchronize(rt.stream());
+                    for (int phase = 0; phase < 8; ++phase) {
+                        const bool hot_on = (phase & 1) != 0;
+                        mws.hot_min = hot_on ? 64 : 0;
+                        launch();
+                        (void)hipStreamSynchronize(rt.stream());
+                        const int iters = 4;
+                        const double t0 = now_s();
+                        for (int i = 0; i < iters; ++i) launch();
+                        (void)hipStreamSynchronize(rt.stream());
+                        const double ms = 1000.0 * (now_s() - t0) / iters;
+                        std::printf("moe.prefill T=512 %-4s[%d] %8.3f ms  (16 hot experts = %.0f%% "
+                                    "slots)\n",
+                                    hot_on ? "hot" : "cold", phase, ms,
+                                    100.0 * used / static_cast<double>(slots));
+                    }
+                    mws.hot_min = 64;
                 }
             }
             return 0;
