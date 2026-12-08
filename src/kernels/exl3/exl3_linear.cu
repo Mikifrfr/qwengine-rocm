@@ -301,13 +301,24 @@ __global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_kernel(
 // The eight 16x16 weight tiles of a k step are decoded ONCE cooperatively (one wave per tile),
 // staged in LDS, and reused by every wave, so the trellis is decoded once per 128-token tile
 // instead of once per 16-token tile. Accumulators stay in registers (8 C fragments per wave).
+//
+// The 4-k-step stage is double buffered: stage s+1 is decoded into the other sB bank while the
+// tensor cores chew through stage s, so the trellis load + mcg decode overlaps the WMMA work
+// instead of serialising with it, and one __syncthreads per stage replaces the old two. The FP32
+// output staging shares the same 32 KiB (sY overlaps the weight banks, which are dead once the last
+// stage's MMAs have retired).
 template <int bits>
 __global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_ws_kernel(
     const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
     const __half* __restrict__ svh, std::int32_t k, std::int32_t n, std::int32_t rows,
     LinearEpilogueParams ep, std::int32_t mode) {
-    __shared__ __align__(16) __half sB[4][8][16][16];
-    __shared__ float sY[16][132];
+    // k is a multiple of 128, so kt_end is a multiple of 8 and kStage divides it exactly.
+    constexpr int kStage = 4;
+    union SharedWs {
+        __half b[2][kStage][kPrefillWarps][16][16];  // decoded weight tiles (one per wave)
+        float y[16][132];                            // output staging
+    };
+    __shared__ __align__(16) SharedWs sm;
 
     const int lane   = static_cast<int>(threadIdx.x) & 31;
     const int warp   = static_cast<int>(threadIdx.x) >> 5;
@@ -316,57 +327,73 @@ __global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_ws_kernel(
     const int ntiles = n >> 4;
     const int kt_end = k >> 4;
     const bool has_rows = row0 < rows;
+    const bool do_mma   = (mode & 2) != 0 && has_rows;
 
     wmma::FragmentC acc[8];
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) acc[nt] = wmma::FragmentC{};
 
-    constexpr int kStage = 4;
-    for (int ks = 0; ks < kt_end; ks += kStage) {
-        const int kn = (kt_end - ks) < kStage ? (kt_end - ks) : kStage;
-        if (mode & 1) {
-            for (int i = 0; i < kn; ++i) {
-                const u32* tile =
-                    reinterpret_cast<const u32*>(trellis) +
-                    (static_cast<std::size_t>(ks + i) * ntiles + (col0 >> 4) + warp) *
-                        (8 * bits);
-                __half2 f[4];
-                lane_frags<bits>(tile, lane, f);
-                __half* dst = &sB[i][warp][0][0];
-                const int g = lane >> 2;
-                const int a = lane & 3;
-                *reinterpret_cast<__half2*>(dst + g * 16 + 2 * a)           = f[0];
-                *reinterpret_cast<__half2*>(dst + g * 16 + 2 * a + 8)       = f[1];
-                *reinterpret_cast<__half2*>(dst + (g + 8) * 16 + 2 * a)     = f[2];
-                *reinterpret_cast<__half2*>(dst + (g + 8) * 16 + 2 * a + 8) = f[3];
-            }
-        }
-        if (mode & 16) {
-            __syncwarp();
-        } else {
-            __syncthreads();
-        }
-        if ((mode & 2) && has_rows) {
-            for (int i = 0; i < kn; ++i) {
-                wmma::FragmentAB<_Float16> fb;
-                wmma::load_ldmatrix(
-                    fb, reinterpret_cast<const _Float16*>(xr) +
-                            static_cast<std::size_t>(row0) * k + (ks + i) * 16,
-                    k);
+    // lane l of wave w decodes the states of tile (col0/16 + w) and scatters them straight into the
+    // tensor-core [k][n] layout: four 4-byte stores, bank-conflict free (8*g + a covers 0..31).
+    const u32* tile_row_base =
+        reinterpret_cast<const u32*>(trellis) +
+        (static_cast<std::size_t>(col0 >> 4) + warp) * (8 * bits);
+    const __half* xrow = reinterpret_cast<const __half*>(xr) + static_cast<std::size_t>(row0) * k;
+    const int g = lane >> 2;
+    const int a = lane & 3;
+
+    auto decode_tile = [&](int ks, int i, int buf) {
+        if (!(mode & 1)) return;
+        const u32* tile =
+            tile_row_base + static_cast<std::size_t>(ks + i) * ntiles * (8 * bits);
+        __half2 f[4];
+        exl3::lane_frags<bits>(tile, lane, f);
+        __half* dst = &sm.b[buf][i][warp][0][0];
+        *reinterpret_cast<__half2*>(dst + g * 16 + 2 * a)           = f[0];
+        *reinterpret_cast<__half2*>(dst + g * 16 + 2 * a + 8)       = f[1];
+        *reinterpret_cast<__half2*>(dst + (g + 8) * 16 + 2 * a)     = f[2];
+        *reinterpret_cast<__half2*>(dst + (g + 8) * 16 + 2 * a + 8) = f[3];
+    };
+    // One 16-wide K step against the eight staged column tiles; the 32 B activation fragment is
+    // loaded once and reused by all eight MMAs.
+    auto mma_tile = [&](int ks, int i, int buf) {
+        if (!do_mma) return;
+        wmma::FragmentAB<_Float16> fb;
+        wmma::load_ldmatrix(fb, reinterpret_cast<const _Float16*>(xrow) + (ks + i) * 16, k);
 #pragma unroll
-                for (int nt = 0; nt < 8; ++nt) {
-                    wmma::FragmentAB<_Float16> fa;
-                    wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sB[i][nt][0][0]),
-                                        16);
-                    wmma::mma_f32(acc[nt], fa, fb);
-                }
-            }
+        for (int nt = 0; nt < 8; ++nt) {
+            wmma::FragmentAB<_Float16> fa;
+            wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sm.b[buf][i][nt][0][0]), 16);
+            wmma::mma_f32(acc[nt], fa, fb);
         }
+    };
+    const auto barrier = [&] {
         if (mode & 16) {
             __syncwarp();
         } else {
             __syncthreads();
         }
+    };
+
+    const int nstages = kt_end / kStage;
+    if (nstages > 0) {
+        for (int i = 0; i < kStage; ++i) decode_tile(0, i, 0);
+        // Stage s + 1 is decoded into the other bank in the same unrolled body that runs stage s; the
+        // prologue decodes, the steady state decodes + MMAs, the tail only runs the last MMAs.
+        for (int st = 0; st + 1 < nstages; ++st) {
+            barrier();
+            // Kept as a rolled 1-K-step body: 32 chained MMAs in one basic block schedule worse on
+            // this target than eight, and the barrier already amortises over kStage steps.
+#pragma unroll 1
+            for (int i = 0; i < kStage; ++i) {
+                decode_tile((st + 1) * kStage, i, (st + 1) & 1);
+                mma_tile(st * kStage, i, st & 1);
+            }
+        }
+        barrier();
+        const int last = nstages - 1;
+#pragma unroll
+        for (int i = 0; i < kStage; ++i) mma_tile(last * kStage, i, last & 1);
     }
 
     if ((mode & 8) && lane == 0 && warp == 0) {
@@ -376,7 +403,10 @@ __global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_ws_kernel(
     // Output transform. The fragment scatter uses a 132-float row pitch (132 % 32 = 4) so the 16
     // rows writing the same column hit 8 banks instead of one; the readback then covers each row
     // in natural order and writes 4 contiguous columns per lane (one 8/16-byte store per lane).
+    // The staging overlays the weight banks (dead after the last stage's MMAs), which is why the
+    // phase loop opens with a barrier.
     if (!(mode & 4)) {
+        float* sY = &sm.y[0][0];
         for (int phase = 0; phase < 8; ++phase) {
             const int base_row = static_cast<int>(blockIdx.y) * 128 + phase * 16;
             if (base_row >= rows) break;
@@ -386,7 +416,7 @@ __global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_ws_kernel(
                 const int p = lane >> 4;
 #pragma unroll
                 for (int nt = 0; nt < 8; ++nt) {
-                        float* dst = &sY[r][nt * 16];
+                    float* dst = sY + r * 132 + nt * 16;
 #pragma unroll
                     for (int l = 0; l < 8; ++l) dst[2 * l + p] = acc[nt].x[l];
                 }
@@ -399,7 +429,7 @@ __global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_ws_kernel(
                 const int r = warp * 2 + rr;
                 float v[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] = sY[r][lane * 4 + i];
+                for (int i = 0; i < 4; ++i) v[i] = sY[r * 132 + lane * 4 + i];
                 if (!(mode & 32)) exl3::had128_wave_scaled(v, lane);
                 const int gr = base_row + r;
                 if (gr >= rows) continue;
