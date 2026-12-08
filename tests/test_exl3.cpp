@@ -558,6 +558,55 @@ void test_linear() {
     }
 }
 
+// ------------------------------------------------------------- 3b. GR projection shapes (8 bit)
+// The two hyper-connection projections are the extreme GEMV shapes of the model: `down` is
+// 8192 x 256 (4 column blocks x 512 k tiles) and `up` is 256 x 8192 (128 column blocks x 16 k
+// tiles). They drive the slice geometry to opposite ends - `down` needs many k slices to reach the
+// DRAM knee, `up` must not be k-split at all - and `up` is the shape that used to be handed one more
+// slice than it has k tiles: the extra slice returned without writing its fp32 partial plane, which
+// out_had then summed into every output element.
+void test_gr_shapes() {
+    std::printf("[3b] exl3_linear on the GR projection shapes\n");
+    const int bits = 8;  // both GR matrices are 8-bit in the checkpoint
+    struct Shape {
+        int k, n;
+        const char* name;
+    };
+    for (const Shape& s : {Shape{8192, 256, "down 8192x256"}, Shape{256, 8192, "up 256x8192"}}) {
+        std::mt19937 rng(static_cast<unsigned>(0x600 + s.n));
+        CpuMatrix m;
+        build_matrix(m, s.k, s.n, bits, rng, 7 + s.n);
+        DevBuf tr, suh, svh;
+        const Exl3Weight w = bind(m, tr, suh, svh);
+        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+        for (int tokens : {1, 5}) {
+            std::vector<Bf16> x(static_cast<std::size_t>(tokens) * s.k);
+            for (auto& v : x) v = float_to_bf16(u(rng));
+            std::vector<float> want(static_cast<std::size_t>(tokens) * s.n);
+            for (int t = 0; t < tokens; ++t) {
+                std::vector<float> xf(static_cast<std::size_t>(s.k));
+                for (int i = 0; i < s.k; ++i)
+                    xf[static_cast<std::size_t>(i)] =
+                        bf16_host(x[static_cast<std::size_t>(t) * s.k + i]);
+                ref_mv(m, xf.data(), &want[static_cast<std::size_t>(t) * s.n]);
+            }
+
+            DevBuf dx, dout, dws;
+            dx.upload(x.data(), x.size() * 2);
+            dws.alloc(exl3_linear_workspace_bytes(w, tokens));
+            dout.alloc(static_cast<std::size_t>(tokens) * s.n * 4);
+            exl3_linear(dx.as<Bf16>(), tokens, w, linear_store_f32(dout.as<float>()), dws.p, dws.sz,
+                        nullptr);
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+            std::vector<float> got(static_cast<std::size_t>(tokens) * s.n);
+            dout.download(got.data(), got.size() * 4);
+            const double rr = rel_rms(got, want);
+            std::printf("    %s T=%d rel_rms %.3e\n", s.name, tokens, rr);
+            CHECK(rr <= 1e-3);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------ 4. MoE
 struct CpuExpert {
     CpuMatrix gate, up, down;
@@ -958,6 +1007,7 @@ int main() {
         test_reconstruct();
         test_had128();
         test_linear();
+        test_gr_shapes();
         test_moe();
     } catch (const std::exception& e) {
         std::printf("FAIL: exception: %s\n", e.what());
