@@ -880,8 +880,9 @@ void test_moe() {
     }
 
     // 64-slot hot tiles must be bit-identical to the 16-slot cold path: the k order and the output
-    // transform are unchanged, only the tile grouping differs. T=63 stays entirely cold; T=64 has
-    // one full hot tile per expert and T=79/96/128 add cold remainders.
+    // transform are unchanged, only the tile grouping differs. Every token routes to the same eight
+    // experts here, so each of them has exactly T slots: T=63 stays cold, T=64 is one full hot tile
+    // per expert, and T=79/96/128 add cold remainders (79 -> +15, 128 -> 2 hot tiles).
     std::printf("hot vs cold prefill (bitwise):\n");
     for (int T : {8, 32, 63, 64, 79, 96, 128}) {
         const int slots = T * topk;
@@ -890,7 +891,7 @@ void test_moe() {
         std::vector<float> inj(static_cast<std::size_t>(T) * 4, 0.5f);
         std::vector<float> y_shared(static_cast<std::size_t>(T) * kHid, 0.25f);
         for (int t = 0; t < T; ++t)
-            for (int k = 0; k < topk; ++k) idx[t * topk + k] = (t + k) % kE;
+            for (int k = 0; k < topk; ++k) idx[t * topk + k] = k;
         std::vector<Bf16> x(static_cast<std::size_t>(T) * kHid);
         for (auto& v : x) v = float_to_bf16(u(rng));
         std::vector<float> X0(static_cast<std::size_t>(T) * 4 * kHid);
@@ -933,7 +934,7 @@ void test_moe() {
                     same_act ? "same" : "DIFF", same_y ? "same" : "DIFF",
                     same_x ? "same" : "DIFF");
         CHECK(hn_c == 0);
-        CHECK(hn_h == kE * (T / 64));
+        CHECK(hn_h == topk * (T / 64));
         CHECK(same_act);
         CHECK(same_y);
         CHECK(same_x);
