@@ -45,6 +45,23 @@ constexpr int kGemvColsPerBlock = kGemvWarps * 16;  // 64 output columns per blo
 constexpr int kPrefillWarps     = 8;                // one 16-column tile each -> 128 columns
 constexpr int kPrefillThreads   = kPrefillWarps * 32;
 
+// GEMV geometry. Each CTA owns one 16-column output tile per warp and one k slice, so the two
+// independent knobs are the column blocks (n / 64) and the number of k slices.
+//
+// The slice count has to satisfy three things at once: at least kGemvKneeCtas CTAs (the measured
+// DRAM saturation knee: 15 CTAs = 147 GB/s, 32 = 338, 60 = 565, >= 120 = 580), no more than 8 slices
+// unless the CTA count needs them, and at least kGemvMinKtPerSlice k tiles per warp. One kt is a
+// 16 x 16 tile (256 B at 8 bits); a slice shorter than 16 of them cannot amortise the prologue or the
+// fp32 partial plane it writes.
+//
+// The old rule ("clamp the slice count at 8") satisfied none of the last two for the two GR
+// projections: n = 256 / k = 8192 got 32 CTAs at 338 GB/s, and n = 8192 / k = 256 got five slices of
+// four 16-k-step quarters - the fifth wrote nothing, so out_had still summed its unwritten partial
+// plane.
+constexpr int kGemvTargetCtas    = 640;
+constexpr int kGemvKneeCtas      = 128;
+constexpr int kGemvMinKtPerSlice = 16;
+
 // ------------------------------------------------------------------------------- epilogue plumbing
 __device__ __forceinline__ void epi_store(const LinearEpilogueParams& ep, std::int32_t n,
                                           std::int32_t col, std::int32_t token, float v) {
@@ -214,6 +231,10 @@ __global__ void __launch_bounds__(32) out_had_kernel(const float* __restrict__ p
     const int chunk = static_cast<int>(blockIdx.x) * 128;
 
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // Same slice order as before (the partials are summed s = 0 .. slices-1 in order, which is what
+    // makes the k split reproducible); the unroll only lets four slice loads be in flight at once so
+    // a 32-slice reduce (GR down) does not become a chain of dependent 200-cycle L2 round trips.
+#pragma unroll 4
     for (int s = 0; s < slices; ++s) {
         const float* p =
             part + (static_cast<std::size_t>(s) * tokens + row) * n + chunk + lane * 4;
@@ -515,10 +536,24 @@ __global__ __launch_bounds__(256) void reconstruct_block_kernel(
 }
 
 // ---------------------------------------------------------------------------------- host helpers
-int gemv_slices(std::int32_t n) {
+// k tiles per CTA slice: the intersection of "enough CTAs to clear the DRAM knee" and "at least
+// kGemvMinKtPerSlice tiles per warp". gemv_slices() derives the slice count from this rather than
+// the other way round, so ceil(kt / per) slices always cover kt and no slice is ever empty (an empty
+// slice would leave its fp32 plane unwritten and out_had would add stale workspace memory to the
+// output).
+int gemv_kt_per_slice(std::int32_t n, std::int32_t k) {
     const int blocks = std::max(1, n / kGemvColsPerBlock);
-    const int want   = (640 + blocks - 1) / blocks;
-    return std::min(8, std::max(1, want));
+    const int kt     = k >> 4;
+    const int knee   = (kGemvKneeCtas + blocks - 1) / blocks;
+    const int want =
+        std::max(knee, std::min(8, (kGemvTargetCtas + blocks - 1) / blocks));
+    return std::max(1, std::min(kt, std::max(kGemvMinKtPerSlice, (kt + want - 1) / want)));
+}
+
+int gemv_slices(std::int32_t n, std::int32_t k) {
+    const int per = gemv_kt_per_slice(n, k);
+    const int kt  = k >> 4;
+    return std::max(1, (kt + per - 1) / per);
 }
 
 void check_weight(const Exl3Weight& w, const char* what) {
@@ -563,8 +598,15 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
         return v == nullptr || std::atoi(v) != 0;
     }();
     const bool ws = tokens >= ws_min && w.n >= ws_n_min;
+    const bool wmma =
+        !ws && (tokens >= wmma_min || (head_wmma && w.n >= 100000 && tokens >= 2));
+    // Row padding is a prefill requirement only. The GEMV path (T <= 8) reads rows [0, tokens) and
+    // nothing else, so it pads to `tokens`: the T <= 8 rot_rows used to launch 16 rows of which 15
+    // only wrote zeros - 1024 single-warp CTAs and 240 KB of dead stores per GR down call at
+    // k = 8192.
     const std::int32_t rows_pad =
-        static_cast<std::int32_t>(round_up(tokens, ws ? 128 : 16));
+        ws ? static_cast<std::int32_t>(round_up(tokens, 128))
+           : (wmma ? static_cast<std::int32_t>(round_up(tokens, 16)) : tokens);
     auto* xr   = static_cast<std::uint16_t*>(workspace);
     auto* part = reinterpret_cast<float*>(xr + static_cast<std::size_t>(rows_pad) * w.k);
 
@@ -599,7 +641,7 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
         }
         return;
     }
-    if (tokens >= wmma_min || (head_wmma && w.n >= 100000 && tokens >= 2)) {
+    if (wmma) {
         const dim3 grid(static_cast<unsigned>(w.n / 128),
                         static_cast<unsigned>(rows_pad / 16));
         gemm_prefill_kernel<bits><<<grid, kPrefillThreads, 0, stream>>>(xr, w.trellis, w.svh, w.k,
@@ -607,9 +649,8 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
         return;
     }
 
-    const int slices = gemv_slices(w.n);
-    const int kt     = w.k >> 4;
-    const int per    = (kt + slices - 1) / slices;
+    const int per    = gemv_kt_per_slice(w.n, w.k);
+    const int slices = gemv_slices(w.n, w.k);
     const dim3 grid(static_cast<unsigned>((w.n + kGemvColsPerBlock - 1) / kGemvColsPerBlock),
                     static_cast<unsigned>(slices));
 #define QWR_EXL3_GEMV(Tok)                                                                    \
@@ -738,7 +779,7 @@ std::size_t exl3_linear_workspace_bytes(const Exl3Weight& w, std::int32_t max_to
     std::size_t bytes = static_cast<std::size_t>(rows_pad) * w.k * sizeof(std::uint16_t);
     bytes             = (bytes + 255) & ~static_cast<std::size_t>(255);
     if (max_tokens <= 8) {
-        bytes += static_cast<std::size_t>(gemv_slices(w.n)) * max_tokens * w.n * sizeof(float);
+        bytes += static_cast<std::size_t>(gemv_slices(w.n, w.k)) * max_tokens * w.n * sizeof(float);
     }
     return bytes;
 }
