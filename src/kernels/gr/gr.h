@@ -30,6 +30,7 @@
 // Every kernel here is HIP-graph capturable: no allocation, no synchronization, no host callback.
 
 #include <hip/hip_bfloat16.h>
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -73,6 +74,34 @@ void gr_gate_f32(const float* w, const hip_bfloat16* x, std::int32_t tokens, flo
 // `inject_raw` may be null for the 256-row final mixer.
 void gr_split_exl3(const float* down_raw, const float* inject_raw, std::int32_t tokens, float* lo,
                    float* inj, hipStream_t stream, hip_bfloat16* lo_bf16 = nullptr);
+
+// ------------------------------------------------------------- fused EXL3 GR read (decode, T <= 8)
+// These three kernels fold the GR-only work around the two EXL3 GEMVs. Each fused kernel performs
+// exactly the arithmetic of the launch pair(s) it replaces, in the same order and with the same
+// intermediates, so the GR read is bit-identical to the unfused sequence.
+//
+// (1) gr_norm_rot_exl3 = gr_norm + the rot_rows stage of exl3_linear(down):
+//     Xn / Xn_bf16 as gr_norm, plus xr[t][k] = f16(H128(bf16(Xn[t]) * down_suh)) for k = 8192.
+//     The rotate consumes the BF16-rounded values (rot_rows reads a BF16 input), not the F32 Xn.
+void gr_norm_rot_exl3(const float* X, std::int32_t tokens, const float* hc_norm, float* Xn,
+                      hip_bfloat16* Xn_bf16, const __half* down_suh, std::uint16_t* xr,
+                      hipStream_t stream);
+
+// (2) gr_split_exl3_rot = out_had(down) + gr_inject_bf16 + gr_split_exl3 + rot_rows(up):
+//     `part` is the [slices][T][256] F32 GEMV partials buffer, `svh` the down output sign vector.
+//     Writes lo (silu F32), lo_bf16, inj_raw (raw inject logits), inj (2*sigmoid) and the
+//     already-rotated 256-wide up input xr_up[t][256] = f16(H128(bf16(lo[t]) * up_suh)).
+void gr_split_exl3_rot(const float* part, std::int32_t slices, const __half* svh,
+                       const hip_bfloat16* inject, const hip_bfloat16* Xn_bf16,
+                       const __half* up_suh, std::int32_t tokens, float* lo,
+                       hip_bfloat16* lo_bf16, float* inj_raw, float* inj, std::uint16_t* xr_up,
+                       hipStream_t stream);
+
+// (3) gr_mix_exl3_up = out_had(up) + dflash_gr_mix + f32_to_bf16:
+//     `part` is the [slices][T][8192] F32 GEMV partials buffer, `svh` the up output sign vector.
+//     Writes the F32 gr_up staging row (kept for diagnostics) and mix[t][2048] as BF16.
+void gr_mix_exl3_up(const float* part, std::int32_t slices, const __half* svh, const float* Xn,
+                    std::int32_t tokens, float* gr_up, hip_bfloat16* mix, hipStream_t stream);
 
 // Upper bound on the token width the decode/verify kernels are launched with.
 inline constexpr std::int32_t kGrMaxTokens = 16;

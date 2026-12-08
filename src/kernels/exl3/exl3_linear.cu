@@ -576,6 +576,41 @@ void check_epilogue(LinearEpilogue kind, const char* what) {
     }
 }
 
+// --------------------------------------------------------------- staged GEMV / output transform
+// The two launches the T <= 8 dense path keeps after the caller owns the rotate and the epilogue.
+// Shared by launch_dense() and the public staged API so both use the same per-shape geometry.
+
+template <int bits>
+void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight& w, float* part,
+                 hipStream_t stream) {
+    const int per    = gemv_kt_per_slice(w.n, w.k);
+    const int slices = gemv_slices(w.n, w.k);
+    const dim3 grid(static_cast<unsigned>((w.n + kGemvColsPerBlock - 1) / kGemvColsPerBlock),
+                    static_cast<unsigned>(slices));
+#define QWR_EXL3_GEMV(Tok)                                                                    \
+    gemv_kernel<bits, Tok><<<grid, kGemvWarps * 32, 0, stream>>>(xr, w.trellis, part, w.k, w.n, \
+                                                                 tokens, per)
+    switch (tokens) {
+    case 1: QWR_EXL3_GEMV(1); break;
+    case 2: QWR_EXL3_GEMV(2); break;
+    case 3: QWR_EXL3_GEMV(3); break;
+    case 4: QWR_EXL3_GEMV(4); break;
+    case 5: QWR_EXL3_GEMV(5); break;
+    case 6: QWR_EXL3_GEMV(6); break;
+    // 7 rows uses the 8-row instantiation: the 7-row template spills (47 ms vs 7 ms at T=8 on
+    // lm_head) and the kernel already breaks at `t >= tokens`.
+    case 7: QWR_EXL3_GEMV(8); break;
+    default: QWR_EXL3_GEMV(8); break;
+    }
+#undef QWR_EXL3_GEMV
+}
+
+void launch_out_had(const float* part, std::int32_t tokens, const Exl3Weight& w,
+                    std::int32_t slices, const LinearEpilogueParams& ep, hipStream_t stream) {
+    const dim3 ogrid(static_cast<unsigned>(w.n / 128), static_cast<unsigned>(tokens));
+    out_had_kernel<<<ogrid, 32, 0, stream>>>(part, w.svh, w.n, tokens, slices, ep);
+}
+
 template <int bits>
 void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
                   const LinearEpilogueParams& ep, void* workspace, hipStream_t stream) {
@@ -649,29 +684,9 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
         return;
     }
 
-    const int per    = gemv_kt_per_slice(w.n, w.k);
     const int slices = gemv_slices(w.n, w.k);
-    const dim3 grid(static_cast<unsigned>((w.n + kGemvColsPerBlock - 1) / kGemvColsPerBlock),
-                    static_cast<unsigned>(slices));
-#define QWR_EXL3_GEMV(Tok)                                                                    \
-    gemv_kernel<bits, Tok><<<grid, kGemvWarps * 32, 0, stream>>>(xr, w.trellis, part, w.k, w.n, \
-                                                                 tokens, per)
-    switch (tokens) {
-    case 1: QWR_EXL3_GEMV(1); break;
-    case 2: QWR_EXL3_GEMV(2); break;
-    case 3: QWR_EXL3_GEMV(3); break;
-    case 4: QWR_EXL3_GEMV(4); break;
-    case 5: QWR_EXL3_GEMV(5); break;
-    case 6: QWR_EXL3_GEMV(6); break;
-    // 7 rows uses the 8-row instantiation: the 7-row template spills (47 ms vs 7 ms at T=8 on
-    // lm_head) and the kernel already breaks at `t >= tokens`.
-    case 7: QWR_EXL3_GEMV(8); break;
-    default: QWR_EXL3_GEMV(8); break;
-    }
-#undef QWR_EXL3_GEMV
-
-    const dim3 ogrid(static_cast<unsigned>(w.n / 128), static_cast<unsigned>(tokens));
-    out_had_kernel<<<ogrid, 32, 0, stream>>>(part, w.svh, w.n, tokens, slices, ep);
+    launch_gemv<bits>(xr, tokens, w, part, stream);
+    launch_out_had(part, tokens, w, slices, ep, stream);
 }
 
 template <int bits>
@@ -831,6 +846,66 @@ void exl3_linear(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
     default: launch_dense<8>(x, tokens, w, ep, workspace, stream); break;
     }
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("exl3_linear: launch failed");
+}
+
+namespace {
+
+void check_staged(const Exl3Weight& w, std::int32_t tokens, const char* what) {
+    if (tokens <= 0 || tokens > 8) {
+        throw std::invalid_argument(std::string(what) + ": tokens must be in [1, 8]");
+    }
+    check_weight(w, what);
+}
+
+}  // namespace
+
+std::size_t exl3_dense_xr_bytes(const Exl3Weight& w, std::int32_t tokens) {
+    check_staged(w, tokens, "exl3_dense_xr_bytes");
+    // GEMV path: rows_pad == tokens (only rows [0, tokens) are read; the prefill paths keep their
+    // own 16/128-row padding inside launch_dense).
+    return static_cast<std::size_t>(tokens) * w.k * sizeof(std::uint16_t);
+}
+
+std::size_t exl3_dense_part_bytes(const Exl3Weight& w, std::int32_t tokens) {
+    check_staged(w, tokens, "exl3_dense_part_bytes");
+    return static_cast<std::size_t>(gemv_slices(w.n, w.k)) * tokens * w.n * sizeof(float);
+}
+
+std::int32_t exl3_dense_slices(const Exl3Weight& w) {
+    check_weight(w, "exl3_dense_slices");
+    return gemv_slices(w.n, w.k);
+}
+
+void exl3_dense_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight& w,
+                     float* part, hipStream_t stream) {
+    check_staged(w, tokens, "exl3_dense_gemv");
+    if (xr == nullptr || part == nullptr) {
+        throw std::invalid_argument("exl3_dense_gemv: null buffer");
+    }
+    switch (w.k_bits) {
+    case 1: launch_gemv<1>(xr, tokens, w, part, stream); break;
+    case 2: launch_gemv<2>(xr, tokens, w, part, stream); break;
+    case 3: launch_gemv<3>(xr, tokens, w, part, stream); break;
+    case 4: launch_gemv<4>(xr, tokens, w, part, stream); break;
+    case 5: launch_gemv<5>(xr, tokens, w, part, stream); break;
+    case 6: launch_gemv<6>(xr, tokens, w, part, stream); break;
+    case 7: launch_gemv<7>(xr, tokens, w, part, stream); break;
+    default: launch_gemv<8>(xr, tokens, w, part, stream); break;
+    }
+    if (hipGetLastError() != hipSuccess) throw std::runtime_error("exl3_dense_gemv: launch failed");
+}
+
+void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight& w,
+                        const LinearEpilogueParams& ep, hipStream_t stream) {
+    check_staged(w, tokens, "exl3_dense_out_had");
+    check_epilogue(ep.kind, "exl3_dense_out_had");
+    if (part == nullptr || ep.out == nullptr) {
+        throw std::invalid_argument("exl3_dense_out_had: null buffer");
+    }
+    launch_out_had(part, tokens, w, gemv_slices(w.n, w.k), ep, stream);
+    if (hipGetLastError() != hipSuccess) {
+        throw std::runtime_error("exl3_dense_out_had: launch failed");
+    }
 }
 
 }  // namespace qwr::kernels

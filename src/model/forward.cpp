@@ -254,49 +254,81 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
                            hipStream_t s) {
     Workspace& ws = *ctx_.ws;
     static const bool prof = std::getenv("QWR_GR_PROFILE") != nullptr;
-    static hipEvent_t ev[9] = {};
+    static hipEvent_t ev[6] = {};
     if (prof && ev[0] == nullptr) {
         for (auto& e : ev) (void)hipEventCreate(&e);
     }
     auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
-    mark(0);
-    k::gr_norm(X, T, w.hc_norm.data, ws.Xn, s, ws.Xn_bf16);
-    mark(1);
-    mark(2);
-    exl3_linear(w.down, ws.Xn_bf16, T, k::linear_store_f32(ws.exl3_lo), s);
-    mark(3);
-    k::gr_inject_bf16(reinterpret_cast<const Bf16*>(w.inject.data), ws.Xn_bf16, T,
-                      ws.exl3_inject, s);
-    mark(4);
     const std::int32_t row = T - 1;
+
+    if (T > 8) {
+        // Prefill / long verify: exl3_linear owns the WMMA path, so keep the unfused GR sequence.
+        mark(0);
+        k::gr_norm(X, T, w.hc_norm.data, ws.Xn, s, ws.Xn_bf16);
+        exl3_linear(w.down, ws.Xn_bf16, T, k::linear_store_f32(ws.exl3_lo), s);
+        k::gr_inject_bf16(reinterpret_cast<const Bf16*>(w.inject.data), ws.Xn_bf16, T,
+                          ws.exl3_inject, s);
+        k::gr_split_exl3(ws.exl3_lo, ws.exl3_inject, T, ws.exl3_lo, ws.inj, s, ws.exl3_lo_bf16);
+        exl3_linear(w.up, ws.exl3_lo_bf16, T, k::linear_store_f32(ws.gr_up), s);
+        k::dflash_gr_mix(ws.gr_up, T, ws.Xn, ws.mix, dims::kHidden, s);
+        k::dflash_f32_to_bf16(ws.mix, mix_out, T * dims::kHidden, s);
+        mark(1);
+        return;
+    }
+
+    // Decode / verify (T <= 8): five launches. The GR-only stages are fused around the two EXL3
+    // GEMVs, which keep their launch geometry (same slices, same kernels): each fused kernel runs
+    // exactly the arithmetic of the launches it replaces, so the result is bit-identical.
+    //   1 gr_norm + rot_rows(down)        2 down GEMV
+    //   3 out_had(down) + inject + split + rot_rows(up)
+    //   4 up GEMV                         5 out_had(up) + GrMix + F32->BF16
+    const std::size_t xr_down_b   = k::exl3_dense_xr_bytes(exl3_view(w.down), T);
+    const std::size_t part_down_b = k::exl3_dense_part_bytes(exl3_view(w.down), T);
+    const std::size_t xr_up_off   = xr_down_b + part_down_b;
+    const std::size_t xr_up_b     = k::exl3_dense_xr_bytes(exl3_view(w.up), T);
+    const std::size_t part_up_off = xr_up_off + xr_up_b;
+    const std::size_t need        = part_up_off + k::exl3_dense_part_bytes(exl3_view(w.up), T);
+    if (need > ws.linear_ws_bytes) throw std::runtime_error("exl3_gr_read: workspace too small");
+    auto* base      = static_cast<std::uint8_t*>(ws.linear_ws);
+    auto* xr_down   = reinterpret_cast<std::uint16_t*>(base);
+    auto* part_down = reinterpret_cast<float*>(base + xr_down_b);
+    auto* xr_up     = reinterpret_cast<std::uint16_t*>(base + xr_up_off);
+    auto* part_up   = reinterpret_cast<float*>(base + part_up_off);
+    const std::int32_t slices_down = k::exl3_dense_slices(exl3_view(w.down));
+    const std::int32_t slices_up   = k::exl3_dense_slices(exl3_view(w.up));
+    const auto kw_down             = exl3_view(w.down);
+    const auto kw_up               = exl3_view(w.up);
+
+    mark(0);
+    k::gr_norm_rot_exl3(X, T, w.hc_norm.data, ws.Xn, ws.Xn_bf16, kw_down.suh, xr_down, s);
+    mark(1);
+    k::exl3_dense_gemv(xr_down, T, kw_down, part_down, s);
+    mark(2);
+    k::gr_split_exl3_rot(part_down, slices_down, kw_down.svh,
+                         reinterpret_cast<const Bf16*>(w.inject.data), ws.Xn_bf16, kw_up.suh, T,
+                         ws.exl3_lo, ws.exl3_lo_bf16, ws.exl3_inject, ws.inj, xr_up, s);
+    mark(3);
+    k::exl3_dense_gemv(xr_up, T, kw_up, part_up, s);
+    mark(4);
+    k::gr_mix_exl3_up(part_up, slices_up, kw_up.svh, ws.Xn, T, ws.gr_up, mix_out, s);
+    mark(5);
+    if (prof && T > 0) {
+        (void)hipStreamSynchronize(s);
+        float t[5];
+        for (int i = 0; i < 5; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+        std::printf("[gr] T=%d normrot=%.2f down=%.2f split=%.2f up=%.2f mix=%.2f ms\n", T, t[0],
+                    t[1], t[2], t[3], t[4]);
+    }
     debug_rms("exl3.XnN", ws.Xn + std::size_t(row) * dims::kStreamHidden, dims::kStreamHidden,
               false, s);
-    debug_rms("exl3.downN", ws.exl3_lo + std::size_t(row) * dims::kGrLowRank, dims::kGrLowRank,
+    debug_rms("exl3.loN", ws.exl3_lo + std::size_t(row) * dims::kGrLowRank, dims::kGrLowRank,
               false, s);
     debug_rms("exl3.injrawN", ws.exl3_inject + std::size_t(row) * dims::kStreams, dims::kStreams,
-              false, s);
-    k::gr_split_exl3(ws.exl3_lo, ws.exl3_inject, T, ws.exl3_lo, ws.inj, s, ws.exl3_lo_bf16);
-    mark(5);
-    mark(6);
-    exl3_linear(w.up, ws.exl3_lo_bf16, T, k::linear_store_f32(ws.gr_up), s);
-    mark(7);
-    k::dflash_gr_mix(ws.gr_up, T, ws.Xn, ws.mix, dims::kHidden, s);
-    k::dflash_f32_to_bf16(ws.mix, mix_out, T * dims::kHidden, s);
-    mark(8);
-    if (prof && T > 8) {
-        (void)hipStreamSynchronize(s);
-        float t[8];
-        for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
-        std::printf("[gr] T=%d norm=%.2f bf16=%.2f down=%.2f inject=%.2f split=%.2f lo=%.2f up=%.2f "
-                    "mix=%.2f ms\n",
-                    T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
-    }
-    debug_rms("exl3.loN", ws.exl3_lo + std::size_t(row) * dims::kGrLowRank, dims::kGrLowRank,
               false, s);
     debug_rms("exl3.injN", ws.inj + std::size_t(row) * dims::kStreams, dims::kStreams, false, s);
     debug_rms("exl3.upN", ws.gr_up + std::size_t(row) * dims::kStreamHidden, dims::kStreamHidden,
               false, s);
-    debug_rms("exl3.mixN", ws.mix + std::size_t(row) * dims::kHidden, dims::kHidden, false, s);
+    debug_rms("exl3.mixN", mix_out + std::size_t(row) * dims::kHidden, dims::kHidden, true, s);
 }
 
 void Forward::ple(const StepIo& io, hipStream_t s) {
