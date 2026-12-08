@@ -529,7 +529,7 @@ __global__ __launch_bounds__(kThreads) void up_prefill_kernel(
 
 template <int bits>
 __global__ __launch_bounds__(kThreads) void down_prefill_kernel(
-    const std::uint16_t* __restrict__ act, const Exl3Experts ex, const int4* __restrict__ tiles,
+    const std::uint16_t* __restrict__ xr_rot, const Exl3Experts ex, const int4* __restrict__ tiles,
     const std::int32_t* __restrict__ tiles_n, const std::int32_t* __restrict__ slot_list,
     float* __restrict__ yrot) {
     if (static_cast<int>(blockIdx.y) >= *tiles_n) return;
@@ -549,32 +549,19 @@ __global__ __launch_bounds__(kThreads) void down_prefill_kernel(
     const int kblocks     = k / 128;
 
     const std::uint16_t* td = ex.down.trellis + static_cast<std::size_t>(e) * ex.down_trellis_stride;
-    const __half* su        = reinterpret_cast<const __half*>(
-                           ex.down.suh + static_cast<std::size_t>(e) * ex.down_suh_stride);
 
     wmma::FragmentC acc{};
     for (int kb = 0; kb < kblocks; ++kb) {
-        // Stage act (bf16) rows of this tile, then rotate them in place.
+        // The down input was rotated once per slot by the up epilogue; this is a plain stage.
         for (int i = static_cast<int>(threadIdx.x); i < 16 * 128; i += kThreads) {
             const int r = i >> 7;
             const int c = i & 127;
-            float v     = 0.0f;
+            __half v    = __float2half_rn(0.0f);
             if (r < cnt) {
                 const std::int32_t slot = slot_list[sb + r];
-                const Bf16* src = reinterpret_cast<const Bf16*>(act) +
-                                  static_cast<std::size_t>(slot) * k + kb * 128 + c;
-                v = bf16_to_float_d(*src) * __half2float(su[kb * 128 + c]);
+                v = exl3::h_from_bits(xr_rot[static_cast<std::size_t>(slot) * k + kb * 128 + c]);
             }
-            sA[r][c] = __float2half_rn(v);
-        }
-        __syncthreads();
-        for (int r = warp; r < 16; r += kWarps) {
-            float v[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] = __half2float(sA[r][lane * 4 + i]);
-            exl3::had128_wave_scaled(v, lane);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) sA[r][lane * 4 + i] = __float2half_rn(v[i]);
+            sA[r][c] = v;
         }
         __syncthreads();
 
@@ -783,7 +770,8 @@ void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& ex, cons
     require(ws.max_tokens >= T, "moe_prefill: workspace too small for T");
     check_experts(ex, "moe_prefill");
     require(x != nullptr && ws.idx != nullptr && ws.wts != nullptr && ws.act != nullptr &&
-                ws.xr != nullptr && ws.yrot != nullptr && ws.counts != nullptr &&
+                ws.xr != nullptr && ws.yrot != nullptr &&
+                ws.counts != nullptr &&
                 ws.fill != nullptr && ws.tiles != nullptr && ws.tiles_n != nullptr &&
                 ws.slot_list != nullptr && inj != nullptr && X != nullptr,
             "moe_prefill: null buffer");
@@ -828,10 +816,16 @@ void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& ex, cons
 #undef QWR_EXL3_PUP
     mark(3);
 
+    // Down reads H128(act * suh_down) for each slot; rotating once here replaces the H128 that
+    // every one of the 16 output-column blocks used to recompute.
+    const dim3 rd_grid(static_cast<unsigned>(kInt / 128),
+                       static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
+    rot_down_kernel<<<rd_grid, kThreads, 0, stream>>>(ws.act, ex, ws.idx, ws.xr, nslots);
+
     const dim3 dgrid(kDnTiles, static_cast<unsigned>(max_tiles));
 #define QWR_EXL3_PDN(B)                                                                        \
-    down_prefill_kernel<B><<<dgrid, kThreads, 0, stream>>>(ws.act, ex, ws.tiles, ws.tiles_n,    \
-                                                           ws.slot_list, ws.yrot)
+    down_prefill_kernel<B><<<dgrid, kThreads, 0, stream>>>(ws.xr, ex, ws.tiles,                  \
+                                                           ws.tiles_n, ws.slot_list, ws.yrot)
     switch (ex.down.k_bits) {
     case 1: QWR_EXL3_PDN(1); break;
     case 2: QWR_EXL3_PDN(2); break;
@@ -859,17 +853,19 @@ void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& ex, cons
             std::int32_t hc[kMoeExperts];
             (void)hipMemcpy(hc, ws.counts, sizeof(hc), hipMemcpyDeviceToHost);
             std::int32_t mx = 0, tiles = 0;
-            std::int32_t bucket[8] = {};
+            std::int32_t bucket[8] = {}, bsum[8] = {};
             for (int e = 0; e < kMoeExperts; ++e) {
                 mx = std::max(mx, hc[e]);
                 tiles += (hc[e] + kPreTile - 1) / kPreTile;
                 const int b = hc[e] == 0 ? 0 : hc[e] <= 8 ? 1 : hc[e] <= 16 ? 2 : hc[e] <= 24 ? 3
                               : hc[e] <= 32 ? 4 : hc[e] <= 48 ? 5 : hc[e] <= 64 ? 6 : 7;
                 bucket[b]++;
+                bsum[b] += hc[e];
             }
-            std::printf("[moe counts] max=%d tiles=%d hist=%d/%d/%d/%d/%d/%d/%d/%d\n", mx, tiles,
-                        bucket[0], bucket[1], bucket[2], bucket[3], bucket[4], bucket[5],
-                        bucket[6], bucket[7]);
+            std::printf("[moe counts] max=%d tiles=%d hist=%d/%d/%d/%d/%d/%d/%d/%d "
+                        "slots=%d/%d/%d/%d/%d/%d/%d/%d\n", mx, tiles, bucket[0], bucket[1],
+                        bucket[2], bucket[3], bucket[4], bucket[5], bucket[6], bucket[7], bsum[0],
+                        bsum[1], bsum[2], bsum[3], bsum[4], bsum[5], bsum[6], bsum[7]);
         }
     }
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("exl3_moe_prefill: launch failed");
