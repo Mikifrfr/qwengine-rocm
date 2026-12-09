@@ -395,6 +395,7 @@ const char* linear_epilogue_name(LinearEpilogue epilogue) {
     case LinearEpilogue::SharedScale: return "shared_scale";
     case LinearEpilogue::SiluQuarter: return "silu_quarter";
     case LinearEpilogue::GrMix: return "gr_mix";
+    case LinearEpilogue::TopKTiles: return "topk_tiles";
     }
     return "unknown";
 }

@@ -7,6 +7,7 @@
 #include <hip/hip_runtime.h>
 
 #include "core/model_dims.h"
+#include "kernels/exl3/exl3.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
 #include "qwr/types.h"
@@ -99,6 +100,14 @@ void step_greedy_verify_accept(const float* logits, std::int32_t T, std::int32_t
                                kernels::GdnStepControl* gdn_control,
                                const kernels::SamplingConfig* config, bool do_mtp_transition,
                                hipStream_t s);
+// Same accept/length/GDN commit, but the argmax comes from the lm_head's per-(row, 128-column)
+// top-2 keys instead of an FP32 logits matrix: the tail never materializes [T][vocab] logits.
+void step_greedy_verify_accept_chunks(const kernels::Exl3HeadChunk* chunks, std::int32_t T,
+                                      std::int32_t chunk_count, const StepInDev* in,
+                                      StepOutDev* out, StepScratch* scratch,
+                                      kernels::GdnStepControl* gdn_control,
+                                      const kernels::SamplingConfig* config,
+                                      bool do_mtp_transition, hipStream_t s);
 // Fused raw-greedy draft argmax + optional hidden copy + ar_advance, one workgroup.
 void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const std::int32_t* id_map,
                                const float* src_hidden, float* dst_hidden, StepOutDev* out,

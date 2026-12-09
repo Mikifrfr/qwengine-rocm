@@ -19,6 +19,7 @@
 
 namespace qwr::kernels {
 class DFlashWeights;
+struct Exl3HeadChunk;
 }
 
 namespace qwr::model {
@@ -81,6 +82,10 @@ public:
     // Mode-agnostic final mixer (GGUF or EXL3) used by StepRunner.
     void final_mixer_auto(const float* X, std::int32_t rows, Bf16* mix_out, hipStream_t s);
     void lm_head(const Bf16* mix, std::int32_t rows, float* logits, hipStream_t s);
+    // EXL3 raw-greedy verify tail: per-(row, 128-column) top-2 keys of the lm_head, no FP32
+    // logits matrix. Caller combines them (step_greedy_verify_accept_chunks) or ignores them.
+    void lm_head_argmax(const Bf16* mix, std::int32_t rows, kernels::Exl3HeadChunk* chunks,
+                        hipStream_t s);
     [[nodiscard]] bool is_exl3() const noexcept { return ctx_.exl3 != nullptr; }
 
     void dflash_context_materialize(std::int32_t T, const std::int32_t* pos0_dev,
@@ -112,6 +117,10 @@ private:
     [[nodiscard]] const EmbeddingTable& embedding_table() const;
     void exl3_linear(const Exl3Weight& w, const Bf16* x, std::int32_t rows,
                      const kernels::LinearEpilogueParams& ep, hipStream_t s);
+    // Draft-head fast path: the target EXL3 lm_head, emitting only the exact per-128-column top-16
+    // lists that dflash_topk16_merge() reduces. `tiles` is [rows][tiles_per_row][topk].
+    void lm_head_topk(const Bf16* mix, std::int32_t rows, unsigned long long* tiles,
+                      std::int32_t tiles_per_row, hipStream_t s);
     void exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t T, Bf16* mix_out,
                       hipStream_t s);
     void exl3_ple(const StepIo& io, hipStream_t s);

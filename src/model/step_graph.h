@@ -60,6 +60,7 @@ private:
     bool dflash_;
     bool logit_diagnostics_;
     bool raw_greedy_ = true;
+    bool head_fuse_  = true;  // QWR_HEAD_FUSE=0 disables the fused raw-greedy head/verify tail
     int32_t bg_fold_ctas_ = 128;
     DeviceBuffer dev_;
     MappedHostBuffer host_;

@@ -340,6 +340,7 @@ constexpr int kFastMaxRows = 8;
 constexpr int kFastBlocks  = 32;  // 32-value blocks staged per pass (1024 values per token)
 constexpr int kFastStride  = 9;   // ints per staged block: odd, so word j of block c is conflict free
 constexpr int kFastLdsInts = kFastMaxRows * kFastBlocks * kFastStride;
+static_assert(kFastBlocks <= 32, "df_pair_gemv processes one weight block per lane per pass");
 
 struct DfFastLds {
     int   q1[kFastLdsInts];
@@ -494,28 +495,39 @@ __device__ __forceinline__ void df_pair_gemv(const std::uint8_t* __restrict__ w,
     const int warp   = int(threadIdx.x) >> 5;
     const int row    = int(blockIdx.x) * kFastWarps + warp;
     const int chunks = k >> 5;
+    const bool live  = row < n;
     const std::uint8_t* wrow = w + std::size_t(row) * row_bytes;
 
 #pragma unroll
     for (int t = 0; t < kFastMaxRows; ++t) acc[t] = 0.0f;
 
+    // Decode the next weight chunk while the current one is dotted: each pass used to have exactly
+    // one 32-byte weight load in flight per lane, so the 128 dp4a of the previous pass could not
+    // hide its DRAM latency. The decode is pure loads (no LDS, no arithmetic reordering), so the
+    // dot result is bit-identical.
+    DfFastCodes q0{};
+    if (live && lane < chunks) q0 = df_decode_fast<QT>(wrow, lane);
+
     for (int c0 = 0; c0 < chunks; c0 += kFastBlocks) {
         const int nb = min(kFastBlocks, chunks - c0);
         __syncthreads();
+        DfFastCodes nq{};
+        if (live && c0 + kFastBlocks + lane < chunks) {
+            nq = df_decode_fast<QT>(wrow, c0 + kFastBlocks + lane);
+        }
         df_stage_pair<(QT == DFType::Q4_0) || (QT == DFType::Q4_K)>(x, k, rows, c0 * 32, nb, s);
         __syncthreads();
-        if (row >= n) continue;
-        for (int c = lane; c < nb; c += 32) {
-            const DfFastCodes wq = df_decode_fast<QT>(wrow, c0 + c);
+        if (live && lane < nb) {
 #pragma unroll
             for (int t = 0; t < kFastMaxRows; ++t) {
                 if (t < rows) {
-                    const int slot = (t * nb + c) * kFastStride;
-                    acc[t] += df_pair_chunk<QT>(wq, s.q1 + slot, s.q2 + slot, s.d[t * nb + c],
-                                                s.s[t * nb + c]);
+                    const int slot = (t * nb + lane) * kFastStride;
+                    acc[t] += df_pair_chunk<QT>(q0, s.q1 + slot, s.q2 + slot, s.d[t * nb + lane],
+                                                s.s[t * nb + lane]);
                 }
             }
         }
+        q0 = nq;
     }
 
 #pragma unroll
@@ -1216,17 +1228,17 @@ __global__ __launch_bounds__(256) void topk16_stage1_kernel(const float* __restr
 }
 
 __global__ __launch_bounds__(256) void topk16_stage2_kernel(
-    const unsigned long long* __restrict__ tile_ws, const std::int32_t* __restrict__ id_map,
-    const float* __restrict__ supp_logits, const std::int32_t* __restrict__ supp_ids,
-    const std::int32_t* __restrict__ supp_count_dev, float* __restrict__ out_vals,
-    std::int32_t* __restrict__ out_ids) {
+    const unsigned long long* __restrict__ tile_ws, std::int32_t num_tiles,
+    const std::int32_t* __restrict__ id_map, const float* __restrict__ supp_logits,
+    const std::int32_t* __restrict__ supp_ids, const std::int32_t* __restrict__ supp_count_dev,
+    float* __restrict__ out_vals, std::int32_t* __restrict__ out_ids) {
     const int row  = int(blockIdx.x);
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const unsigned long long* row_tiles =
-        tile_ws + std::int64_t(row) * kDflashTopkTiles * kDflashSelectorTopK;
+        tile_ws + std::int64_t(row) * num_tiles * kDflashSelectorTopK;
     unsigned long long top16 = 0ull;
-    for (int t = warp; t < kDflashTopkTiles; t += 8) {
+    for (int t = warp; t < num_tiles; t += 8) {
         const unsigned long long cand = (lane < 16) ? row_tiles[t * kDflashSelectorTopK + lane] : 0ull;
         top16 = warp_merge_top16(top16, cand, lane);
     }
@@ -1758,8 +1770,17 @@ void dflash_topk16(const float* logits, std::int32_t rows, std::int32_t vocab,
     topk16_stage1_kernel<<<dim3(kDflashTopkTiles, unsigned(rows)), 256, 0, stream>>>(logits, vocab,
                                                                                     tile_ws);
     QWR_HIP_CHECK(hipGetLastError());
-    topk16_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(tile_ws, id_map, supp_logits, supp_ids,
-                                                            supp_count_dev, out_vals, out_ids);
+    topk16_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(
+        tile_ws, kDflashTopkTiles, id_map, supp_logits, supp_ids, supp_count_dev, out_vals,
+        out_ids);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void dflash_topk16_merge(const unsigned long long* tile_ws, std::int32_t rows,
+                         std::int32_t num_tiles, float* out_vals, std::int32_t* out_ids,
+                         hipStream_t stream) {
+    if (rows <= 0 || num_tiles <= 0) return;
+    topk16_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(
+        tile_ws, num_tiles, nullptr, nullptr, nullptr, nullptr, out_vals, out_ids);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void dflash_score_supplement(const hip_bfloat16* x, std::int32_t rows, const DFMat& lm_head,

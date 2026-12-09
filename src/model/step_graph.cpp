@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -65,6 +66,19 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     in_mapped_    = static_cast<const StepInDev*>(host_.device_ptr());
     out_mapped_   = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.device_ptr()) +
                                                 align_up(sizeof(StepInDev)));
+    {
+        // QWR_TAIL_FUSE=0 is the single kill switch for the whole fused greedy tail (argmax head +
+        // chunk verify + fused draft head/top-k); the per-stage QWR_HEAD_FUSE=0 remains.
+        static const bool tail_fuse = [] {
+            const char* v = std::getenv("QWR_TAIL_FUSE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        static const bool head_fuse = [] {
+            const char* v = std::getenv("QWR_HEAD_FUSE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        head_fuse_ = tail_fuse && head_fuse;
+    }
     set_sampling(k::SamplingConfig{});
 }
 
@@ -154,8 +168,17 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     fwd.all_layers(io, s);
     const auto t1 = now();
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
+    // Raw-greedy DFlash verify at T = 2..8: the head writes one top-2 key per 128-column chunk and
+    // the verifier merges them, so the [T][vocab] FP32 logits matrix is never materialized. Every
+    // other mode (sampled, non-DFlash, T = 1, T > 8, logit diagnostics) keeps the logits path.
+    const bool head_fused = head_fuse_ && dflash_ && raw_greedy_ && !logit_diagnostics_ && T >= 2 &&
+                            T <= 8 && fwd.is_exl3() && ws.head_chunks != nullptr;
     fwd.final_mixer_auto(ws.X, T, ws.mix_bf16, s);
-    fwd.lm_head(ws.mix_bf16, T, ws.logits, s);
+    if (head_fused) {
+        fwd.lm_head_argmax(ws.mix_bf16, T, ws.head_chunks, s);
+    } else {
+        fwd.lm_head(ws.mix_bf16, T, ws.logits, s);
+    }
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
     const auto t2 = now();
     if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);
@@ -169,7 +192,11 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
             step_finish_single(in_dev_, out_dev_, s);
         }
     } else {
-        if (raw_greedy_) {
+        if (head_fused) {
+            step_greedy_verify_accept_chunks(ws.head_chunks, T, dims::kVocab / 128, in_dev_,
+                                             out_dev_, scratch_, st.gdn_control(), config_dev_,
+                                             false, s);
+        } else if (raw_greedy_) {
             step_greedy_verify_accept(ws.logits, T, dims::kVocab, in_dev_, out_dev_, scratch_,
                                       st.gdn_control(), config_dev_, false, s);
         } else {

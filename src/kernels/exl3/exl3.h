@@ -114,6 +114,30 @@ void exl3_reconstruct_f16(const Exl3Weight& w, std::uint16_t* out, std::int32_t 
 // Scratch for one exl3_linear() call over up to `max_tokens` rows.
 [[nodiscard]] std::size_t exl3_linear_workspace_bytes(const Exl3Weight& w, std::int32_t max_tokens);
 
+// --------------------------------------------------------------- greedy argmax head (T <= 8)
+// Per (row, 128-column chunk) top-2 of the projection output, packed as the greedy verifier key
+// (value, lower-id-wins; see common/top2.cuh). Merging the chunks with that key order reproduces
+// the exact argmax and runner-up (and therefore the margin) of the full FP32 logits row, so the
+// lm_head does not need to materialize [tokens][n] FP32 logits for a raw-greedy verify step.
+struct alignas(16) Exl3HeadChunk {
+    unsigned long long best   = 0;  // top-1 key
+    unsigned long long second = 0;  // top-2 key (runner-up)
+};
+
+// Number of 128-column chunks per row (n / 128).
+[[nodiscard]] std::size_t exl3_head_chunk_count(const Exl3Weight& w);
+
+// Workspace for exl3_dense_argmax over up to `tokens` (<= 8) rows.
+[[nodiscard]] std::size_t exl3_dense_argmax_workspace_bytes(const Exl3Weight& w,
+                                                            std::int32_t tokens);
+
+// Same arithmetic as exl3_linear(x, tokens, w, StoreF32, ...) but the epilogue writes only one
+// Exl3HeadChunk per (row, 128-column chunk) instead of a [tokens][n] FP32 logits matrix.
+// `chunks` is row-major [tokens][exl3_head_chunk_count(w)].
+void exl3_dense_argmax(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
+                       Exl3HeadChunk* chunks, void* workspace, std::size_t workspace_bytes,
+                       hipStream_t stream);
+
 // out = epilogue(x [tokens][k] . W^T) with W = diag(suh) H W_hat H diag(svh).
 // Supported epilogues: StoreBf16, StoreF32, GrWrite (see linear/linear.h).
 void exl3_linear(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
