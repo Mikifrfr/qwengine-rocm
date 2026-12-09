@@ -109,7 +109,9 @@ __global__ void __launch_bounds__(kPreWarps * 32) moe_prefill_topk_kernel(
         for (int k = 0; k < kMoeTopK; ++k) {
             idx[static_cast<std::size_t>(t) * kMoeTopK + k] = sel_e[k];
             wts[static_cast<std::size_t>(t) * kMoeTopK + k] = sel_w[k] * inv_w;
-            atomicAdd(counts + sel_e[k], 1);
+            // Decode does not consume the prefill work-list counts; nullptr skips both the
+            // atomic (whose order does not affect idx/wts) and the caller's 256-entry memset.
+            if (counts != nullptr) atomicAdd(counts + sel_e[k], 1);
         }
         float gate = 1.0f;
         if (shared_logits != nullptr) {
@@ -423,6 +425,24 @@ void moe_route_prefill(const float* router_logits, std::int32_t router_ld,
         router_logits, router_ld, shared_logits, T, idx, wts, counts, sh_gate);
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("moe_route_prefill: launch failed");
+    }
+}
+
+void moe_route_topk(const float* router_logits, std::int32_t router_ld,
+                    const float* shared_logits, std::int32_t T, std::int32_t* idx, float* wts,
+                    float* sh_gate, hipStream_t stream) {
+    if (T <= 0) return;
+    require(T <= 512, "moe_route_topk: T must be <= 512");
+    require(router_logits != nullptr && idx != nullptr && wts != nullptr && sh_gate != nullptr,
+            "moe_route_topk: null pointer");
+    require(router_ld >= kMoeExperts, "moe_route_topk: router_ld < 256");
+    // Same top-k kernel as the prefill route, minus the per-layer counts memset and the unused
+    // atomicAdd: idx/wts/sh_gate are bit-identical to moe_route_prefill for the same logits.
+    const int tw = (T + kPreWarps - 1) / kPreWarps;
+    moe_prefill_topk_kernel<<<tw, kPreWarps * 32, 0, stream>>>(
+        router_logits, router_ld, shared_logits, T, idx, wts, nullptr, sh_gate);
+    if (hipGetLastError() != hipSuccess) {
+        throw std::runtime_error("moe_route_topk: launch failed");
     }
 }
 

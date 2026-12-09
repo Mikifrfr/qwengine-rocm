@@ -98,6 +98,54 @@ __device__ __forceinline__ u32 tile_state_at(const u32* __restrict__ tile, std::
     return u32(z >> (48 - o)) & 0xffffu;
 }
 
+// The four uint32 words a lane's eight states read out of a tile. Split out of lane_states so a
+// caller can issue the next tile's loads early (the words are the only global traffic of a decode
+// step; the state extraction itself is register ALU).
+template <int bits>
+__device__ __forceinline__ void lane_words(const u32* __restrict__ tile, std::int32_t lane,
+                                           u32 (&w)[4]) {
+    constexpr std::int32_t kWords = 8 * bits;
+    const std::int32_t at  = lane * 8 * bits + bits - 16;  // first bit of state j = 7
+    const std::int32_t i0  = at >> 5;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        std::int32_t i = i0 + j;
+        if (i < 0) i += kWords;
+        else if (i >= kWords) i -= kWords;
+        w[j] = tile[i];
+    }
+}
+
+// The 8 states of one lane from words already fetched by lane_words.
+template <int bits>
+__device__ __forceinline__ void lane_states_words(const u32 (&w)[4], std::int32_t lane,
+                                                  u32 (&s)[8]) {
+    const std::int32_t at = lane * 8 * bits + bits - 16;
+    const std::int32_t o0 = at & 31;
+    const u64 p01 = ((u64)w[0] << 32) | (u64)w[1];
+    const u64 p12 = ((u64)w[1] << 32) | (u64)w[2];
+    const u64 p23 = ((u64)w[2] << 32) | (u64)w[3];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const std::int32_t q    = o0 + j * bits;  // element j of the lane is step 8*lane + j
+        const std::int32_t base = q >> 5;
+        const std::int32_t o    = q & 31;
+        const u64 z             = base == 0 ? p01 : (base == 1 ? p12 : p23);
+        s[j]                    = u32(z >> (48 - o)) & 0xffffu;
+    }
+}
+
+template <int bits>
+__device__ __forceinline__ void lane_frags_from_words(const u32 (&w)[4], std::int32_t lane,
+                                                      __half2 (&f)[4]) {
+    u32 s[8];
+    lane_states_words<bits>(w, lane, s);
+    f[0] = mcg_2(s[0], s[1]);
+    f[1] = mcg_2(s[2], s[3]);
+    f[2] = mcg_2(s[4], s[5]);
+    f[3] = mcg_2(s[6], s[7]);
+}
+
 // The 8 states of one lane: they span at most 7*bits + 16 bits, so four consecutive words cover
 // every window.
 template <int bits>
