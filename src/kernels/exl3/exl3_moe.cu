@@ -12,10 +12,10 @@
 //   down    down GEMV, in-block output transform -> yrot
 //   comb    sum_k w_k * yrot + shared expert + 4-stream GR write
 //
-// At T == 1 (single-stream decode) up/down run as a split-K pair instead: `up_decode_kernel` /
-// `down_decode_kernel` cover one k slice per block and write fp32 partial sums, and
-// `up_reduce_kernel` / `down_reduce_kernel` add the slices in a fixed order before the H128
-// output transform. That replaces 32 / 128 latency-bound blocks with 256 / 512 of them.
+// Decode can run up/down as a split-K pair: `up_decode_kernel` / `down_decode_kernel` cover one k
+// slice per block and write fp32 partial sums, and `up_reduce_kernel` / `down_reduce_kernel` add
+// the slices in a fixed order before the H128 output transform. This covers M = 1..8 (verify
+// widths); at M == 1 it replaces 32 / 128 latency-bound blocks with 256 / 512 of them.
 //
 // Prefill replaces up/down with 16-slot expert-grouped WMMA tiles and reuses the same combine.
 #include "kernels/exl3/exl3.h"
@@ -54,13 +54,24 @@ constexpr int kThreads = kWarps * 32;
 constexpr int kUpTiles = kInt / 128;  // 4
 constexpr int kDnTiles = kHid / 128;  // 16
 
-// T == 1 decode: the k reduction of one (expert, 128-column tile) block is split into independent
+// Decode split-K: the k reduction of one (expert, 128-column tile) block is split into independent
 // CTAs so the two kernels fill the 60 CUs instead of leaving 32 / 128 blocks of latency-bound
 // work behind. The slices write fp32 partial sums (no atomics: the reduction kernel adds them in
 // fixed slice order) which are summed before the H128 output transform.
-constexpr int kDecSlots  = kTopK;  // the T == 1 step has exactly top-k slots
-constexpr int kUpSlices  = 8;      // gate/up k = 2048 -> 256 k, 16 k steps per CTA
-constexpr int kDnSlices  = 4;      // down   k = 512  -> 128 k, 8 k steps per CTA
+//
+// The partial layout is slot-addressed for every decode width: [slice][slot][col] (gate/up add a
+// leading projection plane). up_part is [2][kUpSlicesMax][kPartSlots][inter] and down_part is
+// [kDnSlicesMax][kPartSlots][hidden], fp32. Slot s = t * top_k + k, so kPartTokens = 8 covers the
+// widest verify step whose split-K path is enabled (M <= 8); the plane strides below stay
+// compile-time even though the live slice count is a runtime knob.
+constexpr int kPartTokens  = 8;                 // widest split-K verify step
+constexpr int kPartSlots   = kPartTokens * kTopK;  // 64 routed slots in the partial layout
+constexpr int kUpSlices    = 8;  // T == 1 default: gate/up k = 2048 -> 256 k, 16 k steps per CTA
+constexpr int kDnSlices    = 4;  // T == 1 default: down k = 512 -> 128 k, 8 k steps per CTA
+constexpr int kUpSlicesMax = 8;  // compile-time partial-buffer plane bound (env knob <= this)
+constexpr int kDnSlicesMax = 8;  // compile-time partial-buffer plane bound (env knob <= this)
+constexpr int kTkUpSlices  = 4;  // M in 2..8 default: split the 128 k steps four ways
+constexpr int kTkDnSlices  = 2;  // M in 2..8 default: split the 32 k steps two ways
 
 // ---------------------------------------------------------------------------------- shared pieces
 // H128 of one 128-chunk of a bf16 row, pre-scaled by an fp16 vector -> fp16 destination.
@@ -200,16 +211,18 @@ __global__ void __launch_bounds__(256) rot_down_kernel(const std::uint16_t* __re
 // from 16 KB to 1 KB, which is what lifts the occupancy of the latency-bound k loop.
 //
 // `Partial` selects the split-K form: the block owns one k slice of the reduction (blockIdx.z) and
-// writes its fp32 partial sums to `part`; up_reduce_kernel adds the slices in order and runs the
-// H128 / svh / SwiGLU epilogue. The k reduction is linear, so summing partials before the in-block
-// transform is the same quantity as the fused form (fp32 summation regroup only).
+// writes its fp32 partial sums to `part` for every masked slot of the expert; up_reduce_kernel adds
+// the slices in order and runs the H128 / svh / SwiGLU epilogue. The k reduction is linear, so
+// summing partials before the in-block transform is the same quantity as the fused form (fp32
+// summation regroup only).
 template <int bits, int Tokens, bool Partial>
 __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
     const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act,
     float* __restrict__ part, std::int32_t kt_per_slice) {
-    static_assert(!Partial || Tokens == 1, "up_decode: the split-K form is the T == 1 form");
+    static_assert(!Partial || Tokens <= kPartTokens,
+                  "up_decode: the split-K form covers verify widths up to kPartTokens");
     if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
     __shared__ float sY[2][Tokens][128];
 
@@ -245,8 +258,8 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     const int kt_begin = Partial ? slice * kt_per_slice : 0;
     const int kt_end   = Partial ? std::min(kt_total, kt_begin + kt_per_slice) : kt_total;
     if (kt_begin >= kt_end) return;
-    // Tokens == 1: mask_slots yields at most one slot, so the per-slot loop is a static one.
-    const int ns = Partial ? 1 : cnt;
+    // Every masked slot of this expert is accumulated: one slot at M == 1, up to M * top_k at M > 1.
+    const int ns = cnt;
 
     const int ntile = (col0 >> 4) + warp;
     for (int kt = kt_begin; kt < kt_end; ++kt) {
@@ -285,22 +298,23 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
         acc_u[s][1] += __shfl_xor(acc_u[s][1], 2);
     }
     if constexpr (Partial) {
-        // part[proj][slice][slot][col]: gate in the first plane, up in the second.
+        // part[proj][slice][slot][col]: gate in the first plane, up in the second. The plane
+        // stride is the compile-time maximum so the layout does not move with the runtime knob.
         if (a != 0) return;
         const std::int32_t n    = ex.gate.n;
         const std::size_t slice_stride =
-            static_cast<std::size_t>(kUpSlices) * kDecSlots * static_cast<std::size_t>(n);
+            static_cast<std::size_t>(kPartSlots) * static_cast<std::size_t>(n);
+        const std::size_t plane_stride = static_cast<std::size_t>(kUpSlicesMax) * slice_stride;
         const int col = ntile * 16 + g;
-#pragma unroll
-        for (int s = 0; s < Tokens; ++s) {
+        for (int s = 0; s < cnt; ++s) {
             float* pg = part +
-                        (static_cast<std::size_t>(slice) * kDecSlots +
+                        (static_cast<std::size_t>(slice) * kPartSlots +
                          static_cast<std::size_t>(slots[s])) *
                             static_cast<std::size_t>(n) +
                         col;
             pg[0] = acc_g[s][0];
             pg[8] = acc_g[s][1];
-            pg += slice_stride;
+            pg += plane_stride;
             pg[0] = acc_u[s][0];
             pg[8] = acc_u[s][1];
         }
@@ -351,7 +365,8 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
     const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, float* __restrict__ yrot,
     float* __restrict__ part, std::int32_t kt_per_slice) {
-    static_assert(!Partial || Tokens == 1, "down_decode: the split-K form is the T == 1 form");
+    static_assert(!Partial || Tokens <= kPartTokens,
+                  "down_decode: the split-K form covers verify widths up to kPartTokens");
     if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
     __shared__ float sY[Tokens][128];
 
@@ -383,8 +398,8 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     const int kt_begin = Partial ? slice * kt_per_slice : 0;
     const int kt_end   = Partial ? std::min(kt_total, kt_begin + kt_per_slice) : kt_total;
     if (kt_begin >= kt_end) return;
-    // Tokens == 1: mask_slots yields at most one slot, so the per-slot loop is a static one.
-    const int ns = Partial ? 1 : cnt;
+    // Every masked slot of this expert is accumulated: one slot at M == 1, up to M * top_k at M > 1.
+    const int ns = cnt;
 
     const int ntile = (col0 >> 4) + warp;
     for (int kt = kt_begin; kt < kt_end; ++kt) {
@@ -413,13 +428,15 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
         // part[slice][slot][col]: one plane, the down projection only.
         if (a != 0) return;
         const std::int32_t n = ex.down.n;
-        float* pd            = part +
-                    (static_cast<std::size_t>(slice) * kDecSlots +
-                     static_cast<std::size_t>(slots[0])) *
-                        static_cast<std::size_t>(n) +
-                    ntile * 16 + g;
-        pd[0] = acc[0][0];
-        pd[8] = acc[0][1];
+        for (int s = 0; s < cnt; ++s) {
+            float* pd = part +
+                        (static_cast<std::size_t>(slice) * kPartSlots +
+                         static_cast<std::size_t>(slots[s])) *
+                            static_cast<std::size_t>(n) +
+                        ntile * 16 + g;
+            pd[0] = acc[s][0];
+            pd[8] = acc[s][1];
+        }
         return;
     }
     if (a == 0) {
@@ -447,27 +464,28 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
 // One wave per (slot, 128-column tile): add the k-slice partials in fixed slice order, then run
 // the same H128 / svh epilogue the fused kernel runs in-block. H128 is linear, so summing the
 // slices before the transform is the same quantity as the fused accumulation (fp32 regroup only)
-// and the fixed order keeps the result deterministic (no atomics).
-__global__ __launch_bounds__(32) void up_reduce_kernel(
-    const float* __restrict__ part, const Exl3Experts ex, const std::int32_t* __restrict__ uniq,
-    const std::uint64_t* __restrict__ uniq_mask, const std::int32_t* __restrict__ uniq_n,
-    std::uint16_t* __restrict__ act) {
-    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+// and the fixed order keeps the result deterministic (no atomics). Blocks are addressed by routed
+// slot (s = t * top_k + k), so one launch covers every slot of the verify step; the expert scale
+// vector comes from idx[slot]. This is identical to the old mask lookup at M == 1.
+__global__ __launch_bounds__(32) void up_reduce_kernel(const float* __restrict__ part,
+                                                       const Exl3Experts ex,
+                                                       const std::int32_t* __restrict__ idx,
+                                                       std::uint16_t* __restrict__ act,
+                                                       std::int32_t slices) {
     const int lane       = static_cast<int>(threadIdx.x);
     const int col0       = static_cast<int>(blockIdx.x) * 128;
-    const std::int32_t e = uniq[blockIdx.y];
-    std::int32_t slots[1];
-    if (mask_slots<1>(uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords, slots) == 0)
-        return;
+    const std::int32_t slot = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t e    = idx[slot];
 
     const std::int32_t n = ex.gate.n;
-    const std::size_t slice_stride = static_cast<std::size_t>(kDecSlots) * n;
-    const float* pg = part + static_cast<std::size_t>(slots[0]) * n + col0 + lane * 4;
-    const float* pu = pg + static_cast<std::size_t>(kUpSlices) * slice_stride;
+    const std::size_t slice_stride =
+        static_cast<std::size_t>(kPartSlots) * static_cast<std::size_t>(n);
+    const float* pg = part + static_cast<std::size_t>(slot) * n + col0 + lane * 4;
+    const float* pu = pg + static_cast<std::size_t>(kUpSlicesMax) * slice_stride;
     float vg[4], vu[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) vg[i] = vu[i] = 0.0f;
-    for (int s = 0; s < kUpSlices; ++s) {
+    for (int s = 0; s < slices; ++s) {
         const float* g = pg + static_cast<std::size_t>(s) * slice_stride;
         const float* u = pu + static_cast<std::size_t>(s) * slice_stride;
 #pragma unroll
@@ -481,7 +499,7 @@ __global__ __launch_bounds__(32) void up_reduce_kernel(
 
     const __half* svg = ex.gate.svh + static_cast<std::size_t>(e) * ex.gate_svh_stride + col0;
     const __half* svu = ex.up.svh + static_cast<std::size_t>(e) * ex.up_svh_stride + col0;
-    std::uint16_t* row = act + static_cast<std::size_t>(slots[0]) * n + col0;
+    std::uint16_t* row = act + static_cast<std::size_t>(slot) * n + col0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int c    = lane * 4 + i;
@@ -491,23 +509,22 @@ __global__ __launch_bounds__(32) void up_reduce_kernel(
     }
 }
 
-__global__ __launch_bounds__(32) void down_reduce_kernel(
-    const float* __restrict__ part, const Exl3Experts ex, const std::int32_t* __restrict__ uniq,
-    const std::uint64_t* __restrict__ uniq_mask, const std::int32_t* __restrict__ uniq_n,
-    float* __restrict__ yrot) {
-    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+__global__ __launch_bounds__(32) void down_reduce_kernel(const float* __restrict__ part,
+                                                         const Exl3Experts ex,
+                                                         const std::int32_t* __restrict__ idx,
+                                                         float* __restrict__ yrot,
+                                                         std::int32_t slices) {
     const int lane       = static_cast<int>(threadIdx.x);
     const int col0       = static_cast<int>(blockIdx.x) * 128;
-    const std::int32_t e = uniq[blockIdx.y];
-    std::int32_t slots[1];
-    if (mask_slots<1>(uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords, slots) == 0)
-        return;
+    const std::int32_t slot = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t e    = idx[slot];
 
     const std::int32_t n = ex.down.n;
-    const std::size_t slice_stride = static_cast<std::size_t>(kDecSlots) * n;
-    const float* p = part + static_cast<std::size_t>(slots[0]) * n + col0 + lane * 4;
+    const std::size_t slice_stride =
+        static_cast<std::size_t>(kPartSlots) * static_cast<std::size_t>(n);
+    const float* p = part + static_cast<std::size_t>(slot) * n + col0 + lane * 4;
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int s = 0; s < kDnSlices; ++s) {
+    for (int s = 0; s < slices; ++s) {
         const float* q = p + static_cast<std::size_t>(s) * slice_stride;
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] += q[i];
@@ -515,7 +532,7 @@ __global__ __launch_bounds__(32) void down_reduce_kernel(
     exl3::had128_wave_scaled(v, lane);
 
     const __half* sv = ex.down.svh + static_cast<std::size_t>(e) * ex.down_svh_stride + col0;
-    float* dst       = yrot + static_cast<std::size_t>(slots[0]) * n + col0;
+    float* dst       = yrot + static_cast<std::size_t>(slot) * n + col0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
 }
@@ -1100,6 +1117,130 @@ constexpr std::int32_t prefill_max_hot_tiles(std::int32_t max_tokens) {
     return (max_tokens * kMoeTopK) / kHotTile + 1;
 }
 
+// Runtime split-K geometry. QWR_MOE_UP_SLICES / QWR_MOE_DN_SLICES pick the live slice count for
+// every decode width; unset, non-numeric, out-of-range or non-dividing values fall back to the
+// per-width default. A count of 1 selects the fused kernel (a one-slice reduce pass is pure
+// overhead), so the knob doubles as the split-K off switch.
+int slice_env(const char* name, int max_slices) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return -1;
+    char* end    = nullptr;
+    const long s = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || s <= 0 || s > max_slices) return -1;
+    return static_cast<int>(s);
+}
+
+int up_env_slices() {
+    static const int s = slice_env("QWR_MOE_UP_SLICES", kUpSlicesMax);
+    return s;
+}
+
+int dn_env_slices() {
+    static const int s = slice_env("QWR_MOE_DN_SLICES", kDnSlicesMax);
+    return s;
+}
+
+int choose_slices(int kt_total, int fallback, int env) {
+    if (env > 1 && kt_total % env == 0) return env;
+    if (fallback > 1 && kt_total % fallback == 0) return fallback;
+    return 1;
+}
+
+bool tk_split_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_MOE_TK_SPLIT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+// Dispatch helpers keep the per-width template instantiations out of the launch sites. Verify
+// widths are bucketed (1/2/4/8/16) so M = 3..8 does not carry kMoeMaxTokens-wide accumulator
+// arrays; the mask bytes above M are zero, so the wider bucket reads are safe.
+template <int bits>
+void launch_up_fused(std::int32_t tokens, const std::uint16_t* xr, const Exl3Experts& ex,
+                     const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
+    const dim3 g(kUpTiles, static_cast<unsigned>(nslots));
+    if (tokens <= 1) {
+        up_decode_kernel<bits, 1, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+    } else if (tokens <= 2) {
+        up_decode_kernel<bits, 2, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+    } else if (tokens <= 4) {
+        up_decode_kernel<bits, 4, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+    } else if (tokens <= 8) {
+        up_decode_kernel<bits, 8, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+    } else {
+        up_decode_kernel<bits, kMoeMaxTokens, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+    }
+}
+
+template <int bits>
+void launch_up_partial(std::int32_t tokens, int slices, std::int32_t kt_per_slice,
+                       const std::uint16_t* xr, const Exl3Experts& ex,
+                       const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
+    const dim3 g(kUpTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
+    if (tokens <= 1) {
+        up_decode_kernel<bits, 1, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice);
+    } else if (tokens <= 2) {
+        up_decode_kernel<bits, 2, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice);
+    } else if (tokens <= 4) {
+        up_decode_kernel<bits, 4, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice);
+    } else {
+        up_decode_kernel<bits, 8, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice);
+    }
+}
+
+template <int bits>
+void launch_down_fused(std::int32_t tokens, const std::uint16_t* xr, const Exl3Experts& ex,
+                       const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
+    const dim3 g(kDnTiles, static_cast<unsigned>(nslots));
+    if (tokens <= 1) {
+        down_decode_kernel<bits, 1, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+    } else if (tokens <= 2) {
+        down_decode_kernel<bits, 2, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+    } else if (tokens <= 4) {
+        down_decode_kernel<bits, 4, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+    } else if (tokens <= 8) {
+        down_decode_kernel<bits, 8, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+    } else {
+        down_decode_kernel<bits, kMoeMaxTokens, false><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+    }
+}
+
+template <int bits>
+void launch_down_partial(std::int32_t tokens, int slices, std::int32_t kt_per_slice,
+                         const std::uint16_t* xr, const Exl3Experts& ex,
+                         const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
+    const dim3 g(kDnTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
+    if (tokens <= 1) {
+        down_decode_kernel<bits, 1, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice);
+    } else if (tokens <= 2) {
+        down_decode_kernel<bits, 2, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice);
+    } else if (tokens <= 4) {
+        down_decode_kernel<bits, 4, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice);
+    } else {
+        down_decode_kernel<bits, 8, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice);
+    }
+}
+
 void require(bool ok, const char* what) {
     if (!ok) throw std::invalid_argument(std::string("exl3_moe: ") + what);
 }
@@ -1148,10 +1289,10 @@ std::size_t exl3_moe_workspace_bytes(std::int32_t max_tokens) {
     bytes += 256;                                                      // hot_tiles_n
     bytes += align256(sizeof(int4) * prefill_max_hot_tiles(max_tokens));
     bytes += align256(sizeof(std::int32_t) * slots);  // slot_list
-    // T == 1 split-K partials: only the one-token dispatch uses them, so they are sized for the
-    // kTopK slots of that step, not for max_tokens.
-    bytes += align256(sizeof(float) * 2 * kUpSlices * kDecSlots * kInt);   // up_part
-    bytes += align256(sizeof(float) * kDnSlices * kDecSlots * kHid);       // down_part
+    // Decode split-K partials: laid out for the widest split-K verify step (kPartSlots), so any
+    // enabled width M <= kPartTokens fits without reallocation.
+    bytes += align256(sizeof(float) * 2 * kUpSlicesMax * kPartSlots * kInt);   // up_part
+    bytes += align256(sizeof(float) * kDnSlicesMax * kPartSlots * kHid);       // down_part
     return bytes;
 }
 
@@ -1184,8 +1325,8 @@ Exl3MoeWorkspace make_exl3_moe_workspace(void* base, std::int32_t max_tokens) {
     ws.hot_tiles_n = static_cast<std::int32_t*>(take(256));
     ws.hot_tiles   = static_cast<int4*>(take(sizeof(int4) * prefill_max_hot_tiles(max_tokens)));
     ws.slot_list = static_cast<std::int32_t*>(take(sizeof(std::int32_t) * slots));
-    ws.up_part   = static_cast<float*>(take(sizeof(float) * 2 * kUpSlices * kDecSlots * kInt));
-    ws.down_part = static_cast<float*>(take(sizeof(float) * kDnSlices * kDecSlots * kHid));
+    ws.up_part   = static_cast<float*>(take(sizeof(float) * 2 * kUpSlicesMax * kPartSlots * kInt));
+    ws.down_part = static_cast<float*>(take(sizeof(float) * kDnSlicesMax * kPartSlots * kHid));
     ws.hot_min   = kHotMin;
     ws.max_tokens = max_tokens;
     return ws;
@@ -1215,19 +1356,20 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
     // uniq_n <= nslots; dispatching by the step's slot count keeps the T=8 grid at 64 blocks
     // while covering all 128 slots (and all unique experts) at T=16.
     //
-    // T == 1 is the decode hot path (nslots == kTopK, so the partial buffer's slot bound is
-    // exact): 4 x 8 blocks of a 128-iteration serial k loop left 60 CUs idle. The split form runs
-    // kUpSlices x more blocks (4 x 8 x 8 = 256 CTAs) that only accumulate, and up_reduce_kernel
-    // sums the slices and runs the H128 / SwiGLU epilogue.
-    const bool split_k = t1_split && M == 1 && (ex.gate.k / 16) >= kUpSlices;
+    // Split-K covers the whole verify width now: 4 x nslots x S partial blocks that each own one k
+    // slice, then one slot-addressed reduce wave per (tile, slot) runs the H128 / SwiGLU epilogue.
+    // At M == 1 that is the old 4 x 8 x 8 form; at M > 1 the extra parallelism is what keeps ~50
+    // single-slot experts from serialising on the k loop. QWR_MOE_UP_SLICES tunes S, and
+    // QWR_MOE_TK_SPLIT=0 (or S = 1) pins M > 1 back to the fused kernel.
+    const std::int32_t up_kt = ex.gate.k / 16;  // 128
+    const int up_s = choose_slices(up_kt, M == 1 ? kUpSlices : kTkUpSlices, up_env_slices());
+    const bool split_k = up_s > 1 && (M == 1 ? t1_split : (tk_split_enabled() && M <= kPartTokens));
     if (split_k) {
         require(ws.up_part != nullptr, "moe_up_decode: null split-K workspace");
-        const dim3 sg(kUpTiles, static_cast<unsigned>(kDecSlots), static_cast<unsigned>(kUpSlices));
-        const dim3 rgrid(kUpTiles, static_cast<unsigned>(kDecSlots));
-        const std::int32_t kt_per_slice = (ex.gate.k / 16) / kUpSlices;
+        const dim3 rgrid(kUpTiles, static_cast<unsigned>(nslots));
+        const std::int32_t kt_per_slice = up_kt / up_s;
 #define QWR_EXL3_UP1(B)                                                                         \
-    up_decode_kernel<B, 1, true><<<sg, kThreads, 0, stream>>>(                                  \
-        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice)
+    launch_up_partial<B>(M, up_s, kt_per_slice, ws.xr, ex, ws, nslots, stream)
         switch (ex.gate.k_bits) {
         case 1: QWR_EXL3_UP1(1); break;
         case 2: QWR_EXL3_UP1(2); break;
@@ -1239,18 +1381,14 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
         default: QWR_EXL3_UP1(8); break;
         }
 #undef QWR_EXL3_UP1
-        up_reduce_kernel<<<rgrid, 32, 0, stream>>>(ws.up_part, ex, ws.uniq, ws.uniq_mask,
-                                                   ws.uniq_n, ws.act);
+        up_reduce_kernel<<<rgrid, 32, 0, stream>>>(ws.up_part, ex, ws.idx, ws.act, up_s);
         if (hipGetLastError() != hipSuccess) {
             throw std::runtime_error("exl3_moe_up_decode: launch failed");
         }
         return;
     }
 
-    const dim3 ugrid(kUpTiles, static_cast<unsigned>(nslots));
-#define QWR_EXL3_UP(B)                                                                          \
-    up_decode_kernel<B, kMoeMaxTokens, false><<<ugrid, kThreads, 0, stream>>>(                   \
-        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0)
+#define QWR_EXL3_UP(B) launch_up_fused<B>(M, ws.xr, ex, ws, nslots, stream)
     switch (ex.gate.k_bits) {
     case 1: QWR_EXL3_UP(1); break;
     case 2: QWR_EXL3_UP(2); break;
@@ -1285,17 +1423,18 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
     rot_down_kernel<<<rot_grid, kThreads, 0, stream>>>(ws.act, ex, ws.idx, ws.xr, nslots);
 
-    // Same T == 1 split as the gate/up pass: 16 x 8 x 4 = 512 partial blocks instead of 128 that
-    // each walk the whole k = 512 reduction, then down_reduce_kernel adds the slices in order.
-    const bool split_k = t1_split && M == 1 && (ex.down.k / 16) >= kDnSlices;
+    // Same split-K as the gate/up pass, extended to every verify width: 16 x nslots x S partial
+    // blocks, then down_reduce_kernel adds the slices in order per slot. QWR_MOE_DN_SLICES tunes S
+    // and QWR_MOE_TK_SPLIT=0 / S = 1 pins M > 1 back to the fused kernel.
+    const std::int32_t dn_kt = ex.down.k / 16;  // 32
+    const int dn_s = choose_slices(dn_kt, M == 1 ? kDnSlices : kTkDnSlices, dn_env_slices());
+    const bool split_k = dn_s > 1 && (M == 1 ? t1_split : (tk_split_enabled() && M <= kPartTokens));
     if (split_k) {
         require(ws.down_part != nullptr, "moe_down_combine_decode: null split-K workspace");
-        const dim3 sg(kDnTiles, static_cast<unsigned>(kDecSlots), static_cast<unsigned>(kDnSlices));
-        const dim3 rgrid(kDnTiles, static_cast<unsigned>(kDecSlots));
-        const std::int32_t kt_per_slice = (ex.down.k / 16) / kDnSlices;
+        const dim3 rgrid(kDnTiles, static_cast<unsigned>(nslots));
+        const std::int32_t kt_per_slice = dn_kt / dn_s;
 #define QWR_EXL3_DN1(B)                                                                         \
-    down_decode_kernel<B, 1, true><<<sg, kThreads, 0, stream>>>(                                \
-        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice)
+    launch_down_partial<B>(M, dn_s, kt_per_slice, ws.xr, ex, ws, nslots, stream)
         switch (ex.down.k_bits) {
         case 1: QWR_EXL3_DN1(1); break;
         case 2: QWR_EXL3_DN1(2); break;
@@ -1307,13 +1446,9 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
         default: QWR_EXL3_DN1(8); break;
         }
 #undef QWR_EXL3_DN1
-        down_reduce_kernel<<<rgrid, 32, 0, stream>>>(ws.down_part, ex, ws.uniq, ws.uniq_mask,
-                                                     ws.uniq_n, ws.yrot);
+        down_reduce_kernel<<<rgrid, 32, 0, stream>>>(ws.down_part, ex, ws.idx, ws.yrot, dn_s);
     } else {
-        const dim3 dgrid(kDnTiles, static_cast<unsigned>(nslots));
-#define QWR_EXL3_DN(B)                                                                          \
-    down_decode_kernel<B, kMoeMaxTokens, false><<<dgrid, kThreads, 0, stream>>>(                \
-        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0)
+#define QWR_EXL3_DN(B) launch_down_fused<B>(M, ws.xr, ex, ws, nslots, stream)
         switch (ex.down.k_bits) {
         case 1: QWR_EXL3_DN(1); break;
         case 2: QWR_EXL3_DN(2); break;
