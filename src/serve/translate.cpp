@@ -43,7 +43,20 @@ qwr::SamplingOverrides resolve_sampling_overrides(const SamplingParams& request,
     if (request.temperature) { sampling.temperature = static_cast<float>(*request.temperature); }
     if (request.top_p) { sampling.top_p = static_cast<float>(*request.top_p); }
     if (request.min_p) { sampling.min_p = static_cast<float>(*request.min_p); }
-    if (request.top_k) { sampling.top_k = static_cast<std::int32_t>(*request.top_k); }
+    // llama.cpp clients send top_k = -1 (all tokens) or a vocabulary-scale value such as 256, and
+    // llama-server serves both. This engine's device sampler keeps at most kSamplerCandidateCap
+    // candidates and clamps internally (kernels/head/sampling_device.cuh: sampling_candidate_cap),
+    // and src/text/frontend.cpp validates the resolved value to [1,20]. So map the whole llama.cpp
+    // range onto what the sampler can honour instead of rejecting a request llama-server would have
+    // served: anything <= 0 (disabled) or above the cap becomes the cap; top_p/min_p still prune.
+    constexpr std::int32_t kSamplerCandidateCap = 20;
+    if (request.top_k) {
+        const std::int32_t k = static_cast<std::int32_t>(*request.top_k);
+        sampling.top_k      = (k <= 0 || k > kSamplerCandidateCap) ? kSamplerCandidateCap : k;
+    }
+    if (sampling.top_k && (*sampling.top_k <= 0 || *sampling.top_k > kSamplerCandidateCap)) {
+        sampling.top_k = kSamplerCandidateCap;
+    }
     if (request.presence_penalty) {
         sampling.presence_penalty = static_cast<float>(*request.presence_penalty);
     }
@@ -71,8 +84,12 @@ qwr::SamplingOverrides resolve_sampling_overrides(const SamplingParams& request,
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
     }
-    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > 20)) {
-        invalid_sampling("top_k must be in [0,20]", "top_k");
+    // llama.cpp clients send -1 ("all tokens") or a vocabulary-scale value such as 256. The sampler
+    // keeps at most kSamplerCandidateCap candidates and clamps internally
+    // (kernels/head/sampling_device.cuh: sampling_candidate_cap), so accept the full llama.cpp range
+    // here instead of rejecting the request; top_p / min_p still prune the support afterwards.
+    if (sampling.top_k && *sampling.top_k < -1) {
+        invalid_sampling("top_k must be >= -1", "top_k");
     }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
         invalid_sampling("min_p must be in [0,1]", "min_p");

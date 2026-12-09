@@ -1,4 +1,4 @@
-﻿// Command-line parsing shared by qwr, qwr-serve and qwr-bench: numeric parsing, engine
+// Command-line parsing shared by qwr, qwr-serve and qwr-bench: numeric parsing, engine
 // startup flags and sampling-override flags. Number parsing adapted from
 // cinference:src/serve/serve_options.cpp @ 383e5db (Apache-2.0, see NOTICE).
 #pragma once
@@ -32,7 +32,7 @@ using RequireValue = std::function<const char*(const char* flag)>;
 // Returns false when `arg` is not one of them.
 bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOptions& options);
 
-// Sampling flags: --temperature F [0,2] --top-p F [0,1] --top-k N [0,20] --min-p F [0,1]
+// Sampling flags: --temperature F [0,2] --top-p F [0,1] --top-k N [0,vocab] --min-p F [0,1]
 // --presence-penalty F [-2,2] --frequency-penalty F [-2,2] --seed N. Returns false otherwise.
 bool parse_sampling_flag(std::string_view arg, const RequireValue& value,
                          SamplingOverrides& overrides);

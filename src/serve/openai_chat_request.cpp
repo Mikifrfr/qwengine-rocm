@@ -807,8 +807,11 @@ void parse_output_limit(const Json& body, const RequestLimits& limits, OpenAICha
         limit = optional_int(body, "max_tokens");
         param = "max_tokens";
     }
+    // llama.cpp clients send -1 for "no limit" (n_predict = -1 means "until the context is full").
+    // Treating it as absent keeps this server a drop-in replacement for llama-server; the request
+    // then falls back to --default-max-tokens exactly as if the field had been omitted.
+    if (limit && *limit < 0) { limit.reset(); }
     if (limit) {
-        if (*limit < 0) { bad_request(std::string(param) + " must be nonnegative", param); }
         output.generation.max_tokens  = *limit;
         output.output_tokens_explicit = true;
     } else {
