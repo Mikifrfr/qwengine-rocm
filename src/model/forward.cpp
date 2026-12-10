@@ -727,8 +727,21 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     exl3_linear(w.shared_down_w, ws.shared_h, T, k::linear_store_f32(ws.y_shared), s);
     mark(6);
 
-    k::moe_route_prefill(ws.router, dims::kRouterRows, ws.shexp_gate, T, ws.exl3_moe.idx,
-                         ws.exl3_moe.wts, ws.exl3_moe.sh_gate, ws.exl3_moe.counts, s);
+    static const bool route_direct = [] {
+        const char* v = std::getenv("QWR_MOE_ROUTE_DIRECT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (io.pass == Pass::Prefill) {
+        // Prefill keeps the counts histogram/memset (its work list consumes it).
+        k::moe_route_prefill(ws.router, dims::kRouterRows, ws.shexp_gate, T, ws.exl3_moe.idx,
+                             ws.exl3_moe.wts, ws.exl3_moe.sh_gate, ws.exl3_moe.counts, s);
+    } else if (route_direct) {
+        k::moe_route_topk(ws.router, dims::kRouterRows, ws.shexp_gate, T, ws.exl3_moe.idx,
+                          ws.exl3_moe.wts, ws.exl3_moe.sh_gate, s);
+    } else {
+        k::moe_route_prefill(ws.router, dims::kRouterRows, ws.shexp_gate, T, ws.exl3_moe.idx,
+                             ws.exl3_moe.wts, ws.exl3_moe.sh_gate, ws.exl3_moe.counts, s);
+    }
     mark(7);
     const k::Exl3Experts ex = exl3_experts(w.experts);
     const auto* xq = reinterpret_cast<const Bf16*>(ws.mix_bf16);

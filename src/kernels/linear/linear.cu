@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -35,7 +36,12 @@ using detail::kGemvWarps;
 // ---------------------------------------------------------------------------------------------
 // Unquantized weights (BF16 / F16 / F32): SIMT dot, warp per row.
 
-template <ggml::GgmlType T, int Warps = kGemvWarps>
+// The float GEMV is one warp per row, so with 256 router rows only 256 waves exist and a single
+// row's k loop is a chain of dependent 32-strided loads. Hoisting eight iterations' loads before
+// their FMAs gives each wave eight requests in flight (the 87 GB/s router GEMV is exactly the
+// no-overlap rate); the per-lane accumulation order is still i = lane, lane+32, ... so the result
+// is bit-identical. `Ilp = false` keeps the old loop for the QWR_GEMV_FLOAT_ILP=0 control.
+template <ggml::GgmlType T, int Warps = kGemvWarps, bool Ilp = true>
 __launch_bounds__(Warps * 32) __global__
     void gemv_float_kernel(const void* __restrict__ w, const hip_bfloat16* __restrict__ x,
                            std::int32_t k, std::int32_t n, std::int32_t tokens,
@@ -61,7 +67,31 @@ __launch_bounds__(Warps * 32) __global__
             }
             const hip_bfloat16* xt = x + static_cast<std::int64_t>(t) * k;
             float partial            = 0.0f;
-            for (int i = lane; i < k; i += 32) {
+            int i                    = lane;
+            if constexpr (Ilp) {
+                constexpr int kU = 8;
+                for (; i + (kU - 1) * 32 < k; i += kU * 32) {
+                    float xv[kU];
+                    float wv[kU];
+#pragma unroll
+                    for (int j = 0; j < kU; ++j) xv[j] = bf16_to_float_d(xt[i + j * 32]);
+#pragma unroll
+                    for (int j = 0; j < kU; ++j) {
+                        const int idx = i + j * 32;
+                        if constexpr (T == GgmlType::F32) {
+                            wv[j] = static_cast<const float*>(row_ptr)[idx];
+                        } else if constexpr (T == GgmlType::BF16) {
+                            wv[j] = bf16_to_float_d(
+                                static_cast<const hip_bfloat16*>(row_ptr)[idx]);
+                        } else {
+                            wv[j] = __half2float(static_cast<const __half*>(row_ptr)[idx]);
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < kU; ++j) partial += wv[j] * xv[j];
+                }
+            }
+            for (; i < k; i += 32) {
                 const float xv = bf16_to_float_d(xt[i]);
                 if constexpr (T == GgmlType::F32) {
                     partial += static_cast<const float*>(row_ptr)[i] * xv;
@@ -372,15 +402,31 @@ void launch_float(const hip_bfloat16* x, std::int32_t tokens, const QWeight& w,
     }
     const int units = w.n / epilogue_units(ep.kind);
     const unsigned grid = static_cast<unsigned>((units + kGemvWarps - 1) / kGemvWarps);
+    static const bool ilp = [] {
+        const char* v = std::getenv("QWR_GEMV_FLOAT_ILP");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    // Only the single-token decode form takes the load-hoisted loop; T = 2..8 (verify) keeps the
+    // original kernel byte for byte.
+    const bool ilp_on = ilp && tokens <= 1;
     if constexpr (T == GgmlType::F32) {
-        gemv_float_kernel<T><<<grid, kGemvBlockThreads, 0, stream>>>(
-            static_cast<const float*>(w.data), x, w.k, w.n, tokens, ep);
+        const auto* wp = static_cast<const float*>(w.data);
+        if (ilp_on) gemv_float_kernel<T, kGemvWarps, true><<<grid, kGemvBlockThreads, 0, stream>>>(
+            wp, x, w.k, w.n, tokens, ep);
+        else gemv_float_kernel<T, kGemvWarps, false><<<grid, kGemvBlockThreads, 0, stream>>>(
+            wp, x, w.k, w.n, tokens, ep);
     } else if constexpr (T == GgmlType::BF16) {
-        gemv_float_kernel<T><<<grid, kGemvBlockThreads, 0, stream>>>(
-            static_cast<const hip_bfloat16*>(w.data), x, w.k, w.n, tokens, ep);
+        const auto* wp = static_cast<const hip_bfloat16*>(w.data);
+        if (ilp_on) gemv_float_kernel<T, kGemvWarps, true><<<grid, kGemvBlockThreads, 0, stream>>>(
+            wp, x, w.k, w.n, tokens, ep);
+        else gemv_float_kernel<T, kGemvWarps, false><<<grid, kGemvBlockThreads, 0, stream>>>(
+            wp, x, w.k, w.n, tokens, ep);
     } else {
-        gemv_float_kernel<T><<<grid, kGemvBlockThreads, 0, stream>>>(
-            static_cast<const __half*>(w.data), x, w.k, w.n, tokens, ep);
+        const auto* wp = static_cast<const __half*>(w.data);
+        if (ilp_on) gemv_float_kernel<T, kGemvWarps, true><<<grid, kGemvBlockThreads, 0, stream>>>(
+            wp, x, w.k, w.n, tokens, ep);
+        else gemv_float_kernel<T, kGemvWarps, false><<<grid, kGemvBlockThreads, 0, stream>>>(
+            wp, x, w.k, w.n, tokens, ep);
     }
 }
 

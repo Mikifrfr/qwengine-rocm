@@ -229,7 +229,7 @@ __global__ void __launch_bounds__(32) rot_rows_kernel(const Bf16* __restrict__ x
 // One wave per 16-column tile; the lane's eight decoded weights cover (k = 2a, 2a+1, 2a+8, 2a+9) x
 // (n = g, g + 8), so four lanes (a = 0..3) hold a whole column pair and a two-shuffle xor reduce
 // finishes it.
-template <int bits, int Tokens>
+template <int bits, int Tokens, bool Prefetch = true>
 __global__ __launch_bounds__(kGemvWarps * 32) void gemv_kernel(
     const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
     float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t tokens,
@@ -254,26 +254,59 @@ __global__ __launch_bounds__(kGemvWarps * 32) void gemv_kernel(
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) acc[t][0] = acc[t][1] = 0.0f;
 
-    for (int kt = kt_begin; kt < kt_end; ++kt) {
-        const u32* tile =
-            reinterpret_cast<const u32*>(trellis) +
-            (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
-        __half2 f[4];
-        lane_frags<bits>(tile, lane, f);
+    const u32* tbase = reinterpret_cast<const u32*>(trellis);
+    auto tile_at = [&](int kt) {
+        return tbase + (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
+    };
 
-        const int kbase = kt * 16 + 2 * a;
-        for (int t = 0; t < Tokens; ++t) {
-            if (t >= tokens) break;
-            const __half* xrow = reinterpret_cast<const __half*>(xr) +
-                                 static_cast<std::size_t>(t) * k + kbase;
+    if constexpr (Prefetch && Tokens == 1) {
+        // Single-row decode is latency bound: a k slice is only 8..16 tiles, so the per-tile
+        // trellis fetch (~4 words per lane) is the whole critical path. Fetch two tiles' words
+        // alternately so one tile's loads are in flight while the previous tile decodes and dots.
+        // The accumulation order (kt ascending, four fdot2 per tile) is unchanged, so the result
+        // is bit-identical to the straight loop.
+        u32 wcur[4], wnext[4];
+        auto accum = [&](int kt, const u32 (&w)[4]) {
+            __half2 f[4];
+            exl3::lane_frags_from_words<bits>(w, lane, f);
+            const int kbase = kt * 16 + 2 * a;
+            const __half* xrow = reinterpret_cast<const __half*>(xr) + kbase;
             const __half2 xa = *reinterpret_cast<const __half2*>(xrow);
             const __half2 xb = *reinterpret_cast<const __half2*>(xrow + 8);
-            // f[0], f[1] belong to column g; f[2], f[3] to column g + 8. dot2 is one
-            // v_dot2_f32_f16: both f16 products accumulate into FP32 at once.
-            acc[t][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[t][0], false);
-            acc[t][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[t][0], false);
-            acc[t][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[t][1], false);
-            acc[t][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[t][1], false);
+            acc[0][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[0][0], false);
+            acc[0][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[0][0], false);
+            acc[0][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[0][1], false);
+            acc[0][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[0][1], false);
+        };
+        int kt = kt_begin;
+        exl3::lane_words<bits>(tile_at(kt), lane, wcur);
+        for (; kt + 1 < kt_end; kt += 2) {
+            exl3::lane_words<bits>(tile_at(kt + 1), lane, wnext);
+            accum(kt, wcur);
+            if (kt + 2 < kt_end) exl3::lane_words<bits>(tile_at(kt + 2), lane, wcur);
+            accum(kt + 1, wnext);
+        }
+        if (kt < kt_end) accum(kt, wcur);
+    } else {
+        for (int kt = kt_begin; kt < kt_end; ++kt) {
+            const u32* tile = tile_at(kt);
+            __half2 f[4];
+            lane_frags<bits>(tile, lane, f);
+
+            const int kbase = kt * 16 + 2 * a;
+            for (int t = 0; t < Tokens; ++t) {
+                if (t >= tokens) break;
+                const __half* xrow = reinterpret_cast<const __half*>(xr) +
+                                     static_cast<std::size_t>(t) * k + kbase;
+                const __half2 xa = *reinterpret_cast<const __half2*>(xrow);
+                const __half2 xb = *reinterpret_cast<const __half2*>(xrow + 8);
+                // f[0], f[1] belong to column g; f[2], f[3] to column g + 8. dot2 is one
+                // v_dot2_f32_f16: both f16 products accumulate into FP32 at once.
+                acc[t][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[t][0], false);
+                acc[t][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[t][0], false);
+                acc[t][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[t][1], false);
+                acc[t][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[t][1], false);
+            }
         }
     }
 
@@ -677,8 +710,20 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
 #define QWR_EXL3_GEMV(Tok)                                                                    \
     gemv_kernel<bits, Tok><<<grid, kGemvWarps * 32, 0, stream>>>(xr, w.trellis, part, w.k, w.n, \
                                                                  tokens, per)
+    static const bool t1_prefetch = [] {
+        const char* v = std::getenv("QWR_EXL3_T1_PREFETCH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     switch (tokens) {
-    case 1: QWR_EXL3_GEMV(1); break;
+    case 1:
+        if (t1_prefetch) {
+            gemv_kernel<bits, 1, true><<<grid, kGemvWarps * 32, 0, stream>>>(
+                xr, w.trellis, part, w.k, w.n, tokens, per);
+        } else {
+            gemv_kernel<bits, 1, false><<<grid, kGemvWarps * 32, 0, stream>>>(
+                xr, w.trellis, part, w.k, w.n, tokens, per);
+        }
+        break;
     case 2: QWR_EXL3_GEMV(2); break;
     case 3: QWR_EXL3_GEMV(3); break;
     case 4: QWR_EXL3_GEMV(4); break;
