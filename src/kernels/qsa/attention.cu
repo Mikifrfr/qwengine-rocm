@@ -826,11 +826,13 @@ std::size_t split_workspace_bytes(int32_t tokens, int32_t splits) {
 
 std::size_t union_workspace_bytes() { return kUnionBytes; }
 
-// QWR_QSA_UNION=0 disables the selected-block union pass (same-process A/B hook). Read per launch
-// like QWR_QSA_LEGACY so a single process can time both variants.
+// The selected-block union is opt-in: QWR_QSA_UNION=1 enables it (same-process A/B hook). The
+// 1024-block cap stages only a quarter of the 8x512 worst case at 128K, and the extra build/stage
+// launches measured slower than the direct paged path on the 7800 XT, so the default stays off
+// until the cap covers the full union. Read per launch like QWR_QSA_LEGACY.
 bool union_enabled() {
     const char* value = std::getenv("QWR_QSA_UNION");
-    return value == nullptr || std::atoi(value) != 0;
+    return value != nullptr && std::atoi(value) != 0;
 }
 template <KvFormat Format, bool StoreF32>
 void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* qkv,
