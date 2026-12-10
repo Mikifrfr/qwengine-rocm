@@ -137,6 +137,57 @@ __device__ __forceinline__ void lane_frags(const u32* __restrict__ tile, std::in
     f[3] = mcg_2(s[6], s[7]);
 }
 
+// ------------------------------------------------------------------- split load / decode (WMMA)
+// lane_states is load-then-decode. A kernel that pipelines the trellis two tiles deep needs the
+// four words of tile kt+1 in flight while tile kt is decoded, so the window geometry is exposed
+// separately: `lane_window` is the per-lane, per-<bits> constant part (4 wrapped word indices and
+// the bit offset), computed once per kernel, and `lane_frags_from4` decodes a tile the caller has
+// already loaded. Both reproduce lane_states / lane_frags bit for bit.
+template <int bits>
+__device__ __forceinline__ void lane_window(std::int32_t lane, std::int32_t (&wi)[4],
+                                            std::int32_t& o0) {
+    constexpr std::int32_t kWords = 8 * bits;
+    const std::int32_t at = lane * 8 * bits + bits - 16;  // same expression as lane_states
+    const std::int32_t i0 = at >> 5;
+    o0                    = at & 31;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const std::int32_t x = i0 + i;
+        wi[i]                = x < 0 ? x + kWords : (x >= kWords ? x - kWords : x);
+    }
+}
+
+// The four words of one tile at this lane's window (indices wrapped into the tile).
+__device__ __forceinline__ uint4 lane_words(const u32* __restrict__ tile,
+                                            const std::int32_t (&wi)[4]) {
+    uint4 v;
+    v.x = tile[wi[0]];
+    v.y = tile[wi[1]];
+    v.z = tile[wi[2]];
+    v.w = tile[wi[3]];
+    return v;
+}
+
+template <int bits>
+__device__ __forceinline__ void lane_frags_from4(uint4 w, std::int32_t o0, __half2 (&f)[4]) {
+    const u64 p01 = ((u64)w.x << 32) | (u64)w.y;
+    const u64 p12 = ((u64)w.y << 32) | (u64)w.z;
+    const u64 p23 = ((u64)w.z << 32) | (u64)w.w;
+    u32 s[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const std::int32_t q    = o0 + j * bits;
+        const std::int32_t base = q >> 5;
+        const std::int32_t o    = q & 31;
+        const u64 z             = base == 0 ? p01 : (base == 1 ? p12 : p23);
+        s[j]                    = u32(z >> (48 - o)) & 0xffffu;
+    }
+    f[0] = mcg_2(s[0], s[1]);
+    f[1] = mcg_2(s[2], s[3]);
+    f[2] = mcg_2(s[4], s[5]);
+    f[3] = mcg_2(s[6], s[7]);
+}
+
 // The (r, c) of state j for lane `lane` inside a 16x16 tile (for scatter paths).
 __device__ __forceinline__ int tile_row(int lane, int j) {
     return 2 * (lane & 3) + (j & 1) + 8 * ((j >> 1) & 1);

@@ -460,7 +460,367 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     }
 }
 
+// ------------------------------------------------------------------ verify-width WMMA (A3)
+// QWR_MOE_WMMA_VERIFY=1 replaces the per-lane fdot2 verify stream with wave32 16x16x16 WMMA.
+//
+// Geometry is the prefill expert tile at the verify width: one CTA per (unique expert, 128-column
+// output tile), 8 warps x one 16-column n-tile, M = 16 rows padded out of the expert's masked
+// slots (a token routes to an expert at most once, so cnt <= top_k * Tokens <= 16 and the mask
+// list always fits the tile). The trellis decode, the fp16 weight scatter sB[warp][16][24] and the
+// wmma::mma_f32 / ldmatrix calls are the same code up_prefill_kernel runs, so a WMMA verify row is
+// bit-identical to the same row of the same expert through the prefill tile (the decode is exact;
+// only the fp32 accumulation order inside one 16-k MMA differs from the fdot2 chain).
+//
+// What changes against up_decode_kernel / down_decode_kernel:
+//   * one MMA per (k tile, projection) replaces the per-slot fdot2 / accumulator / shfl reduce
+//     stream, so the k loop no longer grows with the slot count and the accumulator set is 2 x 8
+//     floats instead of 2 x Tokens x 2 floats. Measured on the gfx1101 build, the fdot2 verify
+//     body is 186 slot-independent + 54 * cnt instructions per 16-k step, the WMMA prefill body is
+//     199 for the same two tiles: 17% fewer at cnt = 1.14, 32% fewer at cnt = 2.
+//   * the freed VGPRs keep the next trellis tile (`kDepth` tiles per projection, 16 VGPR) in
+//     flight while the current tile is decoded and MMA'd. The fdot2 GEMV has one 16 B tile per
+//     warp in flight, which is why the expert pass sits at ~170 GB/s of the 624 GB/s ceiling
+//     (logs/LATENCY_MODEL.md: throughput = bytes-in-flight / latency).
+//   * the H128 / svh / SwiGLU epilogue is fused (up) and the H128 / svh epilogue is fused (down),
+//     so the verify step needs no up_part / down_part round trip and no up_reduce / down_reduce
+//     launch.
+//
+// Rows past `cnt` are zero in the activation stage and their columns are never read back, so the
+// 16-row padding costs MMA issue slots only. Nothing here allocates, so the kernels stay
+// hipGraph-capture safe.
+constexpr int kVerifyRows  = 16;   // WMMA M (padded verify width)
+constexpr int kVerifyPitch = 136;  // activation LDS pitch: 16 B aligned, bank-conflict padding
+constexpr int kVerifySb    = 24;   // per-warp weight tile pitch, identical to the prefill kernels
+constexpr int kVerifyDepth = 2;    // trellis tiles in flight per projection (16 VGPR, no moves)
+
+static_assert(kMoeMaxTokens == kVerifyRows, "verify WMMA: one MMA row per masked slot");
+static_assert(kVerifyDepth == 2, "verify WMMA: the k pipeline is the 2-deep ping-pong below");
+
+// store_c with the row bound the verify width needs: rows >= `rows` keep whatever the previous
+// union member left there, and the epilogue never reads them.
+__device__ __forceinline__ void store_c_rows(float* dst, int dst_stride, const wmma::FragmentC& d,
+                                             int lane, int rows) {
+    const int row = wmma::c_row(lane);
+    if (row >= rows) return;
+    float* base = dst + static_cast<std::int64_t>(row) * dst_stride;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) base[wmma::c_col(l, lane)] = d.x[l];
+}
+
+// Masked slots of one unique expert into LDS, in token order (same list mask_slots<> produces).
+// One lane does the 16-iteration scan, so the slot array never lands in private scratch.
+__device__ __forceinline__ void mask_slots_to_lds(const std::uint64_t* __restrict__ mask,
+                                                  std::int32_t* __restrict__ sSlot,
+                                                  std::int32_t* __restrict__ sRows) {
+    if (threadIdx.x == 0) {
+        int n = 0;
+        for (int t = 0; t < kMoeMaxTokens; ++t) {
+            const u32 km = mask_byte(mask, t);
+            if (km != 0u) sSlot[n++] = t * kTopK + (__ffs(static_cast<int>(km)) - 1);
+        }
+        *sRows = n;
+    }
+}
+
+// The prefill weight tile, one projection: the lane's four half2 fragments scatter into
+// sB[warp][n][k] (four 32-bit LDS stores: {2a,2a+1} at n=g and n=g+8, then {2a+8,2a+9}), then one
+// ldmatrix + one wave32 16x16x16 f16 MMA against the activation tile.
+__device__ __forceinline__ void verify_mma1(const __half2 (&f)[4], __half* sBwarp,
+                                           const __half* sAproj, wmma::FragmentC& acc, int g,
+                                           int a) {
+    constexpr int kSbW = kVerifySb / 2;  // dwords per weight-tile row
+    auto* sb           = reinterpret_cast<u32*>(sBwarp);
+    sb[g * kSbW + a]           = exl3::h2_bits(f[0]);
+    sb[g * kSbW + a + 4]       = exl3::h2_bits(f[1]);
+    sb[(g + 8) * kSbW + a]     = exl3::h2_bits(f[2]);
+    sb[(g + 8) * kSbW + a + 4] = exl3::h2_bits(f[3]);
+    __syncwarp();
+    wmma::FragmentAB<_Float16> fa;
+    wmma::FragmentAB<_Float16> fb;
+    wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(sBwarp), kVerifySb);
+    wmma::load_ldmatrix(fb, reinterpret_cast<const _Float16*>(sAproj), kVerifyPitch);
+    wmma::mma_f32(acc, fa, fb);
+    __syncwarp();
+}
+
+// gate + up: one MMA each, the up projection scatters over the gate's weight tile.
+__device__ __forceinline__ void verify_mma2(const __half2 (&fg)[4], const __half2 (&fu)[4],
+                                            __half* sBwarp, const __half* sAgate,
+                                            const __half* sAup, wmma::FragmentC& acc_g,
+                                            wmma::FragmentC& acc_u, int g, int a) {
+    verify_mma1(fg, sBwarp, sAgate, acc_g, g, a);
+    verify_mma1(fu, sBwarp, sAup, acc_u, g, a);
+}
+
+// One CTA per (unique expert, 128-column tile) at the verify width: gate+up+SwiGLU.
+template <int bits>
+__global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
+    const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
+    const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
+    const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act) {
+    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    // The mask list lives inside the k stage so the union below stays exactly 16 KB (the
+    // 4-blocks/CU target); the epilogue hoists the two slot ids it needs before sY overwrites it.
+    struct KStage {
+        __half sA[2][kVerifyRows][kVerifyPitch];
+        __half sB[kWarps][16][kVerifySb];
+        std::int32_t sSlot[kVerifyRows];
+        std::int32_t sRows;
+    };
+    // sA/sB are dead before the output transform: sY aliases them exactly as in the prefill
+    // kernels (16 KB, which is what the 4-blocks/CU target needs).
+    __shared__ __align__(16) union {
+        KStage k;
+        float sY[2][kVerifyRows][128];
+    } sm;
+    auto& sA = sm.k.sA;
+    auto& sB = sm.k.sB;
+    auto& sSlot = sm.k.sSlot;
+    auto& sRows = sm.k.sRows;
+    auto& sY = sm.sY;
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int col0 = static_cast<int>(blockIdx.x) * 128;
+    const int e    = uniq[blockIdx.y];
+    const std::uint64_t* mask = uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
+    mask_slots_to_lds(mask, sSlot, &sRows);
+    __syncthreads();
+    const int cnt = sRows;
+    if (cnt == 0) return;
+
+    const int k          = ex.gate.k;     // 2048
+    const int ntiles     = ex.gate.n >> 4;  // 32 n-tiles per projection
+    const int kt_total   = k / 16;        // 128
+    const int kb_total   = kt_total / 8;  // 16 blocks of 128 k
+    const int tadv       = ntiles * (8 * bits);  // u32 words between k tiles
+    const int ntile      = (col0 >> 4) + warp;
+    const __half* xg     = reinterpret_cast<const __half*>(xr);
+    const __half* xu     = xg + static_cast<std::size_t>(nslots + 1) * k;
+    const std::uint32_t* tgw =
+        reinterpret_cast<const std::uint32_t*>(ex.gate.trellis +
+                                               static_cast<std::size_t>(e) * ex.gate_trellis_stride) +
+        static_cast<std::size_t>(ntile) * (8 * bits);
+    const std::uint32_t* tuw =
+        reinterpret_cast<const std::uint32_t*>(ex.up.trellis +
+                                               static_cast<std::size_t>(e) * ex.up_trellis_stride) +
+        static_cast<std::size_t>(ntile) * (8 * bits);
+    const int g = lane >> 2;
+    const int a = lane & 3;
+    std::int32_t wi[4];
+    std::int32_t o0 = 0;
+    exl3::lane_window<bits>(lane, wi, o0);
+
+    // Zero the padded rows once; the k loop only rewrites rows < cnt.
+    for (int i = static_cast<int>(threadIdx.x); i < kVerifyRows * (128 / 8); i += kThreads) {
+        const int r = i >> 4;
+        const int c = (i & 15) * 8;
+        *reinterpret_cast<uint4*>(&sA[0][r][c]) = uint4{};
+        *reinterpret_cast<uint4*>(&sA[1][r][c]) = uint4{};
+    }
+    // One uint4 per projection per thread: 16 rows x 16 vectors = 256 = kThreads.
+    const int sr = static_cast<int>(threadIdx.x) >> 4;
+    const int sc = (static_cast<int>(threadIdx.x) & 15) * 8;
+    __syncthreads();
+
+    wmma::FragmentC acc_g{};
+    wmma::FragmentC acc_u{};
+    uint4 ag = exl3::lane_words(tgw, wi);
+    uint4 au = exl3::lane_words(tuw, wi);
+    uint4 bg = exl3::lane_words(tgw + tadv, wi);
+    uint4 bu = exl3::lane_words(tuw + tadv, wi);
+
+    // One barrier pair per 128-k block; the kk steps inside are unrolled and the ping-pong keeps the
+    // trellis loads of the next block in flight across the sync, so the outer loop stays rolled.
+#pragma unroll 1
+    for (int kb = 0; kb < kb_total; ++kb) {
+        if (sr < cnt) {
+            const std::size_t at = static_cast<std::size_t>(sSlot[sr]) * k + kb * 128 + sc;
+            *reinterpret_cast<uint4*>(&sA[0][sr][sc]) = *reinterpret_cast<const uint4*>(xg + at);
+            *reinterpret_cast<uint4*>(&sA[1][sr][sc]) = *reinterpret_cast<const uint4*>(xu + at);
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < 8; kk += 2) {
+            __half2 fg[4], fu[4];
+            // ping: consume kt, refill with kt + 2 (same registers, no moves)
+            const int kt0 = kb * 8 + kk;
+            exl3::lane_frags_from4<bits>(ag, o0, fg);
+            exl3::lane_frags_from4<bits>(au, o0, fu);
+            {
+                const int nkt = std::min(kt0 + 2, kt_total - 1);
+                ag = exl3::lane_words(tgw + static_cast<std::size_t>(nkt) * tadv, wi);
+                au = exl3::lane_words(tuw + static_cast<std::size_t>(nkt) * tadv, wi);
+            }
+            verify_mma2(fg, fu, &sB[warp][0][0], &sA[0][0][kk * 16], &sA[1][0][kk * 16], acc_g,
+                        acc_u, g, a);
+            // pong: consume kt + 1, refill with kt + 3
+            exl3::lane_frags_from4<bits>(bg, o0, fg);
+            exl3::lane_frags_from4<bits>(bu, o0, fu);
+            {
+                const int nkt = std::min(kt0 + 3, kt_total - 1);
+                bg = exl3::lane_words(tgw + static_cast<std::size_t>(nkt) * tadv, wi);
+                bu = exl3::lane_words(tuw + static_cast<std::size_t>(nkt) * tadv, wi);
+            }
+            verify_mma2(fg, fu, &sB[warp][0][0], &sA[0][0][(kk + 1) * 16], &sA[1][0][(kk + 1) * 16],
+                        acc_g, acc_u, g, a);
+        }
+        __syncthreads();
+    }
+
+    // sY aliases the k stage, mask list included: take the two slot ids this warp owns first.
+    const std::int32_t slot0 = sSlot[warp * 2];
+    const std::int32_t slot1 = sSlot[warp * 2 + 1];
+    __syncthreads();
+    store_c_rows(&sY[0][0][warp * 16], 128, acc_g, lane, cnt);
+    store_c_rows(&sY[1][0][warp * 16], 128, acc_u, lane, cnt);
+    __syncthreads();
+    const __half* svg = ex.gate.svh + static_cast<std::size_t>(e) * ex.gate_svh_stride + col0;
+    const __half* svu = ex.up.svh + static_cast<std::size_t>(e) * ex.up_svh_stride + col0;
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int r = warp * 2 + rr;
+        if (r >= cnt) continue;
+        float vg[4], vu[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vg[i] = sY[0][r][lane * 4 + i];
+            vu[i] = sY[1][r][lane * 4 + i];
+        }
+        exl3::had128_wave_scaled(vg, lane);
+        exl3::had128_wave_scaled(vu, lane);
+        std::uint16_t* row =
+            act + static_cast<std::size_t>(rr == 0 ? slot0 : slot1) * ex.gate.n + col0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c    = lane * 4 + i;
+            const float gv = vg[i] * __half2float(svg[c]);
+            const float uv = vu[i] * __half2float(svu[c]);
+            row[c]         = bf16_bits_of(silu(gv) * uv);
+        }
+    }
+}
+
+// One CTA per (unique expert, 128-column tile) at the verify width: down + H128/svh -> yrot.
+// The activation plane is the rotated SwiGLU output rot_down_kernel already wrote, so this is the
+// prefill down tile with the mask-driven row list.
+template <int bits>
+__global__ __launch_bounds__(kThreads) void down_verify_wmma_kernel(
+    const std::uint16_t* __restrict__ xr_rot, const Exl3Experts ex,
+    const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
+    const std::int32_t* __restrict__ uniq_n, float* __restrict__ yrot) {
+    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    struct KStage {
+        __half sA[kVerifyRows][kVerifyPitch];
+        __half sB[kWarps][16][kVerifySb];
+        std::int32_t sSlot[kVerifyRows];
+        std::int32_t sRows;
+    };
+    __shared__ __align__(16) union {
+        KStage k;
+        float sY[kVerifyRows][128];
+    } sm;
+    auto& sA = sm.k.sA;
+    auto& sB = sm.k.sB;
+    auto& sSlot = sm.k.sSlot;
+    auto& sRows = sm.k.sRows;
+    auto& sY = sm.sY;
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int col0 = static_cast<int>(blockIdx.x) * 128;
+    const int e    = uniq[blockIdx.y];
+    const std::uint64_t* mask = uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
+    mask_slots_to_lds(mask, sSlot, &sRows);
+    __syncthreads();
+    const int cnt = sRows;
+    if (cnt == 0) return;
+
+    const int k        = ex.down.k;         // 512
+    const int ntiles   = ex.down.n >> 4;    // 128 n-tiles
+    const int kt_total = k / 16;            // 32
+    const int kb_total = kt_total / 8;      // 4 blocks of 128 k
+    const int tadv     = ntiles * (8 * bits);
+    const int ntile    = (col0 >> 4) + warp;
+    const __half* xd   = reinterpret_cast<const __half*>(xr_rot);
+    const std::uint32_t* tdw =
+        reinterpret_cast<const std::uint32_t*>(ex.down.trellis +
+                                               static_cast<std::size_t>(e) * ex.down_trellis_stride) +
+        static_cast<std::size_t>(ntile) * (8 * bits);
+    const int g = lane >> 2;
+    const int a = lane & 3;
+    std::int32_t wi[4];
+    std::int32_t o0 = 0;
+    exl3::lane_window<bits>(lane, wi, o0);
+
+    for (int i = static_cast<int>(threadIdx.x); i < kVerifyRows * (128 / 8); i += kThreads) {
+        const int r = i >> 4;
+        const int c = (i & 15) * 8;
+        *reinterpret_cast<uint4*>(&sA[r][c]) = uint4{};
+    }
+    const int sr = static_cast<int>(threadIdx.x) >> 4;
+    const int sc = (static_cast<int>(threadIdx.x) & 15) * 8;
+    __syncthreads();
+
+    wmma::FragmentC acc{};
+    uint4 ad = exl3::lane_words(tdw, wi);
+    uint4 bd = exl3::lane_words(tdw + tadv, wi);
+
+    // One barrier pair per 128-k block; the kk steps inside are unrolled and the ping-pong keeps the
+    // trellis loads of the next block in flight across the sync, so the outer loop stays rolled.
+#pragma unroll 1
+    for (int kb = 0; kb < kb_total; ++kb) {
+        if (sr < cnt) {
+            const std::size_t at = static_cast<std::size_t>(sSlot[sr]) * k + kb * 128 + sc;
+            *reinterpret_cast<uint4*>(&sA[sr][sc]) = *reinterpret_cast<const uint4*>(xd + at);
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < 8; kk += 2) {
+            __half2 f[4];
+            const int kt0 = kb * 8 + kk;
+            exl3::lane_frags_from4<bits>(ad, o0, f);
+            {
+                const int nkt = std::min(kt0 + 2, kt_total - 1);
+                ad = exl3::lane_words(tdw + static_cast<std::size_t>(nkt) * tadv, wi);
+            }
+            verify_mma1(f, &sB[warp][0][0], &sA[0][kk * 16], acc, g, a);
+            exl3::lane_frags_from4<bits>(bd, o0, f);
+            {
+                const int nkt = std::min(kt0 + 3, kt_total - 1);
+                bd = exl3::lane_words(tdw + static_cast<std::size_t>(nkt) * tadv, wi);
+            }
+            verify_mma1(f, &sB[warp][0][0], &sA[0][(kk + 1) * 16], acc, g, a);
+        }
+        __syncthreads();
+    }
+
+    // sY aliases the k stage, mask list included: take the two slot ids this warp owns first.
+    const std::int32_t slot0 = sSlot[warp * 2];
+    const std::int32_t slot1 = sSlot[warp * 2 + 1];
+    __syncthreads();
+    store_c_rows(&sY[0][warp * 16], 128, acc, lane, cnt);
+    __syncthreads();
+
+    const __half* sv = ex.down.svh + static_cast<std::size_t>(e) * ex.down_svh_stride + col0;
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int r = warp * 2 + rr;
+        if (r >= cnt) continue;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = sY[r][lane * 4 + i];
+        exl3::had128_wave_scaled(v, lane);
+        float* dst = yrot + static_cast<std::size_t>(rr == 0 ? slot0 : slot1) * ex.down.n + col0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
+    }
+}
+
 // --------------------------------------------------------- split-K reduction + output transform
+
 // One wave per (slot, 128-column tile): add the k-slice partials in fixed slice order, then run
 // the same H128 / svh epilogue the fused kernel runs in-block. H128 is linear, so summing the
 // slices before the transform is the same quantity as the fused accumulation (fp32 regroup only)
@@ -1154,6 +1514,17 @@ bool tk_split_enabled() {
     return on;
 }
 
+// A3: verify-width WMMA expert tiles (opt-in, default off). On: M >= 2 runs one CTA per
+// (unique expert, 128-column tile) with the masked slots as 16 padded MMA rows and a fused
+// H128/svh/SwiGLU epilogue, replacing both the split-K partial pass and its reduce launch.
+bool wmma_verify_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_MOE_WMMA_VERIFY");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // Dispatch helpers keep the per-width template instantiations out of the launch sites. Verify
 // widths are bucketed (1/2/4/8/16) so M = 3..8 does not carry kMoeMaxTokens-wide accumulator
 // arrays; the mask bytes above M are zero, so the wider bucket reads are safe.
@@ -1239,6 +1610,24 @@ void launch_down_partial(std::int32_t tokens, int slices, std::int32_t kt_per_sl
         down_decode_kernel<bits, 8, true><<<g, kThreads, 0, stream>>>(
             xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice);
     }
+}
+
+// A3 verify-width WMMA launches: same grid shape as the fused fdot2 kernels (tile x slot), so the
+// only thing an A/B changes is the kernel body. Both need `uniq`/`uniq_mask` from dedup_kernel.
+template <int bits>
+void launch_up_verify_wmma(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                           hipStream_t stream) {
+    const dim3 g(kUpTiles, static_cast<unsigned>(nslots));
+    up_verify_wmma_kernel<bits><<<g, kThreads, 0, stream>>>(ws.xr, ex, ws.uniq, ws.uniq_mask,
+                                                            ws.uniq_n, nslots, ws.act);
+}
+
+template <int bits>
+void launch_down_verify_wmma(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                             hipStream_t stream) {
+    const dim3 g(kDnTiles, static_cast<unsigned>(nslots));
+    down_verify_wmma_kernel<bits><<<g, kThreads, 0, stream>>>(ws.xr, ex, ws.uniq, ws.uniq_mask,
+                                                              ws.uniq_n, ws.yrot);
 }
 
 void require(bool ok, const char* what) {
@@ -1353,6 +1742,29 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
     rot_up_kernel<<<rot_grid, kThreads, 0, stream>>>(x, ex, ws.idx, ws.xr, nslots);
     dedup_kernel<<<1, 32, 0, stream>>>(ws.idx, nslots, ws.uniq, ws.uniq_mask, ws.uniq_n);
 
+    // A3: verify-width WMMA (QWR_MOE_WMMA_VERIFY=1). One CTA per (unique expert, 128-column
+    // tile), 16 padded MMA rows out of the expert's mask, fused H128/svh/SwiGLU: one launch
+    // instead of the split-K partial pass plus up_reduce. M = 1 keeps the T = 1 split-K GEMV,
+    // which is the right shape for a single row.
+    if (wmma_verify_enabled() && M >= 2) {
+#define QWR_EXL3_UPW(B) launch_up_verify_wmma<B>(ex, ws, nslots, stream)
+        switch (ex.gate.k_bits) {
+        case 1: QWR_EXL3_UPW(1); break;
+        case 2: QWR_EXL3_UPW(2); break;
+        case 3: QWR_EXL3_UPW(3); break;
+        case 4: QWR_EXL3_UPW(4); break;
+        case 5: QWR_EXL3_UPW(5); break;
+        case 6: QWR_EXL3_UPW(6); break;
+        case 7: QWR_EXL3_UPW(7); break;
+        default: QWR_EXL3_UPW(8); break;
+        }
+#undef QWR_EXL3_UPW
+        if (hipGetLastError() != hipSuccess) {
+            throw std::runtime_error("exl3_moe_up_decode: launch failed");
+        }
+        return;
+    }
+
     // uniq_n <= nslots; dispatching by the step's slot count keeps the T=8 grid at 64 blocks
     // while covering all 128 slots (and all unique experts) at T=16.
     //
@@ -1429,7 +1841,21 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
     const std::int32_t dn_kt = ex.down.k / 16;  // 32
     const int dn_s = choose_slices(dn_kt, M == 1 ? kDnSlices : kTkDnSlices, dn_env_slices());
     const bool split_k = dn_s > 1 && (M == 1 ? t1_split : (tk_split_enabled() && M <= kPartTokens));
-    if (split_k) {
+    if (wmma_verify_enabled() && M >= 2) {
+        // A3: verify-width WMMA down tile, fused H128/svh epilogue (no down_part / down_reduce).
+#define QWR_EXL3_DNW(B) launch_down_verify_wmma<B>(ex, ws, nslots, stream)
+        switch (ex.down.k_bits) {
+        case 1: QWR_EXL3_DNW(1); break;
+        case 2: QWR_EXL3_DNW(2); break;
+        case 3: QWR_EXL3_DNW(3); break;
+        case 4: QWR_EXL3_DNW(4); break;
+        case 5: QWR_EXL3_DNW(5); break;
+        case 6: QWR_EXL3_DNW(6); break;
+        case 7: QWR_EXL3_DNW(7); break;
+        default: QWR_EXL3_DNW(8); break;
+        }
+#undef QWR_EXL3_DNW
+    } else if (split_k) {
         require(ws.down_part != nullptr, "moe_down_combine_decode: null split-K workspace");
         const dim3 rgrid(kDnTiles, static_cast<unsigned>(nslots));
         const std::int32_t kt_per_slice = dn_kt / dn_s;
