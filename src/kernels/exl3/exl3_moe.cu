@@ -94,6 +94,18 @@ __device__ __forceinline__ u32 mask_byte(const std::uint64_t* __restrict__ mask,
     return u32((mask[t >> 3] >> (8 * (t & 7))) & 0xffu);
 }
 
+// Trellis unpack for one 16-column tile: `Lean` selects the single-window form for bits <= 3,
+// the generic lane_states form otherwise. Both produce the same eight weights.
+template <int bits, bool Lean>
+__device__ __forceinline__ void decode_frags(const u32* __restrict__ tile, std::int32_t lane,
+                                             __half2 (&f)[4]) {
+    if constexpr (Lean && bits <= 3) {
+        exl3::lane_frags_window<bits>(tile, lane, f);
+    } else {
+        exl3::lane_frags<bits>(tile, lane, f);
+    }
+}
+
 // The masked slots of one unique expert, in token order (top-k never repeats an expert).
 template <int Tokens>
 __device__ __forceinline__ int mask_slots(const std::uint64_t* __restrict__ mask,
@@ -215,7 +227,7 @@ __global__ void __launch_bounds__(256) rot_down_kernel(const std::uint16_t* __re
 // the slices in order and runs the H128 / svh / SwiGLU epilogue. The k reduction is linear, so
 // summing partials before the in-block transform is the same quantity as the fused form (fp32
 // summation regroup only).
-template <int bits, int Tokens, bool Partial>
+template <int bits, int Tokens, bool Partial, bool Lean>
 __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -266,8 +278,8 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
         __half2 fg[4];
         __half2 fu[4];
-        exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tg) + off, lane, fg);
-        exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tu) + off, lane, fu);
+        decode_frags<bits, Lean>(reinterpret_cast<const u32*>(tg) + off, lane, fg);
+        decode_frags<bits, Lean>(reinterpret_cast<const u32*>(tu) + off, lane, fu);
         const int kbase = kt * 16 + 2 * a;
         for (int s = 0; s < ns; ++s) {
             const std::size_t at = static_cast<std::size_t>(slots[s]) * k + kbase;
@@ -359,7 +371,7 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
 // `Tokens` / `Partial` mean the same as in up_decode_kernel: the T == 1 form keeps one slot's
 // accumulators in 2+2 floats and 1 KB of sY, and the split-K form writes one k slice's fp32
 // partials for down_reduce_kernel to add in slice order before the H128 / svh epilogue.
-template <int bits, int Tokens, bool Partial>
+template <int bits, int Tokens, bool Partial, bool Lean>
 __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -405,7 +417,7 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     for (int kt = kt_begin; kt < kt_end; ++kt) {
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
         __half2 f[4];
-        exl3::lane_frags<bits>(reinterpret_cast<const u32*>(td) + off, lane, f);
+        decode_frags<bits, Lean>(reinterpret_cast<const u32*>(td) + off, lane, f);
         const int kbase = kt * 16 + 2 * a;
         for (int s = 0; s < ns; ++s) {
             const std::size_t at = static_cast<std::size_t>(slots[s]) * k + kbase;
@@ -1157,87 +1169,115 @@ bool tk_split_enabled() {
 // Dispatch helpers keep the per-width template instantiations out of the launch sites. Verify
 // widths are bucketed (1/2/4/8/16) so M = 3..8 does not carry kMoeMaxTokens-wide accumulator
 // arrays; the mask bytes above M are zero, so the wider bucket reads are safe.
+//
+// `lean` selects the single-window trellis unpack (bits <= 3) for the verify widths 2..8; the
+// T == 1 and prefill forms keep the generic unpack, and QWR_MOE_LEAN=0 pins every bucket back to
+// it. The lean form is bit-identical (see exl3_mcg.cuh), so only the ISA changes.
+template <int bits, int Tokens, bool Partial>
+void launch_up_bucket(const dim3& g, bool lean, const std::uint16_t* xr, const Exl3Experts& ex,
+                      const Exl3MoeWorkspace& ws, std::int32_t nslots, float* part,
+                      std::int32_t kt_per_slice, hipStream_t stream) {
+    if constexpr (bits <= 3 && Tokens >= 2 && Tokens <= kPartTokens) {
+        if (lean) {
+            up_decode_kernel<bits, Tokens, Partial, true><<<g, kThreads, 0, stream>>>(
+                xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, part, kt_per_slice);
+            return;
+        }
+    }
+    up_decode_kernel<bits, Tokens, Partial, false><<<g, kThreads, 0, stream>>>(
+        xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, part, kt_per_slice);
+}
+
 template <int bits>
-void launch_up_fused(std::int32_t tokens, const std::uint16_t* xr, const Exl3Experts& ex,
-                     const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
+void launch_up_fused(std::int32_t tokens, bool lean, const std::uint16_t* xr,
+                     const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                     hipStream_t stream) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots));
     if (tokens <= 1) {
-        up_decode_kernel<bits, 1, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+        launch_up_bucket<bits, 1, false>(g, false, xr, ex, ws, nslots, nullptr, 0, stream);
     } else if (tokens <= 2) {
-        up_decode_kernel<bits, 2, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+        launch_up_bucket<bits, 2, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
     } else if (tokens <= 4) {
-        up_decode_kernel<bits, 4, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+        launch_up_bucket<bits, 4, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
     } else if (tokens <= 8) {
-        up_decode_kernel<bits, 8, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+        launch_up_bucket<bits, 8, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
     } else {
-        up_decode_kernel<bits, kMoeMaxTokens, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, nullptr, 0);
+        launch_up_bucket<bits, kMoeMaxTokens, false>(g, false, xr, ex, ws, nslots, nullptr, 0,
+                                                     stream);
     }
 }
 
 template <int bits>
-void launch_up_partial(std::int32_t tokens, int slices, std::int32_t kt_per_slice,
+void launch_up_partial(std::int32_t tokens, int slices, std::int32_t kt_per_slice, bool lean,
                        const std::uint16_t* xr, const Exl3Experts& ex,
                        const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
     if (tokens <= 1) {
-        up_decode_kernel<bits, 1, true><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice);
+        launch_up_bucket<bits, 1, true>(g, false, xr, ex, ws, nslots, ws.up_part, kt_per_slice,
+                                        stream);
     } else if (tokens <= 2) {
-        up_decode_kernel<bits, 2, true><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice);
+        launch_up_bucket<bits, 2, true>(g, lean, xr, ex, ws, nslots, ws.up_part, kt_per_slice,
+                                        stream);
     } else if (tokens <= 4) {
-        up_decode_kernel<bits, 4, true><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice);
+        launch_up_bucket<bits, 4, true>(g, lean, xr, ex, ws, nslots, ws.up_part, kt_per_slice,
+                                        stream);
     } else {
-        up_decode_kernel<bits, 8, true><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice);
+        launch_up_bucket<bits, 8, true>(g, lean, xr, ex, ws, nslots, ws.up_part, kt_per_slice,
+                                        stream);
     }
 }
 
+template <int bits, int Tokens, bool Partial>
+void launch_down_bucket(const dim3& g, bool lean, const std::uint16_t* xr, const Exl3Experts& ex,
+                        const Exl3MoeWorkspace& ws, std::int32_t nslots, float* part,
+                        std::int32_t kt_per_slice, hipStream_t stream) {
+    if constexpr (bits <= 3 && Tokens >= 2 && Tokens <= kPartTokens) {
+        if (lean) {
+            down_decode_kernel<bits, Tokens, Partial, true><<<g, kThreads, 0, stream>>>(
+                xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, part, kt_per_slice);
+            return;
+        }
+    }
+    down_decode_kernel<bits, Tokens, Partial, false><<<g, kThreads, 0, stream>>>(
+        xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, part, kt_per_slice);
+}
+
 template <int bits>
-void launch_down_fused(std::int32_t tokens, const std::uint16_t* xr, const Exl3Experts& ex,
-                       const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
+void launch_down_fused(std::int32_t tokens, bool lean, const std::uint16_t* xr,
+                       const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                       hipStream_t stream) {
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots));
     if (tokens <= 1) {
-        down_decode_kernel<bits, 1, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+        launch_down_bucket<bits, 1, false>(g, false, xr, ex, ws, nslots, nullptr, 0, stream);
     } else if (tokens <= 2) {
-        down_decode_kernel<bits, 2, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+        launch_down_bucket<bits, 2, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
     } else if (tokens <= 4) {
-        down_decode_kernel<bits, 4, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+        launch_down_bucket<bits, 4, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
     } else if (tokens <= 8) {
-        down_decode_kernel<bits, 8, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+        launch_down_bucket<bits, 8, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
     } else {
-        down_decode_kernel<bits, kMoeMaxTokens, false><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, nullptr, 0);
+        launch_down_bucket<bits, kMoeMaxTokens, false>(g, false, xr, ex, ws, nslots, nullptr, 0,
+                                                       stream);
     }
 }
 
 template <int bits>
-void launch_down_partial(std::int32_t tokens, int slices, std::int32_t kt_per_slice,
+void launch_down_partial(std::int32_t tokens, int slices, std::int32_t kt_per_slice, bool lean,
                          const std::uint16_t* xr, const Exl3Experts& ex,
                          const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
     if (tokens <= 1) {
-        down_decode_kernel<bits, 1, true><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice);
+        launch_down_bucket<bits, 1, true>(g, false, xr, ex, ws, nslots, ws.down_part, kt_per_slice,
+                                          stream);
     } else if (tokens <= 2) {
-        down_decode_kernel<bits, 2, true><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice);
+        launch_down_bucket<bits, 2, true>(g, lean, xr, ex, ws, nslots, ws.down_part, kt_per_slice,
+                                          stream);
     } else if (tokens <= 4) {
-        down_decode_kernel<bits, 4, true><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice);
+        launch_down_bucket<bits, 4, true>(g, lean, xr, ex, ws, nslots, ws.down_part, kt_per_slice,
+                                          stream);
     } else {
-        down_decode_kernel<bits, 8, true><<<g, kThreads, 0, stream>>>(
-            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, ws.down_part, kt_per_slice);
+        launch_down_bucket<bits, 8, true>(g, lean, xr, ex, ws, nslots, ws.down_part, kt_per_slice,
+                                          stream);
     }
 }
 
@@ -1347,6 +1387,13 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
         const char* v = std::getenv("QWR_MOE_T1_SPLIT");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    // QWR_MOE_LEAN=0 pins the M = 2..8 verify step back to the generic trellis unpack. The
+    // single-window form is bit-exact, so this is an A/B/ablation switch only.
+    static const bool lean_env = [] {
+        const char* v = std::getenv("QWR_MOE_LEAN");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool lean = lean_env && M >= 2 && M <= kPartTokens;
 
     const dim3 rot_grid(static_cast<unsigned>(kHid / 128),
                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
@@ -1369,7 +1416,7 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
         const dim3 rgrid(kUpTiles, static_cast<unsigned>(nslots));
         const std::int32_t kt_per_slice = up_kt / up_s;
 #define QWR_EXL3_UP1(B)                                                                         \
-    launch_up_partial<B>(M, up_s, kt_per_slice, ws.xr, ex, ws, nslots, stream)
+    launch_up_partial<B>(M, up_s, kt_per_slice, lean, ws.xr, ex, ws, nslots, stream)
         switch (ex.gate.k_bits) {
         case 1: QWR_EXL3_UP1(1); break;
         case 2: QWR_EXL3_UP1(2); break;
@@ -1388,7 +1435,7 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
         return;
     }
 
-#define QWR_EXL3_UP(B) launch_up_fused<B>(M, ws.xr, ex, ws, nslots, stream)
+#define QWR_EXL3_UP(B) launch_up_fused<B>(M, lean, ws.xr, ex, ws, nslots, stream)
     switch (ex.gate.k_bits) {
     case 1: QWR_EXL3_UP(1); break;
     case 2: QWR_EXL3_UP(2); break;
@@ -1418,6 +1465,11 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
         const char* v = std::getenv("QWR_MOE_T1_SPLIT");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    static const bool lean_env = [] {
+        const char* v = std::getenv("QWR_MOE_LEAN");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool lean = lean_env && M >= 2 && M <= kPartTokens;
 
     const dim3 rot_grid(static_cast<unsigned>(kInt / 128),
                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
@@ -1434,7 +1486,7 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
         const dim3 rgrid(kDnTiles, static_cast<unsigned>(nslots));
         const std::int32_t kt_per_slice = dn_kt / dn_s;
 #define QWR_EXL3_DN1(B)                                                                         \
-    launch_down_partial<B>(M, dn_s, kt_per_slice, ws.xr, ex, ws, nslots, stream)
+    launch_down_partial<B>(M, dn_s, kt_per_slice, lean, ws.xr, ex, ws, nslots, stream)
         switch (ex.down.k_bits) {
         case 1: QWR_EXL3_DN1(1); break;
         case 2: QWR_EXL3_DN1(2); break;
@@ -1448,7 +1500,7 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
 #undef QWR_EXL3_DN1
         down_reduce_kernel<<<rgrid, 32, 0, stream>>>(ws.down_part, ex, ws.idx, ws.yrot, dn_s);
     } else {
-#define QWR_EXL3_DN(B) launch_down_fused<B>(M, ws.xr, ex, ws, nslots, stream)
+#define QWR_EXL3_DN(B) launch_down_fused<B>(M, lean, ws.xr, ex, ws, nslots, stream)
         switch (ex.down.k_bits) {
         case 1: QWR_EXL3_DN(1); break;
         case 2: QWR_EXL3_DN(2); break;

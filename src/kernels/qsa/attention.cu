@@ -37,6 +37,43 @@ constexpr int kSplitTokenLimit = 16;  // decode/verify widths use split-K + merg
 constexpr int kMaxSplits       = 33;  // warp 0 of the merge reads two split states per lane
 constexpr float kScaleLog2     = 0.0625f * 1.4426950408889634f;  // 1/16 * log2(e)
 
+// ---------------------------------------------------------------------------------------------
+// Selected-block union (verify widths only).
+//
+// At T = 2..8 the rows of a verify batch sit at consecutive positions and read almost the same
+// sparse blocks (at short contexts they are literally the same complete blocks). The split kernel
+// is one workgroup per (token, KV head, split), so every row reads and dequantizes those K/V rows
+// again; once the pages live in the pinned cold tier that is a PCIe bandwidth cost, not an ALU
+// cost. The union pass walks the selected blocks once and stages their raw rows into a compact
+// VRAM buffer, after which every row reads the staged copy instead of the cache. The math is
+// untouched (verbatim row bytes, same key order, same chunk boundaries), so tokens stay identical.
+//
+//   U1 qsa_union_build_kernel   one workgroup: dense rows select 0..nb-1, sparse rows their
+//                               selected[] list; block -> compact rank in slot_of.
+//   U2 qsa_union_stage_kernel   copy the union blocks' K/V rows (both KV heads) to VRAM.
+//   attention                   slot = slot_of[block] * 4 + (key in block); tails stay direct.
+//
+// Empty/failed slots are -1, so a key whose block is not staged (or the union overflowed the cap)
+// falls back to the paged cache per key. QWR_QSA_UNION=0 bypasses both passes.
+constexpr int   kUnionMaxTokens  = 8;      // wider verify batches keep the direct path
+constexpr int   kUnionStageCap   = 1024;   // compact blocks staged; the worst case is 8*512
+constexpr int   kStageRowsPerKey = 4;      // 2 KV heads * (K plane, V plane)
+constexpr int   kStageSlotStride = kStageRowsPerKey * kQ4_0HeadBytes;  // 576 B per staged key
+constexpr int   kStageKeys       = kUnionStageCap * kIdxBlock;
+constexpr std::size_t kStageBytes =
+    static_cast<std::size_t>(kStageKeys) * kStageSlotStride;             // 2.25 MiB
+constexpr std::size_t kSlotOfBytes = static_cast<std::size_t>(kIdxMaxBlocks) * sizeof(std::int32_t);
+constexpr std::size_t kUnionBytes  = kStageBytes + kSlotOfBytes + sizeof(std::int32_t);
+constexpr int   kUnionBuildThreads = 512;
+constexpr int   kUnionStageThreads = 128;
+constexpr int   kUnionStageBlocks  = 256;
+
+// Offsets inside the attention workspace: split partials, then the union stage (16-aligned), the
+// block -> rank table and the staged-block counter.
+[[nodiscard]] constexpr std::size_t align16(std::size_t value) noexcept {
+    return (value + 15) & ~static_cast<std::size_t>(15);
+}
+
 template <KvFormat Format>
 struct AttnLayout {
     static constexpr int row_bytes = Format == KvFormat::BF16 ? kBf16HeadBytes : kQ4_0HeadBytes;
@@ -45,7 +82,8 @@ struct AttnLayout {
     static constexpr int vraw      = kraw + kChunkKeys * row_bytes;     // u8 [24][row_bytes]
     static constexpr int v         = vraw + kChunkKeys * row_bytes;     // float [24][260]
     static constexpr int pos       = v + kChunkKeys * kVStride * 4;     // int [24]
-    static constexpr int bytes     = pos + kChunkKeys * 4;
+    static constexpr int slot      = pos + kChunkKeys * 4;              // int [24] (union rank)
+    static constexpr int bytes     = slot + kChunkKeys * 4;
 };
 static_assert(AttnLayout<KvFormat::Q4_0>::bytes < 64 * 1024, "QSA attention LDS must fit 64 KB");
 static_assert(AttnLayout<KvFormat::BF16>::bytes < 64 * 1024, "QSA attention LDS must fit 64 KB");
@@ -77,6 +115,95 @@ __device__ __forceinline__ KeyList make_key_list(std::int32_t position, std::int
         list.keys          = list.selected_keys + (position + 1 - list.tail_start);
     }
     return list;
+}
+
+// Number of keys of a row that live inside selected complete blocks. Dense rows cover only the
+// complete blocks; the partial last block (positions [4*nb, p]) is read straight from the cache.
+__device__ __forceinline__ int covered_keys(const KeyList& list, std::int32_t position) {
+    if (!list.dense) return list.selected_keys;
+    return ((position + 1) / kIdxBlock) * kIdxBlock;
+}
+
+// Reserve one rank per distinct block: -1 = neither seen nor staged, -2 = staged out of budget.
+__device__ __forceinline__ void union_reserve(std::int32_t* slot_of, std::int32_t* count, int block) {
+    if (atomicCAS(slot_of + block, -1, -2) == -1) {
+        const int rank = atomicAdd(count, 1);
+        slot_of[block] = rank < kUnionStageCap ? rank : -2;
+    }
+}
+
+// U1: map every block that any row of the batch attends to a compact [0, count) rank.
+__global__ __launch_bounds__(kUnionBuildThreads) void qsa_union_build_kernel(
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
+    const std::int32_t* __restrict__ counts, std::int32_t tokens, std::int32_t* __restrict__ slot_of,
+    std::int32_t* __restrict__ union_count) {
+    __shared__ int s_nb;
+    const int thread = static_cast<int>(threadIdx.x);
+    if (thread == 0) {
+        int nb_max = 0;
+        for (int t = 0; t < tokens; ++t) {
+            const int nb = (positions[t] + 1) / kIdxBlock;
+            nb_max       = nb > nb_max ? nb : nb_max;
+        }
+        s_nb         = nb_max;
+        *union_count = 0;
+    }
+    __syncthreads();
+    const int nb_max = s_nb;
+    for (int block = thread; block < nb_max; block += kUnionBuildThreads) slot_of[block] = -1;
+    __syncthreads();
+    for (int t = 0; t < tokens; ++t) {
+        const int nb = (positions[t] + 1) / kIdxBlock;
+        if (nb <= kIdxTopBlocks) {  // dense: every complete block is attended
+            for (int block = thread; block < nb; block += kUnionBuildThreads)
+                union_reserve(slot_of, union_count, block);
+        } else {
+            const std::int32_t* sel = selected + static_cast<std::int64_t>(t) * kIdxTopBlocks;
+            const int n             = min(counts[t], kIdxTopBlocks);
+            for (int i = thread; i < n; i += kUnionBuildThreads) {
+                const int block = sel[i];
+                if (static_cast<unsigned>(block) < static_cast<unsigned>(nb))
+                    union_reserve(slot_of, union_count, block);
+            }
+        }
+    }
+}
+
+// U2: copy each staged block's four K/V rows of both KV heads (raw bytes) into the compact buffer.
+__global__ __launch_bounds__(kUnionStageThreads) void qsa_union_stage_kernel(
+    QsaKvCache cache, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ slot_of, std::int32_t tokens,
+    unsigned char* __restrict__ stage) {
+    const int thread = static_cast<int>(threadIdx.x);
+    int nb_max       = 0;
+    for (int t = 0; t < tokens; ++t) {
+        const int nb = (positions[t] + 1) / kIdxBlock;
+        nb_max       = nb > nb_max ? nb : nb_max;
+    }
+    const int per     = (nb_max + kUnionStageBlocks - 1) / kUnionStageBlocks;
+    const int begin   = static_cast<int>(blockIdx.x) * per;
+    const int end     = min(nb_max, begin + per);
+    constexpr int kParts = kQ4_0HeadBytes / 16;  // 9 int4 per row
+    for (int block = begin; block < end; ++block) {
+        const int rank = slot_of[block];
+        if (rank < 0) continue;
+        for (int u = thread; u < kIdxBlock * kStageRowsPerKey * kParts;
+             u += kUnionStageThreads) {
+            const int part  = u % kParts;
+            const int row   = u / kParts;   // key * kStageRowsPerKey + kv_head * 2 + plane
+            const int key   = row / kStageRowsPerKey;
+            const int which = row - key * kStageRowsPerKey;
+            const int kv_head = which >> 1;
+            const bool value  = (which & 1) != 0;
+            int4 bytes;
+            __builtin_memcpy(&bytes, kv_row(cache, kv_head, block * kIdxBlock + key, value) + part * 16,
+                             sizeof(bytes));
+            __builtin_memcpy(stage + static_cast<std::size_t>(rank * kIdxBlock + key) *
+                                         kStageSlotStride +
+                                 which * kQ4_0HeadBytes + part * 16,
+                             &bytes, sizeof(bytes));
+        }
+    }
 }
 
 // Q.K for one key row: the row is dequantized on the fly from its 8 Q4_0 blocks, so the score keeps
@@ -158,6 +285,7 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
     std::int32_t gate_ld, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
     std::int32_t splits, float* __restrict__ part_o, float* __restrict__ part_ml,
+    const std::int32_t* __restrict__ slot_of, const unsigned char* __restrict__ stage,
     void* __restrict__ out) {
     using Layout = AttnLayout<Format>;
     constexpr int kRowBytes = Layout::row_bytes;
@@ -167,6 +295,7 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
     unsigned char* svr = smem + Layout::vraw;
     float* sv          = reinterpret_cast<float*>(smem + Layout::v);
     int* spos          = reinterpret_cast<int*>(smem + Layout::pos);
+    int* sslot         = reinterpret_cast<int*>(smem + Layout::slot);
 
     const int thread  = static_cast<int>(threadIdx.x);
     const int warp    = thread >> 5;   // == query head row
@@ -177,6 +306,7 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
 
     const KeyList list      = make_key_list(positions[token], counts[token]);
     const std::int32_t* sel = selected + static_cast<std::int64_t>(token) * kIdxTopBlocks;
+    const int covered       = covered_keys(list, positions[token]);
     const int chunks        = (list.keys + kChunkKeys - 1) / kChunkKeys;
     const int per_split     = (chunks + splits - 1) / splits;
     const int chunk_begin   = split * per_split;
@@ -217,26 +347,49 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
         const int valid    = min(kChunkKeys, list.keys - key_base);
         __syncthreads();  // previous chunk's P.V reads of sv/sk are done
         if (thread < kChunkKeys) {
-            spos[thread] = thread < valid ? list.position(sel, key_base + thread) : -1;
+            if (thread < valid) {
+                const int index = key_base + thread;
+                spos[thread]    = list.position(sel, index);
+                int slot        = -1;
+                if (slot_of != nullptr && index < covered) {
+                    const int block = list.dense ? (index >> 2) : sel[index >> 2];
+                    const int rank  = slot_of[block];
+                    if (rank >= 0) slot = rank * kIdxBlock + (index & (kIdxBlock - 1));
+                }
+                sslot[thread] = slot;
+            } else {
+                spos[thread]  = -1;
+                sslot[thread] = -1;
+            }
         }
         __syncthreads();
 
-        // Stage this chunk's K/V rows (16 bytes per access; every row is 16-byte aligned).
+        // Stage this chunk's K/V rows (16 bytes per access; every row is 16-byte aligned). A staged
+        // key reads the union buffer; a tail key or an unavailable slot falls back to the cache.
         constexpr int kChunksPerRow = kRowBytes / 16;
         for (int u = thread; u < kChunkKeys * kChunksPerRow; u += kAttnThreads) {
-            const int key = u / kChunksPerRow;
+            const int key  = u / kChunksPerRow;
             const int part = u - key * kChunksPerRow;
             const int p    = spos[key];
-            int4 packed    = make_int4(0, 0, 0, 0);
+            int4 kpacked   = make_int4(0, 0, 0, 0);
+            int4 vpacked   = make_int4(0, 0, 0, 0);
             if (p >= 0) {
-                __builtin_memcpy(&packed, kv_row(cache, kv_head, p, false) + part * 16, sizeof(packed));
+                const int slot = sslot[key];
+                const unsigned char* kbase;
+                const unsigned char* vbase;
+                if (slot >= 0) {
+                    kbase = stage + static_cast<std::size_t>(slot) * kStageSlotStride +
+                            static_cast<std::size_t>(kv_head * 2) * kRowBytes;
+                    vbase = kbase + kRowBytes;
+                } else {
+                    kbase = kv_row(cache, kv_head, p, false);
+                    vbase = kv_row(cache, kv_head, p, true);
+                }
+                __builtin_memcpy(&kpacked, kbase + part * 16, sizeof(kpacked));
+                __builtin_memcpy(&vpacked, vbase + part * 16, sizeof(vpacked));
             }
-            __builtin_memcpy(sk + key * kRowBytes + part * 16, &packed, sizeof(packed));
-            packed = make_int4(0, 0, 0, 0);
-            if (p >= 0) {
-                __builtin_memcpy(&packed, kv_row(cache, kv_head, p, true) + part * 16, sizeof(packed));
-            }
-            __builtin_memcpy(svr + key * kRowBytes + part * 16, &packed, sizeof(packed));
+            __builtin_memcpy(sk + key * kRowBytes + part * 16, &kpacked, sizeof(kpacked));
+            __builtin_memcpy(svr + key * kRowBytes + part * 16, &vpacked, sizeof(vpacked));
         }
         __syncthreads();
 
@@ -671,15 +824,34 @@ std::size_t split_workspace_bytes(int32_t tokens, int32_t splits) {
     return units * (static_cast<std::size_t>(kD) + 2) * sizeof(float);
 }
 
+std::size_t union_workspace_bytes() { return kUnionBytes; }
+
+// QWR_QSA_UNION=0 disables the selected-block union pass (same-process A/B hook). Read per launch
+// like QWR_QSA_LEGACY so a single process can time both variants.
+bool union_enabled() {
+    const char* value = std::getenv("QWR_QSA_UNION");
+    return value == nullptr || std::atoi(value) != 0;
+}
 template <KvFormat Format, bool StoreF32>
 void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* qkv,
             std::int32_t gate_ld, const std::int32_t* positions,
             const std::int32_t* selected, const std::int32_t* counts, int32_t tokens,
-            int32_t splits, float* part_o, float* part_ml, void* out, hipStream_t stream) {
+            int32_t splits, float* part_o, float* part_ml, unsigned char* stage,
+            std::int32_t* slot_of, void* out, hipStream_t stream) {
     if (splits > 1) {
+        const bool use_union = Format == KvFormat::Q4_0 && stage != nullptr && slot_of != nullptr &&
+                               tokens >= 2 && tokens <= kUnionMaxTokens && union_enabled();
+        if (use_union) {
+            std::int32_t* union_count = slot_of + kIdxMaxBlocks;
+            qsa_union_build_kernel<<<dim3(1), dim3(kUnionBuildThreads), 0, stream>>>(
+                positions, selected, counts, tokens, slot_of, union_count);
+            qsa_union_stage_kernel<<<dim3(kUnionStageBlocks), dim3(kUnionStageThreads), 0,
+                                     stream>>>(cache, positions, slot_of, tokens, stage);
+        }
         const dim3 grid(static_cast<unsigned>(splits), kQsaKvHeads, static_cast<unsigned>(tokens));
         qsa_attention_kernel<Format, true, StoreF32><<<grid, dim3(kAttnThreads), 0, stream>>>(
-            cache, q, qkv, gate_ld, positions, selected, counts, splits, part_o, part_ml, out);
+            cache, q, qkv, gate_ld, positions, selected, counts, splits, part_o, part_ml,
+            use_union ? slot_of : nullptr, use_union ? stage : nullptr, out);
         qsa_attention_merge_kernel<StoreF32>
             <<<dim3(static_cast<unsigned>(tokens * kQsaHeads)), dim3(kMergeThreads), 0, stream>>>(
                 part_o, part_ml, splits, qkv, gate_ld, cache.hadamard, out);
@@ -691,7 +863,8 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
             const dim3 grid(static_cast<unsigned>(splits), kQsaKvHeads,
                             static_cast<unsigned>(tokens));
             qsa_attention_kernel<Format, false, StoreF32><<<grid, dim3(kAttnThreads), 0, stream>>>(
-                cache, q, qkv, gate_ld, positions, selected, counts, 1, nullptr, nullptr, out);
+                cache, q, qkv, gate_ld, positions, selected, counts, 1, nullptr, nullptr, nullptr,
+                nullptr, out);
         } else {
             const dim3 grid(kQsaKvHeads, static_cast<unsigned>(tokens));
             qsa_attention_prefill_kernel<Format, StoreF32>
@@ -705,14 +878,16 @@ template <bool StoreF32>
 void dispatch_format(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* qkv,
                      std::int32_t gate_ld, const std::int32_t* positions,
                      const std::int32_t* selected, const std::int32_t* counts, int32_t tokens,
-                     int32_t splits, float* part_o, float* part_ml, void* out,
-                     hipStream_t stream) {
+                     int32_t splits, float* part_o, float* part_ml, unsigned char* stage,
+                     std::int32_t* slot_of, void* out, hipStream_t stream) {
     if (cache.format == KvFormat::Q4_0) {
         launch<KvFormat::Q4_0, StoreF32>(cache, q, qkv, gate_ld, positions, selected, counts,
-                                         tokens, splits, part_o, part_ml, out, stream);
+                                         tokens, splits, part_o, part_ml, stage, slot_of, out,
+                                         stream);
     } else if (cache.format == KvFormat::BF16) {
         launch<KvFormat::BF16, StoreF32>(cache, q, qkv, gate_ld, positions, selected, counts,
-                                         tokens, splits, part_o, part_ml, out, stream);
+                                         tokens, splits, part_o, part_ml, stage, slot_of, out,
+                                         stream);
     } else {
         throw std::invalid_argument("qsa_attention: the ROCm QSA path supports Q4_0 and BF16 only");
     }
@@ -728,17 +903,28 @@ void attention_impl(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bf
     const int32_t splits = qsa_attention_splits(tokens);
     float* part_o        = nullptr;
     float* part_ml       = nullptr;
+    unsigned char* stage  = nullptr;
+    std::int32_t* slot_of = nullptr;
     if (splits > 1) {
-        if (workspace_bytes < split_workspace_bytes(tokens, splits)) {
+        const std::size_t split_bytes = split_workspace_bytes(tokens, splits);
+        const bool union_capable      = cache.format == KvFormat::Q4_0 && cache.cold_pages > 0 &&
+                                   tokens >= 2 && tokens <= kUnionMaxTokens;
+        const std::size_t needed =
+            align16(split_bytes) + (union_capable ? union_workspace_bytes() : std::size_t(0));
+        if (workspace_bytes < needed) {
             throw std::invalid_argument("qsa_attention: workspace too small");
         }
         const std::size_t units =
             static_cast<std::size_t>(tokens) * kQsaKvHeads * splits * kRows;
         part_o  = static_cast<float*>(workspace);
         part_ml = part_o + units * kD;
+        if (union_capable) {
+            stage   = static_cast<unsigned char*>(workspace) + align16(split_bytes);
+            slot_of = reinterpret_cast<std::int32_t*>(stage + kStageBytes);
+        }
     }
     dispatch_format<StoreF32>(cache, q, qkv, gate_ld, positions, selected, counts, tokens, splits,
-                              part_o, part_ml, out, stream);
+                              part_o, part_ml, stage, slot_of, out, stream);
 }
 
 }  // namespace
@@ -756,7 +942,11 @@ std::int32_t qsa_attention_splits(std::int32_t tokens) {
 std::size_t qsa_attention_workspace_bytes(std::int32_t max_tokens) {
     std::size_t bytes = 0;
     for (int32_t t = 1; t <= std::min(max_tokens, kSplitTokenLimit); ++t) {
-        bytes = std::max(bytes, split_workspace_bytes(t, qsa_attention_splits(t)));
+        const std::size_t split = split_workspace_bytes(t, qsa_attention_splits(t));
+        const bool union_capable = t >= 2 && t <= kUnionMaxTokens;
+        const std::size_t total =
+            align16(split) + (union_capable ? union_workspace_bytes() : std::size_t(0));
+        bytes = std::max(bytes, total);
     }
     return bytes;
 }

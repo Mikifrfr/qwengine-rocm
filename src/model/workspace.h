@@ -91,6 +91,7 @@ struct Workspace {
 
     // Head.
     float* logits = nullptr;  // [logit_rows][248320]
+    kernels::Exl3HeadChunk* head_chunks = nullptr;  // [kMaxStepTokens][248320/128]
 
     // DFlash2 (only when has_dflash).
     std::int32_t dflash_max_ctx_rows = 0;

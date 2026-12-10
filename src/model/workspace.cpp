@@ -99,6 +99,9 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
         w.exl3_lo        = c.take<float>(T * dims::kGrLowRankPadded);
         w.exl3_lo_bf16   = c.take<hip_bfloat16>(T * dims::kGrLowRankPadded);
         w.exl3_inject    = c.take<float>(T * dims::kStreams);
+        // Raw-greedy verify tail: one top-2 pair per 128-column lm_head chunk, never FP32 logits.
+        w.head_chunks = c.take<kernels::Exl3HeadChunk>(
+            std::size_t(dims::kMaxStepTokens) * std::size_t(dims::kVocab / 128));
         const std::size_t moe_bytes = kernels::exl3_moe_workspace_bytes(o.max_tokens);
         void* moe_base              = c.bytes(moe_bytes);
         if (base) w.exl3_moe = kernels::make_exl3_moe_workspace(moe_base, o.max_tokens);

@@ -209,6 +209,37 @@ void Forward::lm_head(const Bf16* mix, std::int32_t rows, float* logits, hipStre
     k::lm_head(mix, rows, ctx_.weights->lm_head(), logits, ws.linear_ws, ws.linear_ws_bytes, s);
 }
 
+void Forward::lm_head_argmax(const Bf16* mix, std::int32_t rows, k::Exl3HeadChunk* chunks,
+                             hipStream_t s) {
+    if (rows > ctx_.ws->options.logit_rows) {
+        throw std::invalid_argument("lm_head_argmax: too many rows");
+    }
+    if (mix == nullptr || chunks == nullptr) {
+        throw std::invalid_argument("lm_head_argmax: null mix or chunk buffer");
+    }
+    if (!ctx_.exl3) throw std::logic_error("lm_head_argmax: the EXL3 runtime is not loaded");
+    Workspace& ws = *ctx_.ws;
+    if (exl3_view(ctx_.exl3->lm_head()).n != dims::kVocab) {
+        throw std::logic_error("lm_head_argmax: head width does not match kVocab");
+    }
+    k::exl3_dense_argmax(mix, rows, exl3_view(ctx_.exl3->lm_head()), chunks, ws.linear_ws,
+                         ws.linear_ws_bytes, s);
+}
+
+void Forward::lm_head_topk(const Bf16* mix, std::int32_t rows, unsigned long long* tiles,
+                           std::int32_t tiles_per_row, hipStream_t s) {
+    if (!ctx_.exl3) throw std::logic_error("lm_head_topk: EXL3 target required");
+    Workspace& ws    = *ctx_.ws;
+    const auto kw    = exl3_view(ctx_.exl3->lm_head());
+    const std::size_t need = k::exl3_linear_workspace_bytes(kw, rows);
+    if (need > ws.linear_ws_bytes) throw std::runtime_error("lm_head_topk: workspace too small");
+    k::LinearEpilogueParams ep{};
+    ep.kind    = k::LinearEpilogue::TopKTiles;
+    ep.out     = tiles;
+    ep.out_ld  = tiles_per_row;
+    k::exl3_linear(mix, rows, kw, ep, ws.linear_ws, ws.linear_ws_bytes, s);
+}
+
 void Forward::exl3_linear(const Exl3Weight& w, const Bf16* x, std::int32_t rows,
                           const k::LinearEpilogueParams& ep, hipStream_t s) {
     if (rows <= 0 || !w.valid()) return;
@@ -929,6 +960,10 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
     k::dflash_embed_block_table(table, anchor_dev, cfg.mask_token_id,
                                 df.layer(0).input_layernorm, B, cfg.rms_norm_eps, ws.dflash_x,
                                 ws.dflash_n, pos0_dev, add_count_dev, ws.dflash_frontier, s);
+    // Single-launch evaluation: the head cannot absorb the draft layers (it consumes the last
+    // layer's norm, and each layer is a 17-kernel serial chain of conv/attention/MLP dependencies).
+    // Graph capture already removes the host launch cost, so the remaining lever is memory-level
+    // parallelism inside the Q8 dp4a GEMV, which prefetches one weight chunk ahead.
     for (std::int32_t l = 0; l < k::kDflashLayers; ++l) {
         const auto& L = df.layer(l);
         k::dflash_gemv_bf16(L.attention_conv.kernel_projection, ws.dflash_n, B,
@@ -968,13 +1003,35 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
         if (kProfile) check(hipStreamSynchronize(s), "profile dflash layers");
         return std::chrono::steady_clock::now();
     }();
-    lm_head(ws.dflash_n, S, ws.logits, s);
+    // Fuse the 166k-vocabulary head with the exact top-16: the head writes one sorted top-16 per
+    // 128-column chunk and the merge produces the same ids/values the dense logits did.
+    // QWR_TAIL_FUSE=0 (whole tail) or QWR_DFLASH_HEAD_FUSE=0 restores lm_head + topk16.
+    static const bool kFuseHead = [] {
+        const char* v = std::getenv("QWR_TAIL_FUSE");
+        if (v != nullptr && std::atoi(v) == 0) return false;
+        const char* d = std::getenv("QWR_DFLASH_HEAD_FUSE");
+        return d == nullptr || std::atoi(d) != 0;
+    }();
+    bool fused_head = false;
+    if (ctx_.exl3 && kFuseHead && S <= 8) {
+        const auto& head = ctx_.exl3->lm_head();
+        if (head.n == dims::kVocab && (head.n % 128) == 0) {
+            const std::int32_t tiles = head.n / 128;
+            lm_head_topk(ws.dflash_n, S, ws.dflash_topk_ws, tiles, s);
+            k::dflash_topk16_merge(ws.dflash_topk_ws, S, tiles, ws.dflash_topk_vals,
+                                   ws.dflash_topk_ids, s);
+            fused_head = true;
+        }
+    }
+    if (!fused_head) {
+        lm_head(ws.dflash_n, S, ws.logits, s);
+        k::dflash_topk16(ws.logits, S, dims::kVocab, nullptr, ws.dflash_topk_ws,
+                         ws.dflash_topk_vals, ws.dflash_topk_ids, s);
+    }
     const auto qh = [&] {
         if (kProfile) check(hipStreamSynchronize(s), "profile dflash lm_head");
         return std::chrono::steady_clock::now();
     }();
-    k::dflash_topk16(ws.logits, S, dims::kVocab, nullptr, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                     ws.dflash_topk_ids, s);
     k::dflash_gemv(df.selector().hidden_projection, ws.dflash_n, S, ws.dflash_g, s);
     k::dflash_select_candidates(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                 df.selector().predecessor_codebook,
