@@ -98,6 +98,54 @@ __device__ __forceinline__ u32 tile_state_at(const u32* __restrict__ tile, std::
     return u32(z >> (48 - o)) & 0xffffu;
 }
 
+// The four uint32 words a lane's eight states read out of a tile. Split out of lane_states so a
+// caller can issue the next tile's loads early (the words are the only global traffic of a decode
+// step; the state extraction itself is register ALU).
+template <int bits>
+__device__ __forceinline__ void lane_words(const u32* __restrict__ tile, std::int32_t lane,
+                                           u32 (&w)[4]) {
+    constexpr std::int32_t kWords = 8 * bits;
+    const std::int32_t at  = lane * 8 * bits + bits - 16;  // first bit of state j = 7
+    const std::int32_t i0  = at >> 5;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        std::int32_t i = i0 + j;
+        if (i < 0) i += kWords;
+        else if (i >= kWords) i -= kWords;
+        w[j] = tile[i];
+    }
+}
+
+// The 8 states of one lane from words already fetched by lane_words.
+template <int bits>
+__device__ __forceinline__ void lane_states_words(const u32 (&w)[4], std::int32_t lane,
+                                                  u32 (&s)[8]) {
+    const std::int32_t at = lane * 8 * bits + bits - 16;
+    const std::int32_t o0 = at & 31;
+    const u64 p01 = ((u64)w[0] << 32) | (u64)w[1];
+    const u64 p12 = ((u64)w[1] << 32) | (u64)w[2];
+    const u64 p23 = ((u64)w[2] << 32) | (u64)w[3];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const std::int32_t q    = o0 + j * bits;  // element j of the lane is step 8*lane + j
+        const std::int32_t base = q >> 5;
+        const std::int32_t o    = q & 31;
+        const u64 z             = base == 0 ? p01 : (base == 1 ? p12 : p23);
+        s[j]                    = u32(z >> (48 - o)) & 0xffffu;
+    }
+}
+
+template <int bits>
+__device__ __forceinline__ void lane_frags_from_words(const u32 (&w)[4], std::int32_t lane,
+                                                      __half2 (&f)[4]) {
+    u32 s[8];
+    lane_states_words<bits>(w, lane, s);
+    f[0] = mcg_2(s[0], s[1]);
+    f[1] = mcg_2(s[2], s[3]);
+    f[2] = mcg_2(s[4], s[5]);
+    f[3] = mcg_2(s[6], s[7]);
+}
+
 // The 8 states of one lane: they span at most 7*bits + 16 bits, so four consecutive words cover
 // every window.
 template <int bits>
@@ -186,6 +234,55 @@ __device__ __forceinline__ void lane_frags_from4(uint4 w, std::int32_t o0, __hal
     f[1] = mcg_2(s[2], s[3]);
     f[2] = mcg_2(s[4], s[5]);
     f[3] = mcg_2(s[6], s[7]);
+}
+
+// Same eight states from a single 64-bit window (bits <= 3 only). The lane's states span
+// 7*bits + 16 <= 37 bits starting at o0, and o0 + 7*bits + 16 <= 64 for bits <= 3 (bits 3:
+// o0 lands in {3, 11, 19, 27}), so state 7's window always fits in the word pair that holds
+// state 0's. One variable shift puts state 7 in the low bits, then every other state is a
+// constant shift of that value: two tile words and one variable shift instead of four words
+// and eight 64-bit shifts. Values (and so outputs) are unchanged.
+template <int bits>
+__device__ __forceinline__ void lane_states_window(const u32* __restrict__ tile, std::int32_t lane,
+                                                   u32 (&s)[8]) {
+    static_assert(bits >= 1 && bits <= 3, "lane_states_window: needs 7*bits + 16 <= 64");
+    constexpr std::int32_t kWords = 8 * bits;
+    const std::int32_t at = lane * 8 * bits + bits - 16;
+    const std::int32_t i0 = at >> 5;      // may be -1: the window wraps into the last word
+    const std::int32_t o0 = at & 31;
+    const u32 w0 = tile[i0 < 0 ? i0 + kWords : i0];
+    const u32 w1 = tile[i0 + 1 >= kWords ? i0 + 1 - kWords : i0 + 1];
+    const u64 z  = ((u64)w0 << 32) | (u64)w1;
+    const u64 u  = z >> (48 - o0 - 7 * bits);  // state 7 in the low 16 bits
+#pragma unroll
+    for (int j = 0; j < 8; ++j) s[j] = u32(u >> ((7 - j) * bits)) & 0xffffu;
+}
+
+// Two states decoded to one half2, with the low/high halves of the two decoded words interleaved
+// by one byte permute each instead of a mask + shift pair (same value, same add order).
+//
+// v_perm_b32 selector: one byte per output byte, low 3 bits select one of the 8 input bytes; the
+// second operand supplies table bytes 0-3 and the first operand bytes 4-7. So perm(x1, x0, ...)
+// interleaves the lows/highs of x0 and x1: 0x05040100 -> {x0.lo, x1.lo}, 0x07060302 -> {x0.hi,
+// x1.hi}. (A 16-bit nibble form, as first tried on dec09-moe-tile, selects the wrong bytes.)
+__device__ __forceinline__ __half2 mcg_2_perm(u32 state0, u32 state1) {
+    const u32 x0 = (state0 * 0xCBAC1FEDu & 0x8fff8fffu) ^ 0x3b603b60u;
+    const u32 x1 = (state1 * 0xCBAC1FEDu & 0x8fff8fffu) ^ 0x3b603b60u;
+    const u32 lo = __builtin_amdgcn_perm(x1, x0, 0x05040100u);  // {x0.lo, x1.lo}
+    const u32 hi = __builtin_amdgcn_perm(x1, x0, 0x07060302u);  // {x0.hi, x1.hi}
+    return __hadd2(h2_from_bits(lo), h2_from_bits(hi));
+}
+
+// lane_frags over the single-window state form (bits <= 3), for the verify decode path.
+template <int bits>
+__device__ __forceinline__ void lane_frags_window(const u32* __restrict__ tile, std::int32_t lane,
+                                                  __half2 (&f)[4]) {
+    u32 s[8];
+    lane_states_window<bits>(tile, lane, s);
+    f[0] = mcg_2_perm(s[0], s[1]);
+    f[1] = mcg_2_perm(s[2], s[3]);
+    f[2] = mcg_2_perm(s[4], s[5]);
+    f[3] = mcg_2_perm(s[6], s[7]);
 }
 
 // The (r, c) of state j for lane `lane` inside a 16x16 tile (for scatter paths).

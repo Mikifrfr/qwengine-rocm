@@ -51,6 +51,11 @@ inline constexpr std::int32_t kDflashRingCapacity  = 2048;
 inline constexpr std::int32_t kDflashAttnSplits    = 32;
 inline constexpr std::int32_t kDflashAttnSplitStride = kDflashHeadDim + 4;
 inline constexpr std::int32_t kDflashTopkTiles     = 64;
+// The fused draft head emits one exact top-16 per 128-column output chunk (the head is EXL3 and its
+// n is always a multiple of 128), so its tile count is n/128, not the 64 logit-stream tiles.
+inline constexpr std::int32_t kDflashHeadTiles = (dims::kVocab + 127) / 128;
+inline constexpr std::int32_t kDflashTopkTileCapacity =
+    kDflashHeadTiles > kDflashTopkTiles ? kDflashHeadTiles : kDflashTopkTiles;
 inline constexpr std::int32_t kDflashMaxSupplement = 512;
 
 // ---------------------------------------------------------------------------------------------
@@ -129,7 +134,7 @@ struct DFlashConfig {
            kDflashAttnSplitStride * sizeof(float);
 }
 [[nodiscard]] constexpr std::size_t dflash_topk_workspace_bytes() noexcept {
-    return std::size_t(kDflashDraftSlots) * kDflashTopkTiles * kDflashSelectorTopK *
+    return std::size_t(kDflashDraftSlots) * kDflashTopkTileCapacity * kDflashSelectorTopK *
            sizeof(unsigned long long);
 }
 
@@ -246,6 +251,11 @@ void dflash_topk16(const float* logits, std::int32_t rows, std::int32_t vocab,
                    std::int32_t* out_ids, hipStream_t stream,
                    const float* supp_logits = nullptr, const std::int32_t* supp_ids = nullptr,
                    const std::int32_t* supp_count_dev = nullptr);
+// Stage 2 only: merge `num_tiles` pre-sorted per-tile top-16 lists (the fused draft-head layout)
+// into the row top-16. `tile_ws` is [rows][num_tiles][kDflashSelectorTopK].
+void dflash_topk16_merge(const unsigned long long* tile_ws, std::int32_t rows,
+                         std::int32_t num_tiles, float* out_vals, std::int32_t* out_ids,
+                         hipStream_t stream);
 // Scores up to 512 supplement rows of the target lm_head (Q5_K/Q8_0/BF16) against BF16 x.
 void dflash_score_supplement(const hip_bfloat16* x, std::int32_t rows, const DFMat& lm_head,
                              const std::int32_t* supp_ids, const std::int32_t* supp_count_dev,

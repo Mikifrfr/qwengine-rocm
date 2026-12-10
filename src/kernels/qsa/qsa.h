@@ -230,6 +230,10 @@ void indexer_score_topk(const qsa_bf16* q_idx, const qsa_bf16* block_keys,
 // `gate_ld` overrides the row stride of `qkv` (9216 for the packed buffer, 8192 when the gate is
 // read straight from the q projection output); the gate column is always h*512 + 256 + d.
 // For small T the key range is split across qsa_attention_splits(T) workgroups with an FP32 merge.
+// At T = 2..8 the rows of a verify batch share their selected blocks: a union pass stages those
+// blocks' K/V rows once into VRAM (workspace) before the split kernel reads them, so the cold KV
+// tier is fetched once per block instead of once per row. Only used when the cache has a cold tier
+// (with every page hot the L2 already dedups the repeats) and Q4_0. Set QWR_QSA_UNION=0 to bypass.
 [[nodiscard]] std::int32_t qsa_attention_splits(std::int32_t tokens);
 [[nodiscard]] std::size_t qsa_attention_workspace_bytes(std::int32_t max_tokens);
 

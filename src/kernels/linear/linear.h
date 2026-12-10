@@ -42,6 +42,9 @@ enum class LinearEpilogue : std::uint8_t {
     SharedScale,
     SiluQuarter,
     GrMix,
+    // Draft-only: emit the exact per-128-column top-16 keys instead of the dense row. Used by the
+    // DFlash draft head so the 166k-vocabulary logits never touch memory; linear_q() never sees it.
+    TopKTiles,
 };
 
 const char* linear_epilogue_name(LinearEpilogue epilogue);

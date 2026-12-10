@@ -147,6 +147,13 @@ void moe_route_prefill(const float* router_logits, std::int32_t router_ld,
                        const float* shared_logits, std::int32_t T, std::int32_t* idx, float* wts,
                        float* sh_gate, std::int32_t* counts, hipStream_t stream);
 
+// Decode routing: the same top-k kernel without the per-layer `counts` memset/atomics (the decode
+// path never consumes the expert histogram). Bit-identical idx/wts/sh_gate; one launch instead of
+// two graph nodes per layer.
+void moe_route_topk(const float* router_logits, std::int32_t router_ld,
+                    const float* shared_logits, std::int32_t T, std::int32_t* idx, float* wts,
+                    float* sh_gate, hipStream_t stream);
+
 void moe_prefill(const std::uint16_t* x_bf16, const float* router_logits, std::int32_t router_ld,
                  const float* shared_logits, std::int32_t T, const IqExperts& experts,
                  const float* y_shared, const float* inj, float* X,

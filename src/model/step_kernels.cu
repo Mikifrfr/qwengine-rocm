@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/top2.cuh"
 
 #include <stdexcept>
 
@@ -15,14 +16,12 @@ static_assert(kThreads * int(sizeof(float)) < 64 * 1024, "sample LDS budget");
 static_assert(kThreads * int(sizeof(std::int32_t)) < 64 * 1024, "sample index LDS budget");
 static_assert(32 * int(sizeof(unsigned long long)) < 64 * 1024, "reduction LDS budget");
 
+// The lm_head chunk epilogue packs the same key, so both paths pick the same token.
 __device__ __forceinline__ unsigned long long order_key(float s, std::int32_t id) {
-    const std::uint32_t f = __float_as_uint(s);
-    const std::uint32_t o = (f & 0x80000000u) ? ~f : (f | 0x80000000u);
-    return (static_cast<unsigned long long>(o) << 32) |
-           static_cast<unsigned long long>(0xFFFFFFFFu - std::uint32_t(id));
+    return kernels::top2_order_key(s, id);
 }
 __device__ __forceinline__ std::int32_t key_id(unsigned long long k) {
-    return std::int32_t(0xFFFFFFFFu - std::uint32_t(k & 0xFFFFFFFFu));
+    return kernels::top2_key_id(k);
 }
 
 __device__ __forceinline__ unsigned long long warp_max_key(unsigned long long v) {
@@ -176,6 +175,43 @@ __global__ void ar_advance_kernel(const float* src, float* dst, StepOutDev* out,
 }
 
 // ---- single-workgroup raw greedy -------------------------------------------------------------
+// Tail shared by both verify entry points: first-mismatch accept, licensed tokens, length, GDN
+// commit, optional MTP alignment. Runs in thread 0 after `out->target[0..T)` is filled.
+__device__ __forceinline__ void greedy_accept_finish(int32_t T, const StepInDev* in,
+                                                     StepOutDev* out, StepScratch* scratch,
+                                                     kernels::GdnStepControl* gdn_control,
+                                                     const kernels::SamplingConfig* config,
+                                                     int32_t do_mtp) {
+    const int32_t k = T - 1;
+    int32_t extent  = in->k;
+    if (extent < 0) extent = 0;
+    if (extent > k) extent = k;
+    int32_t a = 0;
+    while (a < extent && out->target[a] == in->drafts[a]) ++a;
+    const int32_t terminal = out->target[a];
+    for (int32_t i = 0; i <= k; ++i) out->licensed[i] = 0;
+    for (int32_t i = 0; i < a; ++i) out->licensed[i] = in->drafts[i];
+    out->licensed[a]    = terminal;
+    const int32_t prod  = a + 1;
+    out->licensed_count = prod;
+    out->accepted       = a;
+    out->anchor         = terminal;
+    out->length         = in->length + prod;
+    if (config->token_counts) {
+        for (int32_t i = 0; i < prod; ++i) atomicAdd(&config->token_counts[out->licensed[i]], 1);
+    }
+    gdn_control->commit = prod;
+    if (do_mtp) {
+        const int32_t p0 = in->positions[0];
+        for (int32_t j = 0; j < T; ++j) {
+            scratch->alignment_ids[j] = j < a ? in->tokens[j + 1] : terminal;
+        }
+        scratch->bridge_pos = p0 + a;
+#pragma unroll
+        for (int32_t j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + a + 1 + j;
+    }
+}
+
 __global__ __launch_bounds__(kThreads) void greedy_decode_1_kernel(
     const float* __restrict__ logits, int32_t vocab, const StepInDev* __restrict__ in,
     StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
@@ -232,34 +268,51 @@ __global__ __launch_bounds__(kThreads) void greedy_verify_accept_kernel(
         __syncthreads();
     }
     if (tid != 0) return;
-    const int32_t k = T - 1;
-    int32_t extent  = in->k;
-    if (extent < 0) extent = 0;
-    if (extent > k) extent = k;
-    int32_t a = 0;
-    while (a < extent && out->target[a] == in->drafts[a]) ++a;
-    const int32_t terminal = out->target[a];
-    for (int32_t i = 0; i <= k; ++i) out->licensed[i] = 0;
-    for (int32_t i = 0; i < a; ++i) out->licensed[i] = in->drafts[i];
-    out->licensed[a]    = terminal;
-    const int32_t prod  = a + 1;
-    out->licensed_count = prod;
-    out->accepted       = a;
-    out->anchor         = terminal;
-    out->length         = in->length + prod;
-    if (config->token_counts) {
-        for (int32_t i = 0; i < prod; ++i) atomicAdd(&config->token_counts[out->licensed[i]], 1);
-    }
-    gdn_control->commit = prod;
-    if (do_mtp) {
-        const int32_t p0 = in->positions[0];
-        for (int32_t j = 0; j < T; ++j) {
-            scratch->alignment_ids[j] = j < a ? in->tokens[j + 1] : terminal;
+    greedy_accept_finish(T, in, out, scratch, gdn_control, config, do_mtp);
+}
+
+// Raw-greedy verify from the head's per-chunk top-2 keys: no FP32 logits matrix is touched. The
+// chunk maxima are merged in the same key order as the full-row reduction above, so `target` and
+// the accepted length are identical.
+__global__ __launch_bounds__(kThreads) void greedy_verify_accept_chunks_kernel(
+    const kernels::Exl3HeadChunk* __restrict__ chunks, int32_t T, int32_t chunk_count,
+    const StepInDev* __restrict__ in, StepOutDev* __restrict__ out,
+    StepScratch* __restrict__ scratch, kernels::GdnStepControl* __restrict__ gdn_control,
+    const kernels::SamplingConfig* __restrict__ config, int32_t do_mtp) {
+    kernels::pdl_wait();
+    kernels::pdl_trigger();
+    chunks = kernels::pdl_coherent(chunks);
+    in     = kernels::pdl_coherent(in);
+    __shared__ unsigned long long red_best[32];
+    __shared__ unsigned long long red_second[32];
+    const int tid = int(threadIdx.x);
+    for (int32_t col = 0; col < T; ++col) {
+        const kernels::Exl3HeadChunk* row = chunks + std::size_t(col) * std::size_t(chunk_count);
+        unsigned long long best = 0ull, second = 0ull;
+        for (int32_t i = tid; i < chunk_count; i += kThreads) {
+            kernels::top2_push(best, second, row[i].best);
+            kernels::top2_push(best, second, row[i].second);
         }
-        scratch->bridge_pos = p0 + a;
-#pragma unroll
-        for (int32_t j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + a + 1 + j;
+        kernels::top2_wave(best, second);
+        if ((tid & 31) == 0) {
+            red_best[tid >> 5]   = best;
+            red_second[tid >> 5] = second;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            best   = red_best[tid];
+            second = red_second[tid];
+            kernels::top2_wave(best, second);
+        }
+        if (tid == 0) {
+            out->target[col]     = kernels::top2_key_id(best);
+            out->target_gap[col] = kernels::top2_key_value(best) -
+                                   kernels::top2_key_value(second);
+        }
+        __syncthreads();
     }
+    if (tid != 0) return;
+    greedy_accept_finish(T, in, out, scratch, gdn_control, config, do_mtp);
 }
 
 __global__ __launch_bounds__(kThreads) void greedy_draft_advance_kernel(
@@ -615,6 +668,20 @@ void step_greedy_verify_accept(const float* logits, std::int32_t T, std::int32_t
                                const kernels::SamplingConfig* config, bool do_mtp, hipStream_t s) {
     greedy_verify_accept_kernel<<<1, kThreads, 0, s>>>(logits, T, vocab, in, out, scratch,
                                                        gdn_control, config, do_mtp ? 1 : 0);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_greedy_verify_accept_chunks(const kernels::Exl3HeadChunk* chunks, std::int32_t T,
+                                      std::int32_t chunk_count, const StepInDev* in,
+                                      StepOutDev* out, StepScratch* scratch,
+                                      kernels::GdnStepControl* gdn_control,
+                                      const kernels::SamplingConfig* config, bool do_mtp,
+                                      hipStream_t s) {
+    if (chunks == nullptr || chunk_count <= 0) {
+        throw std::invalid_argument("step_greedy_verify_accept_chunks: bad chunk buffer");
+    }
+    greedy_verify_accept_chunks_kernel<<<1, kThreads, 0, s>>>(chunks, T, chunk_count, in, out,
+                                                              scratch, gdn_control, config,
+                                                              do_mtp ? 1 : 0);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const std::int32_t* id_map,
