@@ -628,10 +628,16 @@ void test_device_chi_square(int vocab) {
 // [7] fully-accepted round: the bonus token is bit-identical to the plain T=1 sampler
 
 void test_bonus_matches_plain_sampler(int vocab) {
-    std::vector<float> logits(static_cast<std::size_t>(vocab), -30.0f);
-    for (int j = 0; j < 20; ++j) {
-        const std::int32_t id = (j * 23 + 7) % vocab;
-        logits[static_cast<std::size_t>(id)] = -0.15f * static_cast<float>(j);
+    // Columns 0 and 1 (the bonus) are separate logits rows; both hold the same distribution so a
+    // fully accepted round's bonus must be the plain draw at that row's position. The verifier
+    // strides rows by token_domain, so this is a compact [2][vocab] matrix.
+    std::vector<float> logits(static_cast<std::size_t>(2) * vocab, -30.0f);
+    for (int row = 0; row < 2; ++row) {
+        for (int j = 0; j < 20; ++j) {
+            const std::int32_t id = (j * 23 + 7) % vocab;
+            logits[static_cast<std::size_t>(row) * vocab + static_cast<std::size_t>(id)] =
+                -0.15f * static_cast<float>(j);
+        }
     }
     const Dist p = build_target(logits, vocab, 1.0f, 0.0f, 1.0f);
 
@@ -742,10 +748,14 @@ struct OneRound {
 
 void test_seed_and_proposal_contract(int vocab) {
     constexpr int k = 1;
-    std::vector<float> logits(static_cast<std::size_t>(vocab), -30.0f);
-    for (int j = 0; j < 20; ++j) {
-        const std::int32_t id = (j * 23 + 7) % vocab;
-        logits[static_cast<std::size_t>(id)] = -0.15f * static_cast<float>(j);
+    constexpr int cols = k + 1;
+    std::vector<float> logits(static_cast<std::size_t>(cols) * vocab, -30.0f);
+    for (int row = 0; row < cols; ++row) {
+        for (int j = 0; j < 20; ++j) {
+            const std::int32_t id = (j * 23 + 7) % vocab;
+            logits[static_cast<std::size_t>(row) * vocab + static_cast<std::size_t>(id)] =
+                -0.15f * static_cast<float>(j);
+        }
     }
     const Dist p = build_target(logits, vocab, 1.0f, 0.0f, 1.0f);
     // q differs from p only by moving 1e-3 of mass off the argmax, so q(argmax) < p(argmax) and the

@@ -1,9 +1,9 @@
 // Port of ext/qwengine/src/kernels/head/speculative_round.cu to HIP.
 //
-// Single-request chain verification over FP32 logits [k+1][248320]. Trees, sparse proposals, KV
-// compaction and batch > 1 are not part of this engine. The sampling math is bit-for-bit the
-// upstream contract: exact truncated target distributions, Leviathan et al. acceptance, residual
-// correction, bonus draw.
+// Single-request chain verification over FP32 logits [k+1][token_domain] (row-major; production
+// token_domain == kVocab). Trees, sparse proposals, KV compaction and batch > 1 are not part of
+// this engine. The sampling math is bit-for-bit the upstream contract: exact truncated target
+// distributions, Leviathan et al. acceptance, residual correction, bonus draw.
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/head/head.h"
@@ -513,8 +513,12 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
     const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
     const SamplingWorkspace scratch   = layout.bind(workspace);
     const dim3 partial_grid(static_cast<unsigned int>(num_tiles), static_cast<unsigned int>(cols));
+    // `logits` is [k+1][token_domain] row-major for this API: the caller may pass a compact
+    // token_domain-wide matrix (tests do), and production passes token_domain == dims::kVocab so
+    // the physical row width is unchanged there. Striding by dims::kVocab unconditionally made
+    // every column past the first read outside a compact buffer.
     speculative_sampling_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
-        logits, drafts, current_extent, config, token_domain, dims::kVocab, k, num_tiles,
+        logits, drafts, current_extent, config, token_domain, token_domain, k, num_tiles,
         exact ? 1 : 0, target_support, scratch);
     QWR_HIP_CHECK(hipGetLastError());
     const dim3 final_grid(1u, static_cast<unsigned int>(cols));
