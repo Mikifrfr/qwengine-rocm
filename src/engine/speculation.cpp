@@ -471,6 +471,8 @@ SampledSpecDecision evaluate_sampled_spec(const SampledSpecConfig& config,
         d.passthrough = true;
         d.source      = proposed_source;
         d.k           = std::max(proposed_k, 0);
+        // Report the controller's own draft decision; the caller still executes it verbatim.
+        d.draft       = d.source != SpecSource::None && d.k > 0;
         return d;
     }
     if (!config.enabled) {

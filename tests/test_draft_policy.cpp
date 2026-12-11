@@ -169,8 +169,12 @@ void test_threshold_edges() {
     require(decision.k == 3, "prefix keeps three drafts");
     require(decision.aborted_at == 4, "abort at fourth position");
     require(near(decision.prefix_prob, 0.9 * 0.8 * 0.7, 1e-6), "cumulative prefix probability");
-    require(near(decision.expected_tokens, 3.16, 1e-6), "expected tokens");
-    require(near(decision.expected_accept, 2.16, 1e-6), "expected accepted drafts");
+    // Expected accepted drafts are the chain expectation, not the sum of per-position marginals:
+    // a_i = q_i(top1) * (1 - entropy_weight * H_i) = q_i * 0.9 here, and position i only counts
+    // when every earlier draft survived, so tokens = 1 + a1 + a1*a2 + a1*a2*a3.
+    require(near(decision.expected_tokens, 2.760615956170559, 1e-6), "expected tokens");
+    require(near(decision.expected_accept, 1.760615956170559, 1e-6),
+            "expected accepted drafts");
     require(decision.expected_tokens_per_round > 0.0, "positive tok/rd estimate");
     require(decision.reason == DraftAbortReason::PrefixBelowThreshold, "threshold reason");
 
