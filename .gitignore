@@ -9,3 +9,25 @@ build-install/
 *.exe
 compile_commands.json
 .cache/
+
+# --- security / bloat (2026-12-11) ---
+# local secrets and environments
+.env
+.env.*
+*.key
+*.pem
+secrets*
+# model weights and large artifacts
+*.exl3
+*.gguf
+*.safetensors
+*.bin
+# local worktrees, sandbox data, benchmark logs
+qw-worktrees/
+data/
+logs/
+*.log
+# local launchers may contain tokens
+*.bat
+!build-local.bat
+!qwengine-rocm.bat
