@@ -187,7 +187,11 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
     step_sample(ws.logits, dims::kVocab, config_dev_, position, k::kSamplePurposeDraft,
                 &scratch_->mtp_token[0], s);
     step_ar_advance(nullptr, nullptr, out_dev_, scratch_, slot, s);
-    if (dist) dist->n = 0;
+    // `dist` lives in the StepRunner device arena (dev_layout()), so a host store here faults
+    // with 0xC0000005 whenever the sampled body runs under hipStreamBeginCapture (the MTP warmup
+    // captures both greedy banks). Keep the whole captured body device-only: the point-mass marker
+    // is zeroed by a kernel node; the eager sampled path behaves identically.
+    if (dist) step_draft_dist_reset(dist, s);
     (void)w;
 }
 

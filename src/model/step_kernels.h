@@ -83,6 +83,7 @@ void step_logit_gaps(const float* logits, std::int32_t rows, StepOutDev* out, hi
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, hipStream_t s);
 void step_mtp_transition(const StepInDev* in, const StepOutDev* out, std::int32_t T,
                          StepScratch* scratch, hipStream_t s);
+void step_draft_dist_reset(kernels::DraftDistribution* dist, hipStream_t s);
 void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hipStream_t s);
 void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* qkv, hip_bfloat16* q_idx, float* inj,
                          const float* x_mtp, const StepOutDev* out, float* x_ar, hipStream_t s);

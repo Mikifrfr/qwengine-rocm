@@ -105,6 +105,13 @@ __global__ void mtp_transition_kernel(const StepInDev* in, const StepOutDev* out
     if (j == 0) scratch->bridge_pos = in->positions[0] + A;
 }
 
+// Marks a sampled draft as a point mass. This must be a device write: `dist` points into the
+// StepRunner device arena, and the sampled branch is executed once inside the capture of the
+// non-greedy bank during MTP warmup, where a host store to that pointer faults.
+__global__ void draft_dist_reset_kernel(kernels::DraftDistribution* dist) {
+    if (dist != nullptr && threadIdx.x == 0) dist->n = 0;
+}
+
 __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, float* dst) {
     const int32_t A = out->accepted;
     const float4* s = reinterpret_cast<const float4*>(src + std::size_t(A) * dims::kStreamHidden);
@@ -638,6 +645,10 @@ void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control
 void step_mtp_transition(const StepInDev* in, const StepOutDev* out, int32_t T,
                          StepScratch* scratch, hipStream_t s) {
     mtp_transition_kernel<<<1, 32, 0, s>>>(in, out, T, scratch);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void step_draft_dist_reset(kernels::DraftDistribution* dist, hipStream_t s) {
+    draft_dist_reset_kernel<<<1, 32, 0, s>>>(dist);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hipStream_t s) {
