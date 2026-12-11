@@ -64,13 +64,91 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             const SamplingConfig* config, const std::int32_t* positions, std::int32_t purpose,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes, hipStream_t stream);
 
-// The truncated distribution a draft token was drawn from (ids, descending probability).
-inline constexpr std::int32_t kDraftSupport = 20;
+// The truncated distribution a draft token was drawn from (ids, descending probability), and the
+// maximum proposal support the verifier consumes. 20 was the old value; a caller may now retain up
+// to 32 candidates from its selector (the caller owns proposal expansion). The list must be
+// normalized over n entries and every proposed token must appear with probs[i] > 0.
+inline constexpr std::int32_t kDraftSupport = 32;
 struct alignas(16) DraftDistribution {
     std::int32_t n                 = 0;
     std::int32_t ids[kDraftSupport] = {};
     float probs[kDraftSupport]      = {};
 };
+
+// Exact sampled verification (temperature >= 0). The target support is the semantic top-20 the
+// plain T=1 sampler (step_kernels.cu sample_kernel) always ranks, independent of the requested
+// top_k. `target_support` may only lower that width; a wider target would no longer be the marginal
+// the deployed sampler emits. A proposal q may list up to kDraftSupport (32) candidates even though
+// p keeps 20; tokens of q outside p are always rejected and add no residual mass, which keeps the
+// emitted marginal exactly p (the residual is enumerated over p only).
+inline constexpr std::int32_t kSpecTargetSupport = 20;
+inline constexpr std::int32_t kSpecProposalSupport = kDraftSupport;
+
+struct SpeculativeSamplingOptions {
+    // 1 = matched exact sampled verifier (target support and RNG keys match the plain sampler);
+    // 0 = legacy behaviour (the default: a default-constructed options object is inert). A null
+    // options pointer falls back to QWR_SPEC_SAMPLED=1, the production gate.
+    std::int32_t sampled        = 0;
+    std::int32_t target_support = kSpecTargetSupport;  // [1, kSpecTargetSupport]
+    // Maximum proposal entries consumed; q.n above this (or above kDraftSupport) is a contract
+    // violation. The default accepts the full 32-wide selector support.
+    std::int32_t proposal_support = kSpecProposalSupport;  // [1, kSpecProposalSupport]
+    // 1 = enforce the proposal contract on device: ids distinct, probs strictly positive,
+    // descending, and normalized (sum == 1 within 2e-4). A violating draft is rejected; it is
+    // never silently renormalized, because q must be the exact distribution the draft was drawn
+    // from for the residual identity to hold. 0 skips the check for callers that guarantee it.
+    std::int32_t validate_proposal = 1;
+    // Deterministic test/replay seed path. When use_seed != 0 the exact path keys every draw with
+    // `seed` instead of config->seed; config->seed (and therefore the plain sampler) is untouched.
+    // Both fields are ignored in legacy and greedy modes. This lets host/GPU tests compare runs
+    // without mutating the SamplingConfig and lets a caller reproduce one speculative round.
+    std::int32_t use_seed = 0;
+    std::uint64_t seed    = 0;
+};
+
+// Plain-sampler RNG, byte-identical to step_kernels.cu's `uniform01(seed, pos, purpose)`:
+// splitmix64(seed ^ (uint32(position) << 32) ^ uint32(purpose)), 24 bits mantissa-free [0,1).
+// The exact verifier keys every draw this way, so (seed, position, kSamplePurposeDecode) is exactly
+// the uniform the plain T=1 path uses for the token at that position.
+//
+// Stream semantics (documented contract):
+//   * Every exact draw is a pure function of (seed, absolute token position, purpose); there is no
+//     mutable RNG state, so HIP-graph replay and identical re-runs produce identical tokens.
+//   * Column i drafts the token produced at position L+i: accept and the (fully accepted) bonus use
+//     kSamplePurposeDecode at L+i, exactly the plain T=1 key for that position; correction uses
+//     kSamplePurposeSpeculativeCorrection at L+i, a separate key. The last column's bonus is keyed
+//     at L+extent. Draft proposal draws use kSamplePurposeDraft at the token's position.
+//   * Consequence: a fully accepted round's bonus token is bit-identical to a plain T=1 draw at the
+//     same (seed, position). Switching plain <-> speculative decode does not shift the stream for
+//     positions emitted by the plain path; speculative-only draws use purposes 2..5 and never reuse
+//     the plain key. The plain sampler's distribution is not altered by this mode.
+//   * use_seed/seed above replace only `seed`; positions and purposes are unchanged.
+#if defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
+#    define QWR_SPEC_HD __host__ __device__ inline
+#else
+#    define QWR_SPEC_HD inline
+#endif
+
+QWR_SPEC_HD unsigned long long spec_stream_key(unsigned long long seed, std::int32_t position,
+                                               std::int32_t purpose) {
+    return seed ^ (static_cast<unsigned long long>(static_cast<std::uint32_t>(position)) << 32) ^
+           static_cast<unsigned long long>(static_cast<std::uint32_t>(purpose));
+}
+
+QWR_SPEC_HD unsigned long long spec_splitmix64(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+QWR_SPEC_HD float spec_uniform(unsigned long long seed, std::int32_t position,
+                               std::int32_t purpose) {
+    const unsigned long long v = spec_splitmix64(spec_stream_key(seed, position, purpose));
+    return static_cast<float>((v >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+#undef QWR_SPEC_HD
 
 void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_domain,
                    std::int32_t row_stride, const std::int32_t* id_map,
@@ -101,7 +179,8 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         std::int32_t* licensed_tokens, std::int32_t* licensed_count,
                         std::int32_t* accepted, void* workspace, std::size_t workspace_bytes,
                         hipStream_t stream, const DraftDistribution* draft_dist = nullptr,
-                        const std::int32_t* draft_kind = nullptr);
+                        const std::int32_t* draft_kind = nullptr,
+                        const SpeculativeSamplingOptions* options = nullptr);
 
 void mtp_prepare_next_round(const std::int32_t* verify_ids, std::int32_t k,
                             const std::int32_t* next_anchor, const std::int32_t* accepted,

@@ -4,7 +4,9 @@
 #include "core/model_dims.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/top2.cuh"
+#include "kernels/head/sampling_device.cuh"
 
+#include <cstdlib>
 #include <stdexcept>
 
 namespace qwr::model {
@@ -345,19 +347,11 @@ __global__ __launch_bounds__(kThreads) void greedy_draft_advance_kernel(
 }
 
 // ---- sampled T=1 ------------------------------------------------------------------------------
-__device__ __forceinline__ std::uint64_t splitmix(std::uint64_t& state) {
-    state += 0x9E3779B97F4A7C15ull;
-    std::uint64_t z = state;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    return z ^ (z >> 31);
-}
+// One source of truth for the counter RNG: the plain sampler and the matched-support residual
+// sampler both call spec_uniform01 (same seed ^ position<<32 ^ purpose hash, 24-bit draw).
 __device__ __forceinline__ float uniform01(std::uint64_t seed, std::int32_t pos,
                                            std::int32_t purpose) {
-    std::uint64_t s = seed ^ (std::uint64_t(std::uint32_t(pos)) << 32) ^
-                      std::uint64_t(std::uint32_t(purpose));
-    const std::uint64_t v = splitmix(s);
-    return float((v >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+    return spec::spec_uniform01(seed, pos, purpose);
 }
 
 __global__ __launch_bounds__(kThreads) void sample_kernel(const float* __restrict__ logits,
@@ -471,6 +465,89 @@ __global__ __launch_bounds__(kThreads) void sample_kernel(const float* __restric
     }
     out[0] = picked;
     if (counts) atomicAdd(&const_cast<std::int32_t*>(counts)[picked], 1);
+}
+
+// ---- matched-support speculative sampling ------------------------------------------------------
+// One workgroup per row: the same exact warp-bitonic top-`cap` merge as the speculative partial
+// scan, then the sampler's own normalization on thread 0. The output is the canonical p/q object
+// both the verifier and the draft policy can compare.
+__global__ __launch_bounds__(kThreads) void spec_build_support_kernel(
+    const float* __restrict__ logits, int32_t rows, int32_t row_stride, int32_t vocab,
+    const kernels::SamplingConfig* __restrict__ cfg, const std::int32_t* __restrict__ overlay,
+    int32_t overlay_len, kernels::DraftDistribution* __restrict__ out) {
+    const int row = int(blockIdx.x);
+    if (row >= rows) { return; }
+    const kernels::SamplingConfig c = *cfg;
+    const bool greedy               = !(c.temperature > 0.0f);
+    const int cap = greedy ? 1 : spec::spec_candidate_cap(c, vocab);
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* x = logits + std::size_t(row) * std::size_t(row_stride);
+
+    // The plain sampler's canonical width is 20; the warp merge below is a top-20 network, so this
+    // builder's lane guards are pinned to kTargetSupportCap (independent of kDraftSupport = 32,
+    // which is only the proposal/distribution capacity).
+    __shared__ unsigned long long warp_keys[kThreads / 32][spec::kTargetSupportCap];
+    unsigned long long top = 0ull;
+    for (int base = warp * 32; base < vocab; base += kThreads) {
+        const int v = base + lane;
+        unsigned long long key = 0ull;
+        if (v < vocab) {
+            const float adjusted = spec::spec_adjusted_logit(x[v], v, c, overlay, overlay_len);
+            key                  = spec::spec_order_key(adjusted, v);
+        }
+        top = kernels::sampling_warp_merge_top20_from32(top, key, cap, lane);
+    }
+    if (lane < spec::kTargetSupportCap) { warp_keys[warp][lane] = top; }
+    __syncthreads();
+
+    __shared__ float support_val[spec::kTargetSupportCap];
+    __shared__ std::int32_t support_idx[spec::kTargetSupportCap];
+    __shared__ float support_prob[spec::kTargetSupportCap];
+    if (warp == 0) {
+        unsigned long long merged =
+            (lane < spec::kTargetSupportCap) ? warp_keys[0][lane] : 0ull;
+        // Keep this loop rolled: unrolling 31 warp merges costs ~14k static instructions for a
+        // 31-iteration dynamic loop and thrashes the instruction cache.
+        for (int w = 1; w < kThreads / 32; ++w) {
+            const unsigned long long cand =
+                (lane < spec::kTargetSupportCap) ? warp_keys[w][lane] : 0ull;
+            merged = kernels::sampling_warp_merge_top20(merged, cand, lane);
+        }
+        if (lane < cap) {
+            support_val[lane] = spec::spec_key_value(merged);
+            support_idx[lane] = spec::spec_key_id(merged);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        spec::spec_normalize_sorted_to(c, support_val, support_idx, cap, support_prob,
+                                       out[row]);
+    }
+}
+
+__global__ __launch_bounds__(32) void spec_build_union_kernel(
+    const kernels::DraftDistribution* __restrict__ p,
+    const kernels::DraftDistribution* __restrict__ q, SpecCandidateUnion* __restrict__ out,
+    int32_t rows) {
+    const int row = int(blockIdx.x);
+    if (row >= rows || threadIdx.x != 0) { return; }
+    spec::spec_union_build(p[row], q[row], out[row]);
+}
+
+__global__ void spec_sample_residual_kernel(const SpecCandidateUnion* __restrict__ unions,
+                                            int32_t rows, unsigned long long seed,
+                                            const std::int32_t* __restrict__ positions,
+                                            const std::int32_t* __restrict__ fallback,
+                                            std::int32_t* __restrict__ out) {
+    const int row = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (row >= rows) { return; }
+    const SpecCandidateUnion& u = unions[row];
+    const float r = spec::spec_uniform01(seed, positions[row],
+                                         kernels::kSamplePurposeSpeculativeCorrection);
+    const std::int32_t fb = fallback != nullptr ? fallback[row] : (u.n > 0 ? u.ids[0] : -1);
+    out[row]              = spec::spec_pick_residual(u, r, fb);
 }
 
 __global__ void ablate_delta_add_kernel(float* __restrict__ X, const float* __restrict__ delta,
@@ -696,6 +773,59 @@ void step_sample(const float* logits, std::int32_t vocab, const kernels::Samplin
                  const std::int32_t* position, std::int32_t purpose, std::int32_t* out,
                  hipStream_t s) {
     sample_kernel<<<1, kThreads, 0, s>>>(logits, vocab, config, position, purpose, out);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+bool step_spec_sampled_enabled() {
+    const char* v = std::getenv("QWR_SPEC_SAMPLED");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
+std::size_t step_spec_support_bytes(std::int32_t rows) {
+    if (rows <= 0) { throw std::invalid_argument("step_spec_support_bytes: rows must be > 0"); }
+    return sizeof(kernels::DraftDistribution) * static_cast<std::size_t>(rows);
+}
+
+std::size_t step_spec_union_bytes(std::int32_t rows) {
+    if (rows <= 0) { throw std::invalid_argument("step_spec_union_bytes: rows must be > 0"); }
+    return sizeof(SpecCandidateUnion) * static_cast<std::size_t>(rows);
+}
+
+void step_spec_build_support(const float* logits, std::int32_t rows, std::int32_t row_stride,
+                             std::int32_t vocab, const kernels::SamplingConfig* config,
+                             kernels::DraftDistribution* out, const std::int32_t* overlay,
+                             std::int32_t overlay_len, hipStream_t s) {
+    if (logits == nullptr || config == nullptr || out == nullptr) {
+        throw std::invalid_argument("step_spec_build_support: null buffer");
+    }
+    if (rows <= 0 || vocab <= 0 || row_stride < vocab || overlay_len < 0) {
+        throw std::invalid_argument("step_spec_build_support: bad geometry");
+    }
+    spec_build_support_kernel<<<unsigned(rows), kThreads, 0, s>>>(
+        logits, rows, row_stride, vocab, config, overlay, overlay_len, out);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void step_spec_build_union(const kernels::DraftDistribution* p,
+                           const kernels::DraftDistribution* q, SpecCandidateUnion* out,
+                           std::int32_t rows, hipStream_t s) {
+    if (p == nullptr || q == nullptr || out == nullptr) {
+        throw std::invalid_argument("step_spec_build_union: null buffer");
+    }
+    if (rows <= 0) { throw std::invalid_argument("step_spec_build_union: rows must be > 0"); }
+    spec_build_union_kernel<<<unsigned(rows), 32, 0, s>>>(p, q, out, rows);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void step_spec_sample_residual(const SpecCandidateUnion* unions, std::int32_t rows,
+                               unsigned long long seed, const std::int32_t* positions,
+                               const std::int32_t* fallback, std::int32_t* out, hipStream_t s) {
+    if (unions == nullptr || positions == nullptr || out == nullptr) {
+        throw std::invalid_argument("step_spec_sample_residual: null buffer");
+    }
+    if (rows <= 0) { throw std::invalid_argument("step_spec_sample_residual: rows must be > 0"); }
+    const unsigned grid = unsigned((rows + 127) / 128);
+    spec_sample_residual_kernel<<<grid, 128, 0, s>>>(unions, rows, seed, positions, fallback, out);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,

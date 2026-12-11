@@ -9,6 +9,7 @@
 #include "kernels/head/head.h"
 #include "kernels/head/sampling_device.cuh"
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -52,12 +53,182 @@ speculative_store_accept_result(const std::int32_t* drafts, std::int32_t k,
     }
 }
 
+// Exact-sampled adjustment, written exactly like the plain T=1 sampler (step_kernels.cu
+// sample_kernel): a single fused subtraction so penalties cannot change p by association order.
+__device__ __forceinline__ float spec_adjusted_logit_exact(float raw, int v,
+                                                           const SamplingConfig& c,
+                                                           const std::int32_t* overlay,
+                                                           int overlay_len) {
+    if (c.presence_penalty == 0.0f && c.frequency_penalty == 0.0f) { return raw; }
+    int cnt = c.token_counts != nullptr ? c.token_counts[v] : 0;
+    for (int j = 0; j < overlay_len; ++j) {
+        if (overlay[j] == v) { ++cnt; }
+    }
+    float x = raw;
+    if (cnt > 0) { x -= c.presence_penalty + c.frequency_penalty * static_cast<float>(cnt); }
+    return x;
+}
+
+// Target-support normalization replicated from the plain T=1 sampler, bit for bit:
+// normalize by z, min-p on normalized probabilities, top-p on the normalized cumulative, then
+// renormalize the retained support. This makes the verifier's *support set* identical to the plain
+// path's (a boundary token cannot be included/excluded differently by a rounding ulp), which is the
+// "matched temp/top_k=20 support" contract. top_k is deliberately ignored: the plain sampler always
+// ranks K=20.
+__device__ inline void spec_normalize_support_matched(const SamplingConfig& cfg, const float* cand_val,
+                                                      float* prob, int* n_support, int n) {
+    if (threadIdx.x == 0) {
+        const float inv_t = 1.0f / cfg.temperature;
+        const float mx    = cand_val[0];
+        float z           = 0.0f;
+        for (int j = 0; j < n; ++j) {
+            prob[j] = __expf((cand_val[j] - mx) * inv_t);
+            z += prob[j];
+        }
+        float maxp = 0.0f;
+        for (int j = 0; j < n; ++j) {
+            prob[j] /= z;
+            maxp = fmaxf(maxp, prob[j]);
+        }
+        int support = n;
+        if (cfg.min_p > 0.0f) {
+            while (support > 1 && prob[support - 1] < cfg.min_p * maxp) { --support; }
+        }
+        if (cfg.top_p < 1.0f) {
+            float cum = 0.0f;
+            int keep  = 1;
+            for (int j = 0; j < support; ++j) {
+                cum += prob[j];
+                keep = j + 1;
+                if (cum >= cfg.top_p) { break; }
+            }
+            support = keep;
+        }
+        float sum = 0.0f;
+        for (int j = 0; j < support; ++j) { sum += prob[j]; }
+        for (int j = 0; j < support; ++j) { prob[j] /= sum; }
+        *n_support = support;
+    }
+    __syncthreads();
+}
+
+// Inverse-CDF over the retained support with the plain T=1 sampler's exact comparison: the
+// probabilities were already divided by the retained sum in spec_normalize_support_matched, and the
+// loop accumulates them exactly like sample_kernel (`acc += probs[j]/sum; if (u < acc)`). This makes
+// a fully-accepted round's bonus token bit-identical to a plain decode at the same position.
+__device__ __forceinline__ int spec_pick_bonus(const int* cand_idx, const float* prob, int n,
+                                               float u) {
+    float acc = 0.0f;
+    int row   = cand_idx[n - 1];
+    for (int j = 0; j < n; ++j) {
+        acc += prob[j];
+        if (u < acc) { return cand_idx[j]; }
+    }
+    return row;
+}
+
+// The exact stochastic verification walk. `exact` selects the matched plain-sampler RNG keys and the
+// strict proposal contract:
+//   * accept draft d with u < min(1, p(d)/q(d)), u = plain-uniform at the token's position;
+//   * on rejection draw x ~ max(0, p - q) / Z over the retained target support (q = delta_d when the
+//     draft is a fixed/point-mass proposal).
+// The emitted marginal is exactly p: P(X=x) = min(p,q) + (1 - sum min(p,q)) * r(x) = p.
+// p is the truncated top-20 target; q may be wider (up to kDraftSupport = 32) and may extend outside
+// p's support. Proposals outside p are always rejected (p(d) = 0) and contribute no residual mass,
+// so Z equals the rejection mass exactly.
+__device__ __forceinline__ void speculative_accept_walk(
+    const std::int32_t* drafts, std::int32_t extent, std::int32_t k, bool exact,
+    const SamplingConfig& cfg, const SamplingWorkspace& workspace,
+    const DraftDistribution* draft_dist, const std::int32_t* draft_kind, std::int32_t L,
+    unsigned long long rng_seed, bool use_seed, std::int32_t proposal_cap,
+    bool validate_proposal, std::int32_t* length, std::int32_t* anchor,
+    std::int32_t* licensed_tokens, std::int32_t* licensed_count, std::int32_t* accepted) {
+    const bool coupled = draft_dist != nullptr && draft_kind != nullptr && *draft_kind != 0;
+    const unsigned long long seed = use_seed ? rng_seed : cfg.seed;
+    int a              = 0;
+    int tstar          = 0;
+    for (int i = 0; i <= extent; ++i) {
+        const int n            = workspace.dist_support[i];
+        const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
+        const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
+        if (i < extent) {
+            const int d = drafts[i];
+            float pd    = 0.0f;
+            for (int j = 0; j < n; ++j) {
+                if (dist_idx[j] == d) {
+                    pd = dist_prob[j];
+                    break;
+                }
+            }
+            // q(d) of the distribution the draft was drawn from; one-hot (q(d) = 1) for a fixed
+            // draft, or when the legacy contract does not hold the draft. The exact path enforces
+            // the matched-proposal contract (sorted, normalized, distinct, <= proposal cap) and
+            // treats a violating or missing draft as a contract error: the draft is rejected so
+            // the verifier can never emit a token from a q that was not the draw distribution.
+            const DraftDistribution* q = nullptr;
+            float qd                   = 1.0f;
+            bool q_defined             = true;
+            if (coupled) {
+                const DraftDistribution& dd = draft_dist[i];
+                if (dd.n == 0) {
+                    // Explicit point mass: q = delta_d, q(d) = 1; the residual excludes d.
+                    qd = 1.0f;
+                } else {
+                    const int q_n = dd.n < kDraftSupport ? dd.n : kDraftSupport;
+                    if (exact && validate_proposal &&
+                        !sampling_proposal_ok(dd, proposal_cap)) {
+                        q_defined = false;
+                    } else {
+                        for (int j = 0; j < q_n; ++j) {
+                            if (dd.ids[j] == d && dd.probs[j] > 0.0f) {
+                                q  = &dd;
+                                qd = dd.probs[j];
+                                break;
+                            }
+                        }
+                        if (exact && q == nullptr) { q_defined = false; }
+                    }
+                }
+            }
+            const float u = exact
+                                ? spec_uniform(seed, L + i, kSamplePurposeDecode)
+                                : sampling_uniform(cfg.seed, L + i + 1,
+                                                   kSamplePurposeSpeculativeAccept, 0u);
+            if (q_defined && u * qd < pd) {
+                a = i + 1;
+                continue;
+            }
+            const float ur = exact
+                                 ? spec_uniform(seed, L + i,
+                                                kSamplePurposeSpeculativeCorrection)
+                                 : sampling_uniform(cfg.seed, L + i + 1,
+                                                    kSamplePurposeSpeculativeCorrection, 0u);
+            tstar = q != nullptr
+                        ? sampling_pick_residual(dist_idx, dist_prob, n, q->ids, q->probs,
+                                                 q->n < kDraftSupport ? q->n : kDraftSupport, ur)
+                        : sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
+            break;
+        }
+        // Bonus draw: same position/purpose as the plain sampler's draw for this token, so a full
+        // acceptance samples p with exactly the plain path's key and CDF comparison.
+        const float u =
+            exact ? spec_uniform(seed, L + extent, kSamplePurposeDecode)
+                  : sampling_uniform(cfg.seed, L + extent + 1,
+                                     kSamplePurposeSpeculativeBonus, 0u);
+        tstar = exact ? spec_pick_bonus(dist_idx, dist_prob, n, u)
+                      : sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
+    }
+    speculative_store_accept_result(drafts, k, a, tstar, length, anchor, licensed_tokens,
+                                    licensed_count, accepted, cfg);
+}
+
 // Per (tile, column): threshold-filtered exact warp-bitonic top-`cap` (cap <= 20) over
 // penalty-adjusted column logits.
 __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_topk_kernel(
     const float* logits, const std::int32_t* drafts, const std::int32_t* current_extent,
     const SamplingConfig* config, std::int32_t token_domain, std::int32_t physical_rows,
-    std::int32_t k, std::int32_t num_tiles, SamplingWorkspace workspace) {
+    std::int32_t k, std::int32_t num_tiles, std::int32_t exact, std::int32_t target_support,
+    SamplingWorkspace workspace) {
     const int col  = static_cast<int>(blockIdx.y);
     const int tile = static_cast<int>(blockIdx.x);
     int extent     = *current_extent;
@@ -74,7 +245,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
 
     const int warp          = static_cast<int>(threadIdx.x) >> 5;
     const int lane          = static_cast<int>(threadIdx.x) & 31;
-    const int cap           = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
+    const int cap =
+        greedy ? 1
+               : (exact ? min(target_support, token_domain) : sampling_candidate_cap(cfg, token_domain));
     const std::int64_t base = static_cast<std::int64_t>(col) * physical_rows;
     const int tile_len      = (token_domain + num_tiles - 1) / num_tiles;
     const int t_begin       = tile * tile_len;
@@ -103,7 +276,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         if (v < t_end) {
             const float raw = logits[base + v];
             const float adjusted =
-                penalties ? sampling_adjusted_logit(raw, v, cfg, drafts, col) : raw;
+                penalties ? (exact ? spec_adjusted_logit_exact(raw, v, cfg, drafts, col)
+                                   : sampling_adjusted_logit(raw, v, cfg, drafts, col))
+                          : raw;
             key = sampling_sort_key(adjusted, v);
         }
         top20 = sampling_warp_merge_top20_from32(top20, key, cap, lane);
@@ -134,8 +309,10 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     const std::int32_t* current_extent, std::int32_t* length, std::int32_t* anchor,
     std::int32_t* licensed_tokens, std::int32_t* licensed_count, std::int32_t* accepted,
     const SamplingConfig* config, std::int32_t token_domain, std::int32_t k,
-    std::int32_t num_tiles, SamplingWorkspace workspace, const DraftDistribution* draft_dist,
-    const std::int32_t* draft_kind) {
+    std::int32_t num_tiles, std::int32_t exact, std::int32_t target_support,
+    std::uint64_t rng_seed, std::int32_t use_seed, std::int32_t proposal_cap,
+    std::int32_t validate_proposal, SamplingWorkspace workspace,
+    const DraftDistribution* draft_dist, const std::int32_t* draft_kind) {
     const int col = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     int extent    = *current_extent;
@@ -161,7 +338,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     __shared__ int n_support;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int cap  = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
+    const int cap =
+        greedy ? 1
+               : (exact ? min(target_support, token_domain) : sampling_candidate_cap(cfg, token_domain));
 
     if (greedy) {
         __shared__ unsigned long long greedy_warp_keys[kSamplerGroupBlock / 32];
@@ -232,7 +411,11 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         return;
     }
 
-    sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
+    if (exact) {
+        spec_normalize_support_matched(cfg, cand_val, prob, &n_support, cap);
+    } else {
+        sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
+    }
 
     if (tid == 0) {
         workspace.dist_support[col] = n_support;
@@ -246,59 +429,10 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
         if (done_cols == extent + 1) {
             __threadfence();
-            const int L        = *length;
-            const bool coupled = draft_dist != nullptr && draft_kind != nullptr && *draft_kind != 0;
-            int a              = 0;
-            int tstar          = 0;
-            for (int i = 0; i <= extent; ++i) {
-                const int n            = workspace.dist_support[i];
-                const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
-                const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
-                if (i < extent) {
-                    const int d = drafts[i];
-                    float pd    = 0.0f;
-                    for (int j = 0; j < n; ++j) {
-                        if (dist_idx[j] == d) {
-                            pd = dist_prob[j];
-                            break;
-                        }
-                    }
-                    // q(d) of the distribution the draft was drawn from; one-hot (q(d) = 1) for a
-                    // fixed draft, or when the stored distribution does not hold the draft.
-                    const DraftDistribution* q = nullptr;
-                    float qd                   = 1.0f;
-                    if (coupled) {
-                        const DraftDistribution& dd = draft_dist[i];
-                        const int q_n = dd.n < kDraftSupport ? dd.n : kDraftSupport;
-                        for (int j = 0; j < q_n; ++j) {
-                            if (dd.ids[j] == d && dd.probs[j] > 0.0f) {
-                                q  = &dd;
-                                qd = dd.probs[j];
-                                break;
-                            }
-                        }
-                    }
-                    const float u = sampling_uniform(cfg.seed, L + i + 1,
-                                                     kSamplePurposeSpeculativeAccept, 0u);
-                    if (u * qd < pd) {
-                        a = i + 1;
-                        continue;
-                    }
-                    const float ur = sampling_uniform(cfg.seed, L + i + 1,
-                                                      kSamplePurposeSpeculativeCorrection, 0u);
-                    tstar = q != nullptr
-                                ? sampling_pick_residual(dist_idx, dist_prob, n, q->ids, q->probs,
-                                                         q->n < kDraftSupport ? q->n : kDraftSupport,
-                                                         ur)
-                                : sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
-                    break;
-                }
-                const float u =
-                    sampling_uniform(cfg.seed, L + extent + 1, kSamplePurposeSpeculativeBonus, 0u);
-                tstar = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
-            }
-            speculative_store_accept_result(drafts, k, a, tstar, length, anchor, licensed_tokens,
-                                            licensed_count, accepted, cfg);
+            speculative_accept_walk(drafts, extent, k, exact != 0, cfg, workspace, draft_dist,
+                                    draft_kind, *length, rng_seed, use_seed != 0, proposal_cap,
+                                    validate_proposal != 0, length, anchor, licensed_tokens,
+                                    licensed_count, accepted);
             *workspace.speculative_finalize_count = 0;
         }
     }
@@ -309,6 +443,13 @@ void check_drafts(std::int32_t token_domain, std::int32_t k, const char* what) {
         throw std::invalid_argument(std::string(what) +
                                     ": token_domain must be in (256, 248320] and k in [1, 15]");
     }
+}
+
+// QWR_SPEC_SAMPLED=1 arms the exact sampled verifier for every speculative_accept() call. It is read
+// per call (not cached) so a graph capture sees a stable value and tests can flip it between calls.
+bool spec_sampled_enabled() {
+    const char* env = std::getenv("QWR_SPEC_SAMPLED");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
 }  // namespace
@@ -339,24 +480,48 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         std::int32_t* licensed_tokens, std::int32_t* licensed_count,
                         std::int32_t* accepted, void* workspace, std::size_t workspace_bytes,
                         hipStream_t stream, const DraftDistribution* draft_dist,
-                        const std::int32_t* draft_kind) {
+                        const std::int32_t* draft_kind, const SpeculativeSamplingOptions* options) {
     check_drafts(token_domain, k, "speculative_accept");
     const std::int32_t cols              = k + 1;
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, cols);
     if (workspace_bytes < layout.bytes) {
         throw std::invalid_argument("speculative_accept: workspace too small");
     }
+    const bool exact = options != nullptr ? options->sampled != 0 : spec_sampled_enabled();
+    std::int32_t target_support = kSpecTargetSupport;
+    std::int32_t proposal_cap   = kSpecProposalSupport;
+    std::int32_t validate_q     = 1;
+    std::uint64_t rng_seed      = 0;
+    std::int32_t use_seed       = 0;
+    if (exact && options != nullptr) {
+        if (options->target_support < 1 || options->target_support > kSpecTargetSupport) {
+            throw std::invalid_argument(
+                "speculative_accept: target_support must be in [1, kSpecTargetSupport]");
+        }
+        if (options->proposal_support < 1 ||
+            options->proposal_support > kSpecProposalSupport) {
+            throw std::invalid_argument(
+                "speculative_accept: proposal_support must be in [1, kSpecProposalSupport]");
+        }
+        target_support = options->target_support;
+        proposal_cap   = options->proposal_support;
+        validate_q     = options->validate_proposal != 0 ? 1 : 0;
+        use_seed       = options->use_seed != 0 ? 1 : 0;
+        rng_seed       = options->seed;
+    }
     const std::int32_t partial_blocks = sampler_partial_blocks(token_domain);
     const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
     const SamplingWorkspace scratch   = layout.bind(workspace);
     const dim3 partial_grid(static_cast<unsigned int>(num_tiles), static_cast<unsigned int>(cols));
     speculative_sampling_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
-        logits, drafts, current_extent, config, token_domain, dims::kVocab, k, num_tiles, scratch);
+        logits, drafts, current_extent, config, token_domain, dims::kVocab, k, num_tiles,
+        exact ? 1 : 0, target_support, scratch);
     QWR_HIP_CHECK(hipGetLastError());
     const dim3 final_grid(1u, static_cast<unsigned int>(cols));
     speculative_sampling_group_finalize_kernel<<<final_grid, kSamplerGroupBlock, 0, stream>>>(
         target_tokens, drafts, current_extent, length, anchor, licensed_tokens, licensed_count,
-        accepted, config, token_domain, k, num_tiles, scratch, draft_dist, draft_kind);
+        accepted, config, token_domain, k, num_tiles, exact ? 1 : 0, target_support, rng_seed,
+        use_seed, proposal_cap, validate_q, scratch, draft_dist, draft_kind);
     QWR_HIP_CHECK(hipGetLastError());
 }
 
