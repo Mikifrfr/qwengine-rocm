@@ -1,4 +1,4 @@
-// EXL3 (mcg codebook, H128 Walsh-Hadamard rotation) inference kernels for gfx1101 / wave32.
+﻿// EXL3 (mcg codebook, H128 Walsh-Hadamard rotation) inference kernels for gfx1101 / wave32.
 //
 // Format (bit-exact with exllamav3's `reconstruct_had_tile`, i.e. the weights the 16 GB
 // Mia-AiLab/Qwen4-35B-A3B-EXL3 checkpoint was quantized to):
@@ -305,6 +305,20 @@ Exl3SharedT1Workspace make_exl3_shared_t1_workspace(void* base);
                                               const Exl3Weight& down, std::uint16_t* act_bf16,
                                               const Exl3SharedT1Workspace& ws, float* gate_logit,
                                               hipStream_t stream);
+// T=1 pair-decode GEMV opt-in (QWR_EXL3_GEMV_PAIR=1; alias QWR_GEMV_DWORD=1): the T=1 GEMV reads
+// each lane's field from two (bits <= 4) or two aligned dwordx2 (bits 5..8) trellis loads and
+// replaces the 64-bit state extraction with constant 32-bit funnels; the quad reduce uses DPP
+// instead of ds_bpermute. The
+// weight layout and every other token count are unchanged. The selftest compares the full
+// exl3_linear output against the legacy kernel for bits 2/3/4/6/8 at T=1 (and T=2 untouched);
+// the host variant only checks the field math and needs no GPU.
+[[nodiscard]] int exl3_gemv_pair_selftest();
+[[nodiscard]] int exl3_gemv_pair_field_selftest_host();
+[[nodiscard]] std::uint64_t exl3_gemv_pair_launch_count() noexcept;
+
+// A5 P1 (QWR_EXL3_T1_DEEP=1): depth-4 trellis prefetch, selected only for GEMV grids with <= 128
+// CTAs (the grid-limited shared/GR/QSA-kv/indexer shapes). Same decode and kt order.
+[[nodiscard]] std::uint64_t exl3_gemv_deep_launch_count() noexcept;
 
 // -------------------------------------------------------------------------------------------- MoE
 // Slot layout follows kernels/moe/moe.h: slot s = t * top_k + k, experts[idx[s]], weight wts[s].
@@ -371,3 +385,4 @@ inline std::int32_t exl3_bits_from_trellis_cols(std::int64_t cols) {
 }
 
 }  // namespace qwr::kernels
+
