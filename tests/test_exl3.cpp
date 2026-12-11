@@ -12,6 +12,8 @@
 // (p+1)*K of the tile read MSB-first) and scatters with the (lane, j) -> (r, c) map; the kernels
 // extract the same window with a three-word funnel shift. They agree only if both are right.
 #include "kernels/exl3/exl3.h"
+#include "kernels/dflash/dflash.h"
+#include "kernels/gr/gr.h"
 #include "kernels/moe/moe.h"
 
 #include <hip/hip_runtime.h>
@@ -607,6 +609,14 @@ void test_gr_shapes() {
     }
 }
 
+// ---------------------------------------------- 3c. T=1 pair-decode GEMV (QWR_GEMV_DWORD)
+// The pair kernel is a layout-preserving T=1 rewrite, so it must be bit-identical to the legacy
+// gemv_kernel and must not affect T=2. The selftest covers the host field math (bits 1..8, no GPU
+// needed: test_exl3 --host-field-only) and the full exl3_linear output for bits 2/3/4/6/8.
+void test_gemv_pair() {
+    CHECK(exl3_gemv_pair_selftest() == 0);
+}
+
 // ------------------------------------------------------------------------------------------ 4. MoE
 struct CpuExpert {
     CpuMatrix gate, up, down;
@@ -973,6 +983,109 @@ void test_moe() {
         }
     }
 
+    // [4c] QWR_SHEXP_BW: the split-K shared-expert decode must reproduce the dense path's gate
+    // dot exactly (same gr_gate_f32 math) and its BF16 SwiGLU activation / down output to the same
+    // fp32-rounding class as the routed QWR_MOE_TK_SPLIT path (the k grouping changes, not the
+    // dot products). The fused scratch is run twice: the last-arrival counters are
+    // atomicInc(slices - 1), so the second pass only starts at zero if the winner wrapped them.
+    {
+        std::printf("    [4c] shared-expert T=1 fusion vs dense (bit-exact)\n");
+        std::mt19937 rng(0x5c01);
+        CpuMatrix mg, mu, md;
+        build_matrix(mg, 2048, 512, 6, rng, 71);
+        build_matrix(mu, 2048, 512, 6, rng, 72);
+        build_matrix(md, 512, 2048, 6, rng, 73);
+        DevBuf trg, sug, svg, tru, suu, svu, trd, sud, svd;
+        const Exl3Weight wg = bind(mg, trg, sug, svg);
+        const Exl3Weight wu = bind(mu, tru, suu, svu);
+        const Exl3Weight wd = bind(md, trd, sud, svd);
+        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+        std::vector<Bf16> x(2048);
+        for (auto& v : x) v = float_to_bf16(u(rng));
+        std::vector<float> gw(2048);
+        for (auto& v : gw) v = 0.5f * u(rng);
+
+        DevBuf dx, dgw, dws;
+        dx.upload(x.data(), x.size() * 2);
+        dgw.upload(gw.data(), gw.size() * 4);
+        dws.alloc(std::max({exl3_linear_workspace_bytes(wg, 1), exl3_linear_workspace_bytes(wu, 1),
+                            exl3_linear_workspace_bytes(wd, 1)}));
+
+        // dense reference: gr_gate_f32 -> gate/up out_had -> swiglu -> down out_had
+        DevBuf dgate, dact, dup, dys;
+        dgate.alloc(4);
+        dact.alloc(512 * 2);
+        dup.alloc(512 * 2);
+        dys.alloc(2048 * 4);
+        gr_gate_f32(dgw.as<float>(), dx.as<Bf16>(), 1, dgate.as<float>(), nullptr);
+        exl3_linear(dx.as<Bf16>(), 1, wg, linear_store_bf16(dact.as<Bf16>()), dws.p, dws.sz,
+                    nullptr);
+        exl3_linear(dx.as<Bf16>(), 1, wu, linear_store_bf16(dup.as<Bf16>()), dws.p, dws.sz,
+                    nullptr);
+        dflash_swiglu(dact.as<Bf16>(), dup.as<Bf16>(), 1, 512, dact.as<Bf16>(), nullptr);
+        exl3_linear(dact.as<Bf16>(), 1, wd, linear_store_f32(dys.as<float>()), dws.p, dws.sz,
+                    nullptr);
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+
+        // fused: rotate+gate dot, fused gate/up+SwiGLU+down rotate, down GEMV, out_had(down)
+        DevBuf dst1;
+        dst1.alloc(exl3_shared_t1_workspace_bytes());
+        CHECK(hipMemset(dst1.p, 0, dst1.sz) == hipSuccess);
+        const Exl3SharedT1Workspace st1 = make_exl3_shared_t1_workspace(dst1.p);
+        DevBuf dgate_f, dact_f, dys_f;
+        dgate_f.alloc(4);
+        dact_f.alloc(512 * 2);
+        dys_f.alloc(2048 * 4);
+        auto run_fused = [&] {
+            (void)exl3_shared_t1_pre(dx.as<Bf16>(), dgw.as<float>(), wg, wu, wd,
+                                     reinterpret_cast<std::uint16_t*>(dact_f.p), st1,
+                                     dgate_f.as<float>(), nullptr);
+            exl3_dense_out_had(st1.part_down, 1, wd, linear_store_f32(dys_f.as<float>()), nullptr);
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+        };
+        auto read_out = [&](float& g, std::vector<std::uint16_t>& act, std::vector<float>& y) {
+            g = 0.0f;
+            dgate_f.download(&g, sizeof(g));
+            act.resize(512);
+            dact_f.download(act.data(), act.size() * 2);
+            y.resize(2048);
+            dys_f.download(y.data(), y.size() * 4);
+        };
+        float g_fused0 = 0.0f, g_fused1 = 0.0f;
+        std::vector<std::uint16_t> act0, act1;
+        std::vector<float> y0, y1;
+        run_fused();
+        read_out(g_fused0, act0, y0);
+        run_fused();
+        read_out(g_fused1, act1, y1);
+
+        float g_ref = 0.0f;
+        dgate.download(&g_ref, sizeof(g_ref));
+        std::vector<std::uint16_t> act_ref(512);
+        dact.download(act_ref.data(), act_ref.size() * 2);
+        std::vector<float> y_ref(2048);
+        dys.download(y_ref.data(), y_ref.size() * 4);
+
+        const bool gate_ok = std::memcmp(&g_ref, &g_fused0, sizeof(g_ref)) == 0 &&
+                             std::memcmp(&g_fused0, &g_fused1, sizeof(g_fused0)) == 0;
+        const bool det_ok = std::memcmp(act0.data(), act1.data(), act0.size() * 2) == 0 &&
+                            std::memcmp(y0.data(), y1.data(), y0.size() * 4) == 0;
+        std::vector<float> act_f(act0.size()), act_r(act_ref.size());
+        for (std::size_t i = 0; i < act0.size(); ++i) {
+            act_f[i] = bf16_host_bits(act0[i]);
+            act_r[i] = bf16_host_bits(act_ref[i]);
+        }
+        const double rr_act = rel_rms(act_f, act_r);
+        const double rr_y   = rel_rms(y0, y_ref);
+        std::printf("    gate dot %s, act rel_rms %.3e, down rel_rms %.3e, rerun %s\n",
+                    gate_ok ? "bit-identical" : "DIFF", rr_act, rr_y,
+                    det_ok ? "deterministic" : "DIFF");
+        CHECK(gate_ok);
+        CHECK(det_ok);
+        CHECK(rr_act <= 1e-3);
+        CHECK(rr_y <= 1e-3);
+    }
+
     // Prefill (expert-grouped WMMA) must agree with the decode path on the same tokens, including
     // with more slots per expert than the 16-wide prefill tile (T = 32 -> 256 slots).
     for (int T : {8, 32, 96}) {
@@ -1287,12 +1400,42 @@ void test_moe_repack() {
                      std::memcmp(a.yrot.data(), d.yrot.data(), a.yrot.size() * 4) == 0 &&
                      std::memcmp(a.X.data(), d.X.data(), a.X.size() * 4) == 0;
             }
-            std::printf("    T=%2d %-7s legacy-vs-strip %s, layout sensitivity %s, fused+strip %s\n",
+            // [4c] w6-moe-t1-bw: the T = 1 bandwidth kernel in dicts LDS rotation + last-arrival
+            // reduce. Mode 2 keeps the deployed 8/4 slice geometry, so it must be bit-identical to
+            // the split/fused block; mode 1 (16/8 slices) regroups the FP32 slice sums, so it is
+            // deterministic (two runs equal) and within the same 1e-3 relative gate as the rest.
+            bool ae2 = true, ae1 = true, det = true;
+            if (!prefill && M == 1) {
+                set_env("QWR_MOE_T1_BW", "2");
+                const Run e2 = run(dev_strip, kExl3TrellisLayoutStrip, false);
+                set_env("QWR_MOE_T1_BW", "1");
+                const Run e1 = run(dev_strip, kExl3TrellisLayoutStrip, false);
+                const Run f1 = run(dev_strip, kExl3TrellisLayoutStrip, false);
+                set_env("QWR_MOE_T1_BW", "");
+                ae2 = std::memcmp(b.act.data(), e2.act.data(), b.act.size() * 2) == 0 &&
+                      std::memcmp(b.yrot.data(), e2.yrot.data(), b.yrot.size() * 4) == 0 &&
+                      std::memcmp(b.X.data(), e2.X.data(), b.X.size() * 4) == 0;
+                det = std::memcmp(e1.act.data(), f1.act.data(), e1.act.size() * 2) == 0 &&
+                      std::memcmp(e1.yrot.data(), f1.yrot.data(), e1.yrot.size() * 4) == 0 &&
+                      std::memcmp(e1.X.data(), f1.X.data(), e1.X.size() * 4) == 0;
+                std::vector<float> e1_act(e1.act.size()), b_act(b.act.size());
+                for (std::size_t i = 0; i < e1_act.size(); ++i) e1_act[i] = bf16_host_bits(e1.act[i]);
+                for (std::size_t i = 0; i < b_act.size(); ++i) b_act[i] = bf16_host_bits(b.act[i]);
+                ae1 = rel_rms(e1_act, b_act) <= 1e-3 && rel_rms(e1.yrot, b.yrot) <= 1e-3 &&
+                      rel_rms(e1.X, b.X) <= 1e-3;
+            }
+            std::printf("    T=%2d %-7s legacy-vs-strip %s, layout sensitivity %s, fused+strip %s, "
+                        "bw-exact %s, bw-mode1 %s, deterministic %s\n",
                         M, prefill ? "prefill" : "decode", ab ? "bit-identical" : "DIFF",
-                        ac ? "NOT SENSITIVE" : "ok", ad ? "bit-identical" : "DIFF");
+                        ac ? "NOT SENSITIVE" : "ok", ad ? "bit-identical" : "DIFF",
+                        ae2 ? "bit-identical" : "DIFF", ae1 ? "within 1e-3" : "DIFF",
+                        det ? "yes" : "NO");
             CHECK(ab);
             CHECK(!ac);
             CHECK(ad);
+            CHECK(ae2);
+            CHECK(ae1);
+            CHECK(det);
         }
     }
     exl3_trellis_set_layout(kExl3TrellisLayoutLegacy);
@@ -1300,7 +1443,10 @@ void test_moe_repack() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--host-field-only") == 0) {
+        return exl3_gemv_pair_field_selftest_host();
+    }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) {
         std::printf("FAIL: no HIP device\n");
@@ -1315,6 +1461,7 @@ int main() {
         test_had128();
         test_linear();
         test_gr_shapes();
+        test_gemv_pair();
         test_moe();
         test_moe_repack();
     } catch (const std::exception& e) {

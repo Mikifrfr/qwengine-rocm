@@ -108,14 +108,27 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
         }();
         head_fuse_ = tail_fuse && head_fuse;
     }
+    {
+        // T=1 sampled decode tail: one tiled top-20 pass instead of sample_kernel's 20 serial
+        // full-vocab passes. Off by default; output is token-identical to the plain path.
+        static const bool sampler_fast = [] {
+            const auto enabled = [](const char* name) {
+                const char* v = std::getenv(name);
+                return v != nullptr && std::atoi(v) != 0;
+            };
+            return enabled("QWR_SPEC_T1_SAMPLER") || enabled("QWR_SAMPLER_FAST");
+        }();
+        sampler_fast_ = sampler_fast;
+    }
     set_sampling(k::SamplingConfig{});
 }
 
 void StepRunner::set_sampling(const k::SamplingConfig& config) {
-    raw_greedy_ = !(config.temperature > 0.0f) && config.presence_penalty == 0.0f &&
-                  config.frequency_penalty == 0.0f;
+    sampled_        = config.temperature > 0.0f;
     temperature_    = config.temperature;
-    sampled_dflash_ = sampled_spec_gate_ && temperature_ > 0.0f;
+    sampled_dflash_ = sampled_spec_gate_ && sampled_;
+    raw_greedy_ =
+        !sampled_ && config.presence_penalty == 0.0f && config.frequency_penalty == 0.0f;
     k::SamplingConfig c = config;
     c.token_counts      = token_counts_;
     hipStream_t s       = rt_.stream();
@@ -133,10 +146,11 @@ void StepRunner::reset_graphs() {
 void StepRunner::warmup_graphs() {
     if (!use_graphs_) return;
     hipStream_t s = rt_.stream();
-    const bool saved_raw  = raw_greedy_;
-    const bool saved_sd   = sampled_dflash_;
-    const float saved_tmp = temperature_;
-    const bool draft_en   = mtp_ || dflash_;
+    const bool saved_raw     = raw_greedy_;
+    const bool saved_sd      = sampled_dflash_;
+    const float saved_tmp    = temperature_;
+    const bool saved_sampled = sampled_;
+    const bool draft_en      = mtp_ || dflash_;
     std::vector<std::int32_t> widths;
     if (dflash_) {
         widths = {1, 8};
@@ -158,6 +172,7 @@ void StepRunner::warmup_graphs() {
             raw_greedy_     = (m == 1);
             temperature_    = (m == 1) ? 0.0f : 1.0f;
             sampled_dflash_ = (m == 2);
+            sampled_        = (m != 1);
             auto& bank      = graphs_[std::size_t(m)];
             for (const std::int32_t T : widths) {
                 if (T > dims::kMaxGraphWidth || bank[std::size_t(T)]) continue;
@@ -174,11 +189,13 @@ void StepRunner::warmup_graphs() {
         raw_greedy_     = saved_raw;
         sampled_dflash_ = saved_sd;
         temperature_    = saved_tmp;
+        sampled_        = saved_sampled;
         throw;
     }
     raw_greedy_     = saved_raw;
     sampled_dflash_ = saved_sd;
     temperature_    = saved_tmp;
+    sampled_        = saved_sampled;
 }
 
 void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
@@ -323,8 +340,14 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
                                  draft && mtp_, s);
             transition_done = draft && mtp_;
         } else {
-            step_sample(ws.logits, dims::kVocab, config_dev_, in_dev_->positions,
-                        k::kSamplePurposeDecode, &out_dev_->licensed[0], s);
+            if (sampler_fast_ && sampled_) {
+                step_sample_tiled(ws.logits, dims::kVocab, config_dev_, in_dev_->positions,
+                                  k::kSamplePurposeDecode, &out_dev_->licensed[0], ws.sample_ws,
+                                  ws.sample_ws_bytes, s);
+            } else {
+                step_sample(ws.logits, dims::kVocab, config_dev_, in_dev_->positions,
+                            k::kSamplePurposeDecode, &out_dev_->licensed[0], s);
+            }
             step_finish_single(in_dev_, out_dev_, s);
         }
     } else {
@@ -476,9 +499,12 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     // Non-MTP modes keep their existing policy (DFlash drafts only with a verify block). MTP
     // captures both the greedy and the sampled chain now that every producer signal is device-only;
     // a non-draft MTP step (near the context edge) still forces eager so it cannot append MTP KV
-    // rows past max_context.
+    // rows past max_context. Bank 0 of the non-MTP graphs is captured with the fast sampler when
+    // the flag is on, so a temperature == 0 + penalties request must bypass it.
     const bool graph =
-        use_graphs_ && (mtp_ ? draft : (!dflash_ || draft));
+        use_graphs_ &&
+        (mtp_ ? draft
+              : ((!dflash_ || draft) && !(sampler_fast_ && !raw_greedy_ && !sampled_)));
     hipStream_t s    = rt_.stream();
     const std::uint32_t seq = rt_.next_seq();
 

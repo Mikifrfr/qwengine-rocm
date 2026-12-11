@@ -204,7 +204,11 @@ struct Exl3QsaWeights {
 };
 
 struct Exl3MoeWeights {
-    F32View router;            // [256][2048] raw BF16 -> F32
+    F32View router;            // [256][2048] raw BF16 -> F32 (empty under QWR_ROUTER_BF16=1)
+    // QWR_ROUTER_BF16=1 binds the checkpoint's BF16 router bytes directly instead of the F32
+    // expansion (the source is BF16, so the values are exactly the same and the 42 MB F32 copy is
+    // never materialized). The decode GEMV then reads half the bytes.
+    Bf16View router_bf16;      // [256][2048] source BF16 router
     F32View shared_gate;       // [2048] `shared_expert_gate` raw BF16 -> F32
     Exl3Weight shared_gate_w;  // [2048 -> 512]
     Exl3Weight shared_up_w;    // [2048 -> 512]

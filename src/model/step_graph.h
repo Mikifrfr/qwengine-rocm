@@ -88,6 +88,8 @@ private:
     bool sampled_dflash_    = false;
     float temperature_      = 0.0f;
     std::int32_t mtp_k_ = 1;  // QWR_MTP_K drafts per round (1..kMtpDrafts); the verifier uses T=k+1
+    bool sampler_fast_ = false;  // QWR_SPEC_T1_SAMPLER=1 / QWR_SAMPLER_FAST=1 (token-identical)
+    bool sampled_      = false;  // host-side temperature > 0 of the current SamplingConfig
     int32_t bg_fold_ctas_ = 128;
     DeviceBuffer dev_;
     MappedHostBuffer host_;

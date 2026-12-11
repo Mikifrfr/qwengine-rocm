@@ -21,7 +21,7 @@
 namespace qwr::model {
 
 inline constexpr int32_t kStepMaxTokens = dims::kMaxStepTokens;
-inline constexpr int32_t kMtpDrafts     = 3;
+inline constexpr int32_t kMtpDrafts     = 7;
 
 struct alignas(16) StepInDev {
     std::int32_t tokens[kStepMaxTokens];
@@ -49,8 +49,8 @@ struct alignas(16) StepOutDev {
 struct alignas(16) StepScratch {
     std::int32_t alignment_ids[kStepMaxTokens];
     std::int32_t mtp_token[kStepMaxTokens];
-    std::int32_t ar_positions[4];
-    std::int32_t ar_token[4];
+    std::int32_t ar_positions[kMtpDrafts];
+    std::int32_t ar_token[kMtpDrafts];
     std::int32_t bridge_pos;
     std::int32_t accept_done;
     std::int32_t argmax_done[kStepMaxTokens];
@@ -537,6 +537,15 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
 void step_sample(const float* logits, std::int32_t vocab, const kernels::SamplingConfig* config,
                  const std::int32_t* position, std::int32_t purpose, std::int32_t* out,
                  hipStream_t s);
+
+// Token-identical tiled replacement for step_sample on the T=1 decode point: one coalesced
+// vocabulary pass (<=64 CTAs) + one finalize CTA instead of 20 serial full-vocab passes. Call
+// only when the host config has temperature > 0 (the caller knows; the config pointer is
+// device-resident). Falls back to step_sample for vocab <= 256 or a missing/short workspace.
+void step_sample_tiled(const float* logits, std::int32_t vocab,
+                       const kernels::SamplingConfig* config, const std::int32_t* position,
+                       std::int32_t purpose, std::int32_t* out, void* workspace,
+                       std::size_t workspace_bytes, hipStream_t s);
 
 // ---- matched-support speculative sampling (opt-in; only callers behind QWR_SPEC_SAMPLED) ---------
 //
