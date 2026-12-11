@@ -466,7 +466,9 @@ SampledSpecDecision evaluate_sampled_spec(const SampledSpecConfig& config,
     d.top_k       = requested_top_k > 0 ? requested_top_k : config.top_k;
     if (temperature <= 0.0f) {
         // The greedy/temp=0 path is untouched by this policy; pass the controller's decision
-        // through so callers can assert that behaviour without special-casing.
+        // through so callers can assert that behaviour without special-casing. `draft` mirrors the
+        // passed-through choice (a non-empty proposal is still the controller's choice to draft;
+        // the greedy verifier licenses it, not the exact sampled verifier).
         d.status      = SampledSpecStatus::TemperatureZero;
         d.passthrough = true;
         d.source      = proposed_source;

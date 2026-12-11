@@ -349,7 +349,10 @@ void test_device_exact_round() {
     CHECK(hipMalloc(&cfg_dev, sizeof(cfg)) == hipSuccess);
     CHECK(hipMemcpy(cfg_dev, &cfg, sizeof(cfg), hipMemcpyHostToDevice) == hipSuccess);
 
-    // q == p for the anchor row: build the same support the verifier builds.
+    // q == p: build each column's proposal with the production matched-support builder on the
+    // *same* device logits row the verifier will normalize. That makes q_i bit-identical to the
+    // verifier's target p_i (same top-20 merge, same __expf/truncation order), so every draft
+    // must accept and the p(d) lookup must find it.
     std::vector<float> row0(host_logits.begin(), host_logits.begin() + kVocab);
     std::sort(row0.begin(), row0.end(), std::greater<float>());
     std::vector<std::int32_t> ids(qwr::model::spec::kSupportCap);
@@ -359,11 +362,7 @@ void test_device_exact_round() {
                                             qwr::model::spec::kSupportCap, p);
 
     std::vector<std::int32_t> drafts(k);
-    std::vector<qwr::kernels::DraftDistribution> qdists(static_cast<std::size_t>(k));
-    for (int i = 0; i < k; ++i) {
-        qdists[std::size_t(i)]    = p;
-        drafts[std::size_t(i)] = p.ids[i % p.n];
-    }
+    for (int i = 0; i < k; ++i) { drafts[std::size_t(i)] = p.ids[i % p.n]; }
     std::int32_t *d_drafts = nullptr, *d_pos = nullptr, *d_len = nullptr, *d_anchor = nullptr;
     std::int32_t *d_lic = nullptr, *d_lic_n = nullptr, *d_acc = nullptr, *d_current = nullptr;
     qwr::kernels::DraftDistribution* d_q = nullptr;
@@ -376,7 +375,7 @@ void test_device_exact_round() {
     CHECK(hipMalloc(&d_lic_n, sizeof(std::int32_t)) == hipSuccess);
     CHECK(hipMalloc(&d_acc, sizeof(std::int32_t)) == hipSuccess);
     CHECK(hipMalloc(&d_current, sizeof(std::int32_t)) == hipSuccess);
-    CHECK(hipMalloc(&d_q, qdists.size() * sizeof(qwr::kernels::DraftDistribution)) == hipSuccess);
+    CHECK(hipMalloc(&d_q, std::size_t(k) * sizeof(qwr::kernels::DraftDistribution)) == hipSuccess);
     CHECK(hipMalloc(&d_kind, sizeof(std::int32_t)) == hipSuccess);
     CHECK(hipMemcpy(d_drafts, drafts.data(), k * sizeof(std::int32_t), hipMemcpyHostToDevice) ==
           hipSuccess);
@@ -386,8 +385,8 @@ void test_device_exact_round() {
           hipSuccess);
     CHECK(hipMemcpy(d_len, &L, sizeof(std::int32_t), hipMemcpyHostToDevice) == hipSuccess);
     CHECK(hipMemcpy(d_current, &k, sizeof(std::int32_t), hipMemcpyHostToDevice) == hipSuccess);
-    CHECK(hipMemcpy(d_q, qdists.data(), qdists.size() * sizeof(qwr::kernels::DraftDistribution),
-                    hipMemcpyHostToDevice) == hipSuccess);
+    qwr::model::step_spec_build_support(logits, k, kVocab, kVocab, cfg_dev, d_q, nullptr, 0,
+                                        nullptr);
     const std::int32_t coupled = 1;
     CHECK(hipMemcpy(d_kind, &coupled, sizeof(std::int32_t), hipMemcpyHostToDevice) == hipSuccess);
 
@@ -426,19 +425,16 @@ void test_device_exact_round() {
     CHECK(hipMemcpy(d_pos_plain, &bonus_pos, sizeof(bonus_pos), hipMemcpyHostToDevice) ==
           hipSuccess);
     const float* bonus_row = logits + std::size_t(k) * kVocab;
-    const std::size_t sample_ws_bytes = qwr::kernels::sampling_workspace_bytes(kVocab, 1);
-    void* sample_ws                   = nullptr;
-    CHECK(hipMalloc(&sample_ws, sample_ws_bytes) == hipSuccess);
-    qwr::kernels::sample(bonus_row, 1, kVocab, cfg_dev, d_pos_plain,
-                         qwr::kernels::kSamplePurposeDecode, d_plain, sample_ws,
-                         sample_ws_bytes, nullptr);
+    // The plain path in production is step_sample -> sample_kernel (spec_uniform and the same
+    // inverse-CDF tie-break), not kernels::sample (sampling_uniform).
+    qwr::model::step_sample(bonus_row, kVocab, cfg_dev, d_pos_plain,
+                            qwr::kernels::kSamplePurposeDecode, d_plain, nullptr);
     CHECK(hipDeviceSynchronize() == hipSuccess);
     std::int32_t plain = -1;
     CHECK(hipMemcpy(&plain, d_plain, sizeof(plain), hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(licensed[std::size_t(k)] == plain);
 
     hipFree(ws);
-    hipFree(sample_ws);
     hipFree(d_plain);
     hipFree(d_pos_plain);
     hipFree(d_q);

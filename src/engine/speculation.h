@@ -75,6 +75,8 @@ struct SampledSpecDecision {
     SampledSpecStatus status = SampledSpecStatus::Disabled;
     bool active              = false;  // policy applies (capabilities + support are usable)
     bool passthrough         = false;  // temp <= 0: caller must not modify its choice
+    // temp > 0: exact sampled verify may license drafts. temp <= 0: mirrors the passed-through
+    // controller choice (the greedy verifier licenses those drafts, not this policy).
     bool draft               = false;
     SpecSource source        = SpecSource::None;
     int k                    = 0;

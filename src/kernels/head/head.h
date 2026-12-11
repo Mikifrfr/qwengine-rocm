@@ -2,9 +2,11 @@
 // top-20 sampling, speculative verification/acceptance, the MTP round transition, and the
 // lm_head projection.
 //
-// Logits are FP32 [T][kVocab] (row stride 248320). Only vocabulary ids in [0, token_domain)
-// participate. T (the number of logit columns) is at most 16. All launchers are HIP-graph
-// capturable: per-step values are read from device memory, and nothing allocates or synchronizes.
+// Logits are FP32 row-major matrices; the row stride is kVocab unless the launcher takes an
+// explicit stride or documents a token_domain-wide layout. Only vocabulary ids in
+// [0, token_domain) participate. T (the number of logit columns) is at most 16. All launchers are
+// HIP-graph capturable: per-step values are read from device memory, and nothing allocates or
+// synchronizes.
 #pragma once
 
 #include "core/model_dims.h"
@@ -172,6 +174,10 @@ void speculative_prepare_verify_inputs(const std::int32_t* anchor, const std::in
 [[nodiscard]] std::size_t speculative_accept_workspace_bytes(std::int32_t token_domain,
                                                              std::int32_t max_drafts);
 
+// `logits` is a row-major [k+1][token_domain] matrix: column i of the round reads row i at
+// `logits + i * token_domain`. Production passes token_domain == dims::kVocab, so the layout is
+// bit-identical to the deployed [T][kVocab] logits buffer; callers (and tests) may pass a compact
+// token_domain-wide matrix without every column past the first reading outside it.
 void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         const std::int32_t* drafts, const std::int32_t* current_extent,
                         std::int32_t k, std::int32_t token_domain, const SamplingConfig* config,
