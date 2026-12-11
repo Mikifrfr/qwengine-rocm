@@ -4,7 +4,7 @@
 //   shard 2 : UD-IQ2_XXS   00002-of-00002       1 tensor,  per_layer_token_embd (IQ4_NL)
 //   dflash2 : dflash2-...-Q8_0                   81 tensors, 0.391 GiB
 //
-// Every number below was measured with tools/sum_gguf.py against the files on this machine.
+// Every number below was measured with tools/sum_gguf.py against the reference GGUF assets.
 #include "io/gguf.h"
 #include "io/ple_store.h"
 

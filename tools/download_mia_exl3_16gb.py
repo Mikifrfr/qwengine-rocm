@@ -35,7 +35,11 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_REPO = "Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB"
-DEFAULT_DIR = r"C:\Users\brawl\llm\inkling\models\qwen4_exl3_16gb"
+DEFAULT_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "models",
+    "qwen4_exl3_16gb",
+)
 
 SMALL_FILES = [
     "config.json",

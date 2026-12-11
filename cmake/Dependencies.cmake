@@ -6,6 +6,9 @@
 find_package(Threads REQUIRED)
 find_package(hip REQUIRED CONFIG)   # hip::host, hip::device (ROCm 7.x SDK)
 
+if(NOT DEFINED QWR_THIRD_PARTY AND DEFINED ENV{QWR_THIRD_PARTY})
+  set(QWR_THIRD_PARTY "$ENV{QWR_THIRD_PARTY}")
+endif()
 if(NOT DEFINED QWR_THIRD_PARTY)
   if(EXISTS ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib/httplib.h)
     set(QWR_THIRD_PARTY ${PROJECT_SOURCE_DIR}/third_party)
@@ -20,7 +23,9 @@ endif()
 set(QWR_THIRD_PARTY ${QWR_THIRD_PARTY} CACHE PATH "Vendored third-party root")
 
 # ROCm include root (hip/hip_runtime.h, hip/hip_bfloat16.h, roctx.h).
-if(DEFINED HIP_INCLUDE_DIR AND EXISTS ${HIP_INCLUDE_DIR}/hip/hip_runtime.h)
+if(DEFINED ENV{QWR_ROCM_SDK} AND EXISTS "$ENV{QWR_ROCM_SDK}/include/hip/hip_runtime.h")
+  set(QWR_HIP_INCLUDE_DIR "$ENV{QWR_ROCM_SDK}/include")
+elseif(DEFINED HIP_INCLUDE_DIR AND EXISTS ${HIP_INCLUDE_DIR}/hip/hip_runtime.h)
   set(QWR_HIP_INCLUDE_DIR ${HIP_INCLUDE_DIR})
 elseif(EXISTS ${PROJECT_SOURCE_DIR}/../rocm-venv/Lib/site-packages/_rocm_sdk_devel/include/hip/hip_runtime.h)
   set(QWR_HIP_INCLUDE_DIR
@@ -30,6 +35,16 @@ else()
 endif()
 get_filename_component(QWR_HIP_ROOT ${QWR_HIP_INCLUDE_DIR} DIRECTORY)
 set(QWR_HIP_BIN_DIR ${QWR_HIP_ROOT}/bin)
+
+# ROCm Python wheels keep the device library in a sibling _rocm_sdk_core package.
+if(NOT DEFINED QWR_HIP_DEVICE_LIB_DIR AND DEFINED ENV{QWR_ROCM_SDK})
+  get_filename_component(_qwr_sdk_parent "$ENV{QWR_ROCM_SDK}" DIRECTORY)
+  if(EXISTS "${_qwr_sdk_parent}/_rocm_sdk_core/lib/llvm/amdgcn/bitcode")
+    set(QWR_HIP_DEVICE_LIB_DIR
+      "${_qwr_sdk_parent}/_rocm_sdk_core/lib/llvm/amdgcn/bitcode"
+      CACHE PATH "ROCm device-library bitcode directory")
+  endif()
+endif()
 
 # qwr_hip: the single interface every target links. It carries the platform define (needed
 # when clang compiles host .cpp with <hip/hip_runtime.h>) and the HIP include root.

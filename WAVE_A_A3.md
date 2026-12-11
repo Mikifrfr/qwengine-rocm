@@ -169,8 +169,8 @@ prefill WMMA path. A WMMA verify row is bit-identical to the same row through
 
 ```
 # 1. build (swarm gate)
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\brawl\llm\inkling\tools\swarm_build.ps1 ^
-  -Worktree C:\Users\brawl\llm\inkling\qw-worktrees\w3-a3-wmma -Jobs 5
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\swarm_build.ps1 ^
+  -Worktree w3-a3-wmma -Jobs 5
 
 # 2. numeric parity (CPU reference, T = 1/8/16, rel_rms <= 1e-3 + per-row tripwire)
 $env:QWR_MOE_WMMA_VERIFY=1; ctest -R exl3 --output-on-failure

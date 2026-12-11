@@ -4,7 +4,7 @@
   "configurePresets": [
     {
       "name": "release",
-      "displayName": "Release binaries (gfx1101, ROCm clang, Ninja)",
+      "displayName": "Release binaries (gfx1101, Ninja)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
@@ -16,7 +16,7 @@
     },
     {
       "name": "dev",
-      "displayName": "Release binaries + tests (Gate G0/G1)",
+      "displayName": "Release binaries + tests",
       "inherits": "release",
       "binaryDir": "${sourceDir}/build-dev",
       "cacheVariables": {
@@ -24,22 +24,22 @@
       }
     },
     {
-      "name": "local",
-      "displayName": "This machine: ROCm SDK in rocm-venv, Ninja, tests on",
+      "name": "sdk",
+      "displayName": "ROCm SDK from QWR_ROCM_SDK + tests",
       "inherits": "dev",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
-        "CMAKE_PREFIX_PATH": "C:/Users/brawl/llm/rocm-venv/Lib/site-packages/_rocm_sdk_devel",
-        "CMAKE_C_COMPILER": "C:/Users/brawl/llm/rocm-venv/Lib/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang.exe",
-        "CMAKE_CXX_COMPILER": "C:/Users/brawl/llm/rocm-venv/Lib/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.exe",
-        "CMAKE_HIP_COMPILER": "C:/Users/brawl/llm/rocm-venv/Lib/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.exe"
+        "CMAKE_PREFIX_PATH": "$env{QWR_ROCM_SDK}",
+        "CMAKE_C_COMPILER": "$env{QWR_ROCM_SDK}/lib/llvm/bin/clang.exe",
+        "CMAKE_CXX_COMPILER": "$env{QWR_ROCM_SDK}/lib/llvm/bin/clang++.exe",
+        "CMAKE_HIP_COMPILER": "$env{QWR_ROCM_SDK}/lib/llvm/bin/clang++.exe"
       }
     }
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "release" },
     { "name": "dev", "configurePreset": "dev" },
-    { "name": "local", "configurePreset": "local" }
+    { "name": "sdk", "configurePreset": "sdk" }
   ],
   "testPresets": [
     {
@@ -48,8 +48,8 @@
       "output": { "outputOnFailure": true }
     },
     {
-      "name": "local",
-      "configurePreset": "local",
+      "name": "sdk",
+      "configurePreset": "sdk",
       "output": { "outputOnFailure": true }
     }
   ]

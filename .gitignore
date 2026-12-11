@@ -31,3 +31,4 @@ logs/
 *.bat
 !build-local.bat
 !qwengine-rocm.bat
+__pycache__/

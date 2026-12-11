@@ -1,11 +1,12 @@
 # third_party
 
-This tree intentionally does **not** duplicate the 100,709-LOC vendor payload. `cmake/Dependencies.cmake`
+This tree intentionally does **not** duplicate the vendor payload. `cmake/Dependencies.cmake`
 resolves `QWR_THIRD_PARTY` to, in order:
 
-1. `qwengine-rocm/third_party/` — if a local vendored tree is ever dropped here (must contain
+1. `qwengine-rocm/third_party/` - if a local vendored tree is present (must contain
    `cpp-httplib/httplib.h`), or
-2. `../ext/qwengine/third_party/` — the audited, pinned payload from the source project:
+2. a tree named by the `QWR_THIRD_PARTY` environment variable, or
+   `../ext/qwengine/third_party/` in a development checkout - the pinned payload:
 
 | lib | files | used by |
 |---|---|---|
@@ -15,5 +16,6 @@ resolves `QWR_THIRD_PARTY` to, in order:
 | `spdlog` | 115 | logging |
 | `utf8proc` | 4 | tokenizer/unicode |
 
-Override with `-DQWR_THIRD_PARTY=<path>`. Nothing here is modified; the only adaptation is
-include-path wiring in `cmake/Dependencies.cmake` and `src/text/CMakeLists.txt`.
+Override with `-DQWR_THIRD_PARTY=<path>` or the `QWR_THIRD_PARTY` environment variable.
+Nothing here is modified; the only adaptation is include-path wiring in
+`cmake/Dependencies.cmake` and `src/text/CMakeLists.txt`.
