@@ -39,6 +39,11 @@ std::string arg_value(int argc, char** argv, int& i, const char* name) {
 
 int main(int argc, char** argv) {
     qwr::model::RuntimeOptions ro;
+    const bool mtp = [] {
+        const char* v = std::getenv("QWR_MTP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    ro.mtp                     = mtp;
     std::int32_t prompt_tokens = 512;
     std::int32_t gen_tokens    = 128;
     bool use_graphs            = true;
@@ -365,7 +370,7 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        qwr::model::StepRunner runner(rt, use_graphs, /*mtp=*/false, /*diag=*/false, dflash);
+        qwr::model::StepRunner runner(rt, use_graphs, mtp, /*diag=*/false, dflash);
         runner.warmup_graphs();
         qwr::kernels::SamplingConfig sampling{};
         sampling.temperature = temperature;
@@ -459,7 +464,7 @@ int main(int argc, char** argv) {
                 const int k = std::min<int>(force_drafts, gen_tokens - done);
                 std::fill(forced.begin(), forced.begin() + k, anchor);
                 drafts = std::span<const std::int32_t>(forced.data(), std::size_t(k));
-            } else if (dflash && step.mtp_count > 0) {
+            } else if ((dflash || mtp) && step.mtp_count > 0) {
                 const int k = std::min<int>(step.mtp_count, gen_tokens - done);
                 if (k > 0) drafts = std::span<const std::int32_t>(step.mtp_drafts, std::size_t(k));
             }

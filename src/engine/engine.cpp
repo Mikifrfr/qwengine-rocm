@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -210,6 +211,7 @@ private:
     engine::SampledSpecConfig sampled_spec_ = engine::SampledSpecConfig::from_env();
     bool sampled_spec_warned_ = false;
     bool dflash_active_       = false;
+    bool mtp_active_          = false;
     RuntimeStats local_;
 };
 
@@ -274,16 +276,34 @@ void Engine::Impl::start_runtime() {
 
     const bool want_dflash = options.speculative.backend == SpeculativeBackend::Auto ||
                              options.speculative.backend == SpeculativeBackend::DFlash;
-    if (options.speculative.backend == SpeculativeBackend::Mtp) {
-        throw StartupError("MTP drafting is not enabled in this build; use --spec auto or dflash");
+    static const bool mtp_env = [] {
+        const char* v = std::getenv("QWR_MTP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (options.speculative.backend == SpeculativeBackend::Mtp && !mtp_env) {
+        throw StartupError("MTP drafting is not enabled in this build; set QWR_MTP=1");
     }
-    const bool dflash = want_dflash && !options.dflash_path.empty();
+    if (mtp_env && options.speculative.backend == SpeculativeBackend::DFlash) {
+        throw StartupError("QWR_MTP=1 conflicts with --spec dflash");
+    }
+    const bool mtp_backend = options.speculative.backend == SpeculativeBackend::Mtp ||
+                             options.speculative.backend == SpeculativeBackend::Auto;
+    // --spec mtp always opts in; --spec auto only when no DFlash2 drafter is configured. The
+    // checkpoint loader validates the actual mtp.* tensors.
+    const bool mtp = mtp_env && mtp_backend && !options.exl3_path.empty() &&
+                     (options.speculative.backend == SpeculativeBackend::Mtp ||
+                      options.dflash_path.empty());
+    if (options.speculative.backend == SpeculativeBackend::Mtp && !mtp) {
+        throw StartupError("--spec mtp requires QWR_MTP=1 and an EXL3 checkpoint (--exl3)");
+    }
+    const bool dflash = !mtp && want_dflash && !options.dflash_path.empty();
 
     model::RuntimeOptions ro;
     ro.gguf_path     = options.gguf_path.empty() ? options.model_dir : options.gguf_path;
     ro.ple_path      = options.ple_path;
     ro.dflash_path   = dflash ? options.dflash_path : std::filesystem::path{};
     ro.exl3_path     = options.exl3_path;
+    ro.mtp           = mtp;
     ro.max_context   = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk = static_cast<std::int32_t>(options.prefill_chunk);
     ro.logit_rows    = 16;
@@ -298,13 +318,18 @@ void Engine::Impl::start_runtime() {
     ro.cold_kv       = options.cold_kv;
 
     rt_     = std::make_unique<model::ModelRuntime>(ro);
-    runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_hip_graph, /*mtp=*/false,
+    runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_hip_graph, mtp,
                                                   /*logit_diagnostics=*/false, dflash);
-    // Publish the exact sampled-verify capability before the first request is prepared. The
-    // StepRunner wires the dispatch behind QWR_SPEC_SAMPLED; DFlash is the only backend whose
-    // proposals carry a q, so sampled speculation is armed only when dflash is loaded.
+    if (mtp && options.use_hip_graph) {
+        spdlog::warn("QWR_MTP=1 uses eager decode steps; graph capture stays enabled for non-MTP");
+    }
+    // Publish the exact sampled-verify capability before the first request is prepared. DFlash
+    // keeps its QWR_SPEC_SAMPLED gate; MTP is opted in by QWR_MTP and must verify drafts exactly
+    // at temperature > 0 so its emitted marginal stays the target p.
     engine::set_sampled_verify_probe(&exact_sampled_verify_probe);
     dflash_active_ = dflash;
+    mtp_active_    = mtp;
+    if (mtp) sampled_spec_.enabled = true;
     runner_->warmup_graphs();
     const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
                                   : engine::SpeculationController::kMaxMtpDrafts;
@@ -318,8 +343,9 @@ void Engine::Impl::start_runtime() {
                                    options.speculative.max_lookup_drafts,
                                    engine::SpeculationController::kMaxLookupDrafts));
     controller_ = std::make_unique<engine::SpeculationController>(
-        dflash ? engine::SpeculationMode::DFlash : to_mode(options.speculative.backend), max_mtp,
-        max_look);
+        mtp ? engine::SpeculationMode::Mtp
+            : (dflash ? engine::SpeculationMode::DFlash : to_mode(options.speculative.backend)),
+        max_mtp, max_look);
     sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
 
     const auto& ws = rt_->weights().stats();
@@ -463,8 +489,8 @@ void Engine::Impl::process(RequestState& rq) {
     // even query the capability probe.
     engine::SampledVerifyCapability sampled_caps{};
     engine::SampledSpecDecision sampled_support{};
-    const bool sampled_spec_request =
-        sampled_spec_.enabled && sampling.temperature > 0.0f && dflash_active_;
+    const bool sampled_spec_request = sampled_spec_.enabled && sampling.temperature > 0.0f &&
+                                      (dflash_active_ || mtp_active_);
     if (sampled_spec_request) {
         sampled_caps = engine::sampled_verify_capability();
         sampled_support = engine::evaluate_sampled_spec(sampled_spec_, sampled_caps,
@@ -475,7 +501,8 @@ void Engine::Impl::process(RequestState& rq) {
     runner_->set_sampling(sampling);
     if (sampled_spec_request && !sampled_spec_active && !sampled_spec_warned_) {
         sampled_spec_warned_ = true;
-        spdlog::warn("QWR_SPEC_SAMPLED=1 is inert ({}); drafting stays disabled at temperature > 0",
+        spdlog::warn("{} is inert ({}); drafting stays disabled at temperature > 0",
+                     mtp_active_ ? "QWR_MTP=1" : "QWR_SPEC_SAMPLED=1",
                      engine::to_string(sampled_support.status));
     }
 

@@ -45,10 +45,11 @@ Layout layout(const StateOptions& o) {
 ModelState::ModelState(const StateOptions& options)
     : options_(options), capacity_(options.max_context) {
     // QSA paged KV cache: the plan is negotiated by QR5's KvCache against the free VRAM after the
-    // model weights have been uploaded.
+    // model weights have been uploaded. The optional MTP layer needs one extra cache.
+    const int32_t qsa_caches = kQsaCaches + (options.has_mtp ? 1 : 0);
     KvCacheOptions ko;
     ko.capacity_tokens      = std::uint32_t(options.max_context);
-    ko.layers               = std::uint32_t(kQsaCaches);
+    ko.layers               = std::uint32_t(qsa_caches);
     ko.format               = options.kv_format;
     ko.hot_tokens           = options.kv_hot_tokens;
     ko.cold_kv              = options.cold_kv;
@@ -68,8 +69,8 @@ ModelState::ModelState(const StateOptions& options)
     gdn_records_ = kernels::gdn_records_bind(base_ + l.gdn_records, l.gdn_rec_bytes);
     gdn_control_ = reinterpret_cast<kernels::GdnStepControl*>(base_ + l.gdn_control);
 
-    qsa_.resize(kQsaCaches);
-    for (int i = 0; i < kQsaCaches; ++i) {
+    qsa_.resize(std::size_t(qsa_caches));
+    for (int i = 0; i < qsa_caches; ++i) {
         QsaLayerState& q = qsa_[std::size_t(i)];
         q.kv             = kv_.layer_view(i);
         q.ring           = static_cast<hip_bfloat16*>(kv_.indexer_ring(i));
@@ -114,10 +115,10 @@ std::vector<ModelState::Region> ModelState::snapshot_regions() const {
     r.push_back({gdn_pool_.recurrent, kernels::gdn_state_slot_recurrent_bytes()});
     r.push_back({gdn_pool_.conv, kernels::gdn_state_slot_conv_bytes()});
     r.push_back({ple_state_, std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2});
-    for (int i = 0; i < kQsaCaches; ++i) {
-        r.push_back({qsa_[std::size_t(i)].ring, std::size_t(kernels::kIdxRing) *
-                                                     kernels::kIdxDim *
-                                                     sizeof(hip_bfloat16)});
+    for (std::size_t i = 0; i < qsa_.size(); ++i) {
+        r.push_back({qsa_[i].ring, std::size_t(kernels::kIdxRing) *
+                                       kernels::kIdxDim *
+                                       sizeof(hip_bfloat16)});
     }
     if (options_.has_dflash && dflash_ring_bytes_ > 0) {
         r.push_back({dflash_ring_base_, dflash_ring_bytes_});

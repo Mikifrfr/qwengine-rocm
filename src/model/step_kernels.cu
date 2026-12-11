@@ -17,6 +17,9 @@ static_assert(kThreads <= 1024, "step workgroup limit");
 static_assert(kThreads * int(sizeof(float)) < 64 * 1024, "sample LDS budget");
 static_assert(kThreads * int(sizeof(std::int32_t)) < 64 * 1024, "sample index LDS budget");
 static_assert(32 * int(sizeof(unsigned long long)) < 64 * 1024, "reduction LDS budget");
+// select_mtp_qsa copies row A of the q-projection gate; the staging row strides are load-bearing.
+static_assert(dims::kQsaQProjRows == 8192, "q_stage gate row stride moved");
+static_assert(dims::kQsaQkvRows == 9216, "packed qkv gate row stride moved");
 
 // The lm_head chunk epilogue packs the same key, so both paths pick the same token.
 __device__ __forceinline__ unsigned long long order_key(float s, std::int32_t id) {
@@ -117,16 +120,16 @@ __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, fl
     }
 }
 
-__global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* qkv,
+__global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
                                       hip_bfloat16* q_idx, float* inj, const float* x_mtp,
                                       const StepOutDev* out, float* x_ar) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
-    constexpr int kXVecs   = dims::kStreamHidden / 4;
-    constexpr int kQVecs   = dims::kQsaAttnOut / 8;
-    constexpr int kQkvVecs = dims::kQsaQProjRows / 8;
-    constexpr int kQkvRowV = dims::kQsaQkvRows / 8;
-    constexpr int kIdxVecs = (dims::kIndexerHeads * dims::kIndexerHeadDim) / 8;
+    constexpr int kXVecs    = dims::kStreamHidden / 4;
+    constexpr int kQVecs    = dims::kQsaAttnOut / 8;
+    constexpr int kGateVecs = dims::kQsaQProjRows / 8;
+    const int gate_row_v    = gate_ld / 8;
+    constexpr int kIdxVecs  = (dims::kIndexerHeads * dims::kIndexerHeadDim) / 8;
     const int32_t A = kernels::pdl_coherent(out)->accepted;
     const int tid   = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
     if (tid < kXVecs) {
@@ -142,12 +145,12 @@ __global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* qkv,
         return;
     }
     off -= kQVecs;
-    if (off < kQkvVecs) {
-        auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(qkv));
-        v[off]  = v[std::size_t(A) * kQkvRowV + off];
+    if (off < kGateVecs) {
+        auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(gate));
+        v[off]  = v[std::size_t(A) * gate_row_v + off];
         return;
     }
-    off -= kQkvVecs;
+    off -= kGateVecs;
     if (off < kIdxVecs) {
         auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(q_idx));
         v[off]  = v[std::size_t(A) * kIdxVecs + off];
@@ -864,9 +867,17 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hip
     select_hidden_kernel<<<4, 256, 0, s>>>(src, out, dst);
     QWR_HIP_CHECK(hipGetLastError());
 }
-void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* qkv, hip_bfloat16* q_idx, float* inj,
-                         const float* x_mtp, const StepOutDev* out, float* x_ar, hipStream_t s) {
-    select_mtp_qsa_kernel<<<15, 256, 0, s>>>(q, qkv, q_idx, inj, x_mtp, out, x_ar);
+void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
+                         hip_bfloat16* q_idx, float* inj, const float* x_mtp,
+                         const StepOutDev* out, float* x_ar, hipStream_t s) {
+    // The gate is the q-projection output: ws.q_stage (row stride 8192) on the EXL3 path, or the
+    // first 8192 columns of the packed ws.qkv (row stride 9216) on the GGUF path. Only those two
+    // staging layouts exist, so reject a mismatched stride instead of reading the wrong row.
+    if (gate_ld != dims::kQsaQProjRows && gate_ld != dims::kQsaQkvRows) {
+        throw std::invalid_argument(
+            "step_select_mtp_qsa: gate row stride must be q_stage 8192 or packed qkv 9216");
+    }
+    select_mtp_qsa_kernel<<<15, 256, 0, s>>>(q, gate, gate_ld, q_idx, inj, x_mtp, out, x_ar);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,

@@ -33,6 +33,7 @@ struct Exl3GdnWeights;
 struct Exl3QsaWeights;
 struct Exl3MoeWeights;
 struct Exl3LayerWeights;
+struct Exl3MtpWeights;
 struct Workspace;
 
 using kernels::Bf16;
@@ -102,6 +103,21 @@ public:
                             kernels::DraftDistribution* dists_out, hipStream_t s,
                             bool sampled_wide = false);
 
+    // MTP draft layer (EXL3): e = fc_embedding(norm(embed(token))),
+    // h = fc_hidden(norm(X_pre_mixer)) per stream, X_mtp = h + e, then one QSA+MoE decoder layer.
+    void mtp_layer(const Exl3MtpWeights& m, const float* x_src, const StepIo& io, hipStream_t s);
+    // KV/indexer-only front half of mtp_layer for a verify batch (T rows at consecutive positions).
+    void mtp_layer_kv_prep(const Exl3MtpWeights& m, const float* x_src, const StepIo& io,
+                           hipStream_t s);
+    // Attention+O+MLP for the single selected row stored at row 0 of q/q_stage/q_idx/inj.
+    void mtp_layer_finish_single(const Exl3MtpWeights& m, float* x_inout, const StepIo& io,
+                                 hipStream_t s);
+    // Prefill-only variant: fills the MTP QSA cache and indexer state, no attention/O/MoE.
+    void mtp_layer_prefill(const Exl3MtpWeights& m, const float* x_src, const StepIo& io,
+                           hipStream_t s);
+    void mtp_final_mixer(const Exl3MtpWeights& m, const float* X, std::int32_t rows, Bf16* mix_out,
+                         hipStream_t s);
+
     hipStream_t fork_background(hipStream_t s);
     void join_background(hipStream_t s);
     [[nodiscard]] const ForwardContext& context() const noexcept { return ctx_; }
@@ -137,6 +153,8 @@ private:
     void exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool capture_dflash);
     void exl3_final_mixer(const Exl3MixerWeights& w, const float* X, std::int32_t rows,
                           Bf16* mix_out, hipStream_t s);
+    void mtp_merge(const Exl3MtpWeights& m, const float* x_src, const StepIo& io, hipStream_t s);
+    void mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream_t s);
 
     ForwardContext ctx_;
     hipEvent_t bg_fork_ = nullptr;

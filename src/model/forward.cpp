@@ -8,6 +8,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/moe/moe.h"
+#include "kernels/mtp/mtp.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
 #include "model/exl3_weights.h"
@@ -674,7 +675,7 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
     k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
                      ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows);
     mark(8);
-    exl3_linear(w.o, ws.attn, T, k::linear_gr_write(ws.X, ws.inj), s);
+    exl3_linear(w.o, ws.attn, T, k::linear_gr_write(X, ws.inj), s);
     if (prof && io.pass == Pass::Prefill) {
         (void)hipStreamSynchronize(s);
         float t[8];
@@ -773,6 +774,88 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     }
     debug_rms("exl3.XafterMoeN", ws.X + std::size_t(T - 1) * dims::kStreamHidden,
               dims::kStreamHidden, false, s);
+}
+
+void Forward::mtp_merge(const Exl3MtpWeights& m, const float* x_src, const StepIo& io,
+                        hipStream_t s) {
+    Workspace& ws        = *ctx_.ws;
+    const std::int32_t T = io.T;
+    if (!ctx_.exl3) throw std::logic_error("mtp_merge: the EXL3 runtime is not loaded");
+    if (!m.present || !m.fc_embedding.valid() || !m.fc_hidden.valid()) {
+        throw std::logic_error("mtp_merge: MTP weights are not loaded");
+    }
+    if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_merge: x_src may not alias X_mtp");
+    const EmbeddingTable& table = ctx_.exl3->embedding();
+    k::embed_gather(table.data, table.type, dims::kHidden, io.tokens, T, nullptr, ws.emb, s);
+    k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.enorm.data, ws.emb_n, s);
+    linear(bf16_weight(m.fc_embedding, dims::kHidden, dims::kHidden), ws.emb_n, T,
+           k::linear_store_bf16(ws.mtp_e), s);
+    k::rmsnorm_bf16(x_src, T, dims::kStreamHidden, m.hnorm.data, ws.hid_n, s);
+    linear(bf16_weight(m.fc_hidden, dims::kHidden, dims::kHidden), ws.hid_n,
+           T * dims::kStreams, k::linear_store_bf16(ws.mtp_h), s);
+    k::mtp_merge_streams(ws.mtp_h, ws.mtp_e, T, ws.X_mtp, s);
+}
+
+void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream_t s) {
+    Workspace& ws           = *ctx_.ws;
+    const std::int32_t T    = io.T;
+    const Exl3QsaWeights& w = m.layer.attn;
+    const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
+    exl3_gr_read(m.layer.attn_gr, ws.X_mtp, T, ws.mix_bf16, s);
+    // The EXL3 QSA path writes query|gate into ws.q_stage with stride kQsaQProjRows (8192).
+    exl3_linear(w.q, ws.mix_bf16, T, k::linear_store_bf16(ws.q_stage), s);
+    exl3_linear(w.k, ws.mix_bf16, T, k::linear_store_bf16(ws.k), s);
+    exl3_linear(w.v, ws.mix_bf16, T, k::linear_store_bf16(ws.attn), s);
+    exl3_linear(w.idx_qk, ws.mix_bf16, T, k::linear_store_bf16(ws.idx), s);
+    k::qsa_qk_norm_rope_kv_append_split(
+        st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
+        ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
+        io.positions, T, ws.q, ws.k, s);
+    k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
+                       st.block_keys, ws.q_idx, s);
+}
+
+void Forward::mtp_layer_kv_prep(const Exl3MtpWeights& m, const float* x_src, const StepIo& io,
+                                hipStream_t s) {
+    mtp_merge(m, x_src, io, s);
+    mtp_attn_prep(m, io, s);
+}
+
+void Forward::mtp_layer_prefill(const Exl3MtpWeights& m, const float* x_src, const StepIo& io,
+                                hipStream_t s) {
+    // Only the MTP QSA cache/indexer state is needed for prefill; attention/O/MLP/MoE are unused.
+    mtp_layer_kv_prep(m, x_src, io, s);
+}
+
+void Forward::mtp_layer_finish_single(const Exl3MtpWeights& m, float* x_inout, const StepIo& io,
+                                      hipStream_t s) {
+    Workspace& ws           = *ctx_.ws;
+    const Exl3QsaWeights& w = m.layer.attn;
+    const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
+    const std::int32_t max_blocks = ctx_.state->max_blocks();
+    k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, 1, max_blocks, ws.score_ws,
+                          ws.score_ws_bytes, ws.selected, ws.counts, s);
+    k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, 1,
+                     ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows);
+    exl3_linear(w.o, ws.attn, 1, k::linear_gr_write(x_inout, ws.inj), s);
+    exl3_gr_read(m.layer.mlp_gr, x_inout, 1, ws.mix_bf16, s);
+    exl3_moe(m.layer.moe, x_inout, io, s);
+}
+
+void Forward::mtp_layer(const Exl3MtpWeights& m, const float* x_src, const StepIo& io,
+                        hipStream_t s) {
+    Workspace& ws        = *ctx_.ws;
+    const std::int32_t T = io.T;
+    mtp_merge(m, x_src, io, s);
+    exl3_gr_read(m.layer.attn_gr, ws.X_mtp, T, ws.mix_bf16, s);
+    exl3_qsa(m.layer.attn, kMtpCache, ws.X_mtp, io, s);
+    exl3_gr_read(m.layer.mlp_gr, ws.X_mtp, T, ws.mix_bf16, s);
+    exl3_moe(m.layer.moe, ws.X_mtp, io, s);
+}
+
+void Forward::mtp_final_mixer(const Exl3MtpWeights& m, const float* X, std::int32_t rows,
+                              Bf16* mix_out, hipStream_t s) {
+    exl3_final_mixer(m.mixer, X, rows, mix_out, s);
 }
 
 void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool capture_dflash) {

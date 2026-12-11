@@ -52,6 +52,13 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.emb      = c.take<hip_bfloat16>(T * dims::kHidden);
     w.gr_down  = c.take<float>(T * dims::kGrDownInjectRows);
     w.gr_up    = c.take<float>(T * dims::kStreamHidden);
+    if (o.has_mtp) {
+        w.emb_n = c.take<hip_bfloat16>(T * dims::kHidden);
+        w.mtp_e = c.take<hip_bfloat16>(T * dims::kHidden);
+        w.hid_n = c.take<hip_bfloat16>(T * dims::kStreamHidden);
+        w.mtp_h = c.take<hip_bfloat16>(T * dims::kStreamHidden);
+        w.X_mtp = c.take<float>(T * dims::kStreamHidden);
+    }
 
     const std::size_t mixer_base = c.off;
     w.qkvz     = c.take<hip_bfloat16>(T * dims::kGdnQkvzRows);

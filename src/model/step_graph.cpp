@@ -38,13 +38,28 @@ DevLayout dev_layout() {
     return l;
 }
 constexpr int32_t kDraftPositionOffset = 2;
+// MTP offers up to three drafts per round; the exact sampled verifier consumes their q slots.
+constexpr int32_t kMtpOfferedDrafts = kMtpDrafts;
+
+bool env_flag(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && std::atoi(v) != 0;
+}
 }  // namespace
 
 StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics,
                        bool dflash)
     : rt_(rt), use_graphs_(use_graphs), mtp_(mtp), dflash_(dflash),
       logit_diagnostics_(logit_diagnostics) {
-    if (mtp_) throw std::invalid_argument("StepRunner: MTP drafting is not enabled in this build");
+    if (mtp_ && dflash_) {
+        throw std::invalid_argument("StepRunner: MTP and DFlash2 are mutually exclusive");
+    }
+    if (mtp_ && !rt_.has_mtp()) {
+        throw std::invalid_argument("StepRunner: MTP requires runtime MTP weights");
+    }
+    if (mtp_ && !env_flag("QWR_MTP")) {
+        throw std::invalid_argument("StepRunner: MTP drafting requires QWR_MTP=1");
+    }
     if (dflash_ && !rt_.has_dflash()) {
         throw std::invalid_argument("StepRunner: DFlash2 requires runtime DFlash2");
     }
@@ -72,7 +87,9 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     draft_entropy_host_ = draft_conf_host_ + 1;
     *draft_conf_host_    = 0.0f;
     *draft_entropy_host_ = 0.0f;
-    sampled_spec_gate_  = dflash_ && step_spec_sampled_enabled();
+    // DFlash keeps the QWR_SPEC_SAMPLED gate; MTP is already opt-in via QWR_MTP and must verify
+    // its drafts exactly at temperature > 0 so the emitted marginal stays the target p.
+    sampled_spec_gate_  = (dflash_ && step_spec_sampled_enabled()) || mtp_;
     {
         // QWR_TAIL_FUSE=0 is the single kill switch for the whole fused greedy tail (argmax head +
         // chunk verify + fused draft head/top-k); the per-stage QWR_HEAD_FUSE=0 remains.
@@ -110,13 +127,23 @@ void StepRunner::reset_graphs() {
 
 void StepRunner::warmup_graphs() {
     if (!use_graphs_) return;
+    // The MTP draft chain is not graph-capturable in this build (the layer/select staging plus
+    // the q bridge must run eagerly). Keep graphs enabled for the plain, greedy and DFlash paths;
+    // MTP requests take the eager step below.
+    if (mtp_) return;
     hipStream_t s = rt_.stream();
     const bool saved_raw  = raw_greedy_;
     const bool saved_sd   = sampled_dflash_;
     const float saved_tmp = temperature_;
-    const bool draft_en   = dflash_;
-    std::vector<std::int32_t> widths = dflash_ ? std::vector<std::int32_t>{1, 8}
-                                               : std::vector<std::int32_t>{1};
+    const bool draft_en   = mtp_ || dflash_;
+    std::vector<std::int32_t> widths;
+    if (dflash_) {
+        widths = {1, 8};
+    } else if (mtp_) {
+        widths = {1, 2, 3, 4};
+    } else {
+        widths = {1};
+    }
     try {
         // Mode 0 is the sampled no-draft graph (non-DFlash builds only: a DFlash sampled step that
         // keeps drafts is mode 2 and never reuses it). Mode 1 is raw-greedy; mode 2 is sampled with
@@ -150,23 +177,78 @@ void StepRunner::warmup_graphs() {
     temperature_    = saved_tmp;
 }
 
+void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
+                             bool transition_done) {
+    Forward& fwd            = rt_.forward();
+    Workspace& ws           = rt_.ws();
+    const Exl3MtpWeights& m = rt_.exl3_weights().mtp();
+    if (!transition_done) step_mtp_transition(in_dev_, out_dev_, T, scratch_, s);
+    StepIo bio;
+    bio.T         = T;
+    bio.tokens    = scratch_->alignment_ids;
+    bio.positions = in_dev_->positions;
+    bio.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+    const float* src = x_src;
+    if (T == 1) {
+        // T=1 target step: one full MTP layer at bridge_pos seeds the draft chain.
+        fwd.mtp_layer(m, src, bio, s);
+        fwd.mtp_final_mixer(m, ws.X_mtp, 1, ws.mix_bf16, s);
+        src = ws.X_mtp;
+    } else {
+        // Verify round: append the MTP layer's KV/indexer state for the candidate batch, move the
+        // accepted row to row 0, then finish only that row before chaining the drafts.
+        fwd.mtp_layer_kv_prep(m, src, bio, s);
+        step_select_mtp_qsa(ws.q, ws.q_stage, dims::kQsaQProjRows, ws.q_idx, ws.inj, ws.X_mtp,
+                            out_dev_, x_ar_, s);
+        StepIo single;
+        single.T         = 1;
+        single.positions = &scratch_->bridge_pos;
+        single.pass      = Pass::Decode;
+        fwd.mtp_layer_finish_single(m, x_ar_, single, s);
+        fwd.mtp_final_mixer(m, x_ar_, 1, ws.mix_bf16, s);
+        src = x_ar_;
+    }
+    for (std::int32_t i = 0; i < kMtpOfferedDrafts; ++i) {
+        const std::int32_t* pos =
+            i == 0 ? &scratch_->bridge_pos : &scratch_->ar_positions[i - 1];
+        draft_and_advance(pos, i, &dists_->next[i], s);
+        if (i + 1 == kMtpOfferedDrafts) break;
+        if (src == ws.X_mtp) {
+            // mtp_layer rejects x_src aliased with its X_mtp output. The chained row reads the
+            // previous MTP hidden, so stage it in x_ar_ before the next layer overwrites X_mtp.
+            QWR_HIP_CHECK(hipMemcpyAsync(x_ar_, src, sizeof(float) * dims::kStreamHidden,
+                                         hipMemcpyDeviceToDevice, s));
+            src = x_ar_;
+        }
+        StepIo next;
+        next.T         = 1;
+        next.tokens    = &scratch_->ar_token[i];
+        next.positions = &scratch_->ar_positions[i];
+        next.pass      = Pass::Decode;
+        fwd.mtp_layer(m, src, next, s);
+        fwd.mtp_final_mixer(m, ws.X_mtp, 1, ws.mix_bf16, s);
+        src = ws.X_mtp;
+    }
+    if (sampled_dflash_) {
+        // The verifier consumes this q snapshot on the next call: draft_kind couples the drafts
+        // to it, and the exact accept/residual walk needs the distribution they were drawn from.
+        step_draft_confidence(dists_->next, kMtpOfferedDrafts, draft_conf_host_,
+                              draft_entropy_host_, s);
+        QWR_HIP_CHECK(hipMemcpyAsync(dists_->bridge, dists_->next, sizeof(dists_->bridge),
+                                     hipMemcpyDeviceToDevice, s));
+    }
+}
+
 void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t slot,
                                    k::DraftDistribution* dist, hipStream_t s) {
     Forward& fwd  = rt_.forward();
     Workspace& ws = rt_.ws();
-    const ModelWeights& w = rt_.weights();
-    if (raw_greedy_) {
-        fwd.lm_head(ws.mix_bf16, 1, ws.logits, s);
-        step_greedy_draft_advance(ws.logits, dims::kVocab, nullptr, nullptr, nullptr, out_dev_,
-                                  scratch_, dist, slot, s);
-        return;
-    }
     fwd.lm_head(ws.mix_bf16, 1, ws.logits, s);
-    step_sample(ws.logits, dims::kVocab, config_dev_, position, k::kSamplePurposeDraft,
-                &scratch_->mtp_token[0], s);
-    step_ar_advance(nullptr, nullptr, out_dev_, scratch_, slot, s);
-    if (dist) dist->n = 0;
-    (void)w;
+    // The sampled overload draws from the same truncated top-20 q that it exports into `dist`, so
+    // the exact verifier can consume the draft unchanged. A greedy config exports the point mass
+    // (n = 0) instead; the verifier then treats the deterministic draft as q = delta_d.
+    step_greedy_draft_advance(ws.logits, dims::kVocab, nullptr, nullptr, nullptr, out_dev_,
+                              scratch_, dist, slot, s, config_dev_, position);
 }
 
 void StepRunner::enqueue_sampled_accept(std::int32_t T, hipStream_t s) {
@@ -208,11 +290,11 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     fwd.all_layers(io, s);
     const auto t1 = now();
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
-    // Raw-greedy DFlash verify at T = 2..8: the head writes one top-2 key per 128-column chunk and
-    // the verifier merges them, so the [T][vocab] FP32 logits matrix is never materialized. Every
-    // other mode (sampled, non-DFlash, T = 1, T > 8, logit diagnostics) keeps the logits path.
-    const bool head_fused = head_fuse_ && dflash_ && raw_greedy_ && !logit_diagnostics_ && T >= 2 &&
-                            T <= 8 && fwd.is_exl3() && ws.head_chunks != nullptr;
+    // Raw-greedy DFlash/MTP verify at T = 2..8: the head writes one top-2 key per 128-column chunk
+    // and the verifier merges them, so the [T][vocab] FP32 logits matrix is never materialized. Every
+    // other mode (sampled, plain, T = 1, T > 8, logit diagnostics) keeps the logits path.
+    const bool head_fused = head_fuse_ && (dflash_ || mtp_) && raw_greedy_ && !logit_diagnostics_ &&
+                            T >= 2 && T <= 8 && fwd.is_exl3() && ws.head_chunks != nullptr;
     fwd.final_mixer_auto(ws.X, T, ws.mix_bf16, s);
     if (head_fused) {
         fwd.lm_head_argmax(ws.mix_bf16, T, ws.head_chunks, s);
@@ -221,11 +303,13 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     }
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
     const auto t2 = now();
+    bool transition_done = false;
     if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);
     if (T == 1) {
         if (raw_greedy_) {
             step_greedy_decode_1(ws.logits, dims::kVocab, in_dev_, out_dev_, scratch_, config_dev_,
-                                 false, s);
+                                 draft && mtp_, s);
+            transition_done = draft && mtp_;
         } else {
             step_sample(ws.logits, dims::kVocab, config_dev_, in_dev_->positions,
                         k::kSamplePurposeDecode, &out_dev_->licensed[0], s);
@@ -235,13 +319,15 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         if (head_fused) {
             step_greedy_verify_accept_chunks(ws.head_chunks, T, dims::kVocab / 128, in_dev_,
                                              out_dev_, scratch_, st.gdn_control(), config_dev_,
-                                             false, s);
+                                             draft && mtp_, s);
+            transition_done = draft && mtp_;
         } else if (raw_greedy_) {
             step_greedy_verify_accept(ws.logits, T, dims::kVocab, in_dev_, out_dev_, scratch_,
-                                      st.gdn_control(), config_dev_, false, s);
+                                      st.gdn_control(), config_dev_, draft && mtp_, s);
+            transition_done = draft && mtp_;
         } else if (sampled_dflash_) {
-            // QWR_SPEC_SAMPLED=1: exact accept/correction/bonus over the target top-20, using the
-            // drafter's q. This is the only non-greedy verify that licenses draft tokens.
+            // Exact accept/correction/bonus over the target top-20, using the drafter's q. This is
+            // the only non-greedy verify that licenses draft tokens.
             enqueue_sampled_accept(T, s);
         } else {
             // Master fallback for a sampled request with no exact verifier (the engine never
@@ -274,6 +360,8 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
                                              hipMemcpyDeviceToDevice, s));
             }
         }
+    } else if (draft && mtp_) {
+        enqueue_mtp(T, ws.X, s, transition_done);
     }
     if (kProfile) {
         QWR_HIP_CHECK(hipStreamSynchronize(s));
@@ -293,7 +381,7 @@ StepResult StepRunner::finish(double seconds, bool draft) {
         throw std::runtime_error("step produced an invalid token count");
     }
     std::memcpy(r.licensed, out_host_->licensed, sizeof(std::int32_t) * std::size_t(r.count));
-    const std::int32_t max_d = dflash_ ? k::kDflashDraftSlots : kMtpDrafts;
+    const std::int32_t max_d = dflash_ ? k::kDflashDraftSlots : kMtpOfferedDrafts;
     r.mtp_count              = draft ? max_d : 0;
     if (draft) std::memcpy(r.mtp_drafts, out_host_->mtp_drafts, sizeof(std::int32_t) * std::size_t(max_d));
     if (logit_diagnostics_)
@@ -329,8 +417,15 @@ StepResult StepRunner::first_token(std::int32_t length) {
     step_sample(ws.logits, dims::kVocab, config_dev_, in_dev_->positions, k::kSamplePurposePrefill,
                 &out_dev_->licensed[0], s);
     step_finish_single(in_dev_, out_dev_, s);
-    const bool draft = dflash_ && rt_.options().max_context - rt_.position() >= 1;
-    if (draft) {
+    const bool draft_mtp = mtp_ && (raw_greedy_ || sampled_dflash_) &&
+                           rt_.options().max_context - rt_.position() >= kMtpOfferedDrafts;
+    const bool draft_dflash = dflash_ && rt_.options().max_context - rt_.position() >= 1;
+    const bool draft        = draft_mtp || draft_dflash;
+    if (draft_mtp) {
+        QWR_HIP_CHECK(hipMemcpyAsync(x_ar_, x_last, sizeof(float) * dims::kStreamHidden,
+                                     hipMemcpyDeviceToDevice, s));
+        enqueue_mtp(1, x_ar_, s, /*transition_done=*/false);
+    } else if (draft_dflash) {
         rt_.sync_dflash_supplement(s);
         fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->length, nullptr, &in_dev_->seq,
                                config_dev_, out_dev_->mtp_drafts, dists_->next, s, sampled_dflash_);
@@ -356,9 +451,12 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     if (T > rt_.options().max_context - p0) {
         throw std::length_error("step exceeds the context capacity");
     }
+    const bool spec_ok = raw_greedy_ || sampled_dflash_;
     const bool draft =
-        dflash_ && rt_.options().max_context - p0 - T >= 1 && (raw_greedy_ || sampled_dflash_);
-    const bool graph = use_graphs_ && (!dflash_ || draft);
+        (mtp_ && spec_ok && rt_.options().max_context - p0 - T >= kMtpOfferedDrafts) ||
+        (dflash_ && rt_.options().max_context - p0 - T >= 1 && spec_ok);
+    // MTP forces eager steps; every non-MTP mode keeps its graph path.
+    const bool graph = use_graphs_ && !mtp_ && (!dflash_ || draft);
     hipStream_t s    = rt_.stream();
     const std::uint32_t seq = rt_.next_seq();
 

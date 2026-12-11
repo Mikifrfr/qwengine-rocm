@@ -486,8 +486,13 @@ void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control
 void step_mtp_transition(const StepInDev* in, const StepOutDev* out, std::int32_t T,
                          StepScratch* scratch, hipStream_t s);
 void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hipStream_t s);
-void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* qkv, hip_bfloat16* q_idx, float* inj,
-                         const float* x_mtp, const StepOutDev* out, float* x_ar, hipStream_t s);
+// Select accepted row A of the MTP QSA staging (X_mtp -> x_ar, plus q/gate/q_idx rows and inj[A]
+// -> row 0) so the MTP indexer, attention and w.o finish at T=1. `gate` is the q-projection
+// output and `gate_ld` its row stride: ws.q_stage with 8192 (EXL3; the only buffer that path
+// writes) or the packed ws.qkv with 9216 (GGUF; its first 8192 columns are the same gate).
+void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, std::int32_t gate_ld,
+                         hip_bfloat16* q_idx, float* inj, const float* x_mtp,
+                         const StepOutDev* out, float* x_ar, hipStream_t s);
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
                      std::int32_t slot, hipStream_t s);
 

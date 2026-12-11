@@ -46,6 +46,8 @@ struct RuntimeOptions {
     std::int32_t logit_rows    = 16;
     int read_threads           = 8;
     bool dflash_use_draft_head = false;
+    // Load the optional `mtp.*` drafter (EXL3 checkpoints) and allocate its QSA cache.
+    bool mtp                   = false;
 };
 
 struct PrefillHooks {
@@ -74,6 +76,9 @@ public:
     }
     using DFlashWeights = kernels::DFlashWeights;
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
+    [[nodiscard]] bool has_mtp() const noexcept {
+        return mtp_loaded_ && exl3_weights_ && exl3_weights_->mtp().present;
+    }
     [[nodiscard]] ModelState& state() noexcept { return *state_; }
     [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
     [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
@@ -151,6 +156,7 @@ private:
     std::int32_t position_  = 0;
     std::int32_t last_rows_ = 0;
     std::uint32_t seq_      = 0;
+    bool mtp_loaded_        = false;
 
     std::vector<std::uint8_t> dflash_in_draft_vocab_;
     std::vector<std::uint32_t> dflash_supp_stamp_;
