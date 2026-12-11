@@ -35,6 +35,14 @@ public:
     [[nodiscard]] bool confident() const noexcept;
     static constexpr float kConfident = 0.96F;
 
+    // Const views of the last proposal, for a caller that merges it with model drafts without
+    // copying or re-proposing. Empty / -1 / 0 when propose() found no match.
+    [[nodiscard]] std::span<const TokenId> last_proposal() const noexcept;
+    [[nodiscard]] int last_window() const noexcept { return proposal_window_; }
+    [[nodiscard]] std::size_t last_match() const noexcept { return proposal_match_; }
+    // Per-token commit estimate in [0.01, 0.97]; 0 when there is no last proposal.
+    [[nodiscard]] float proposal_probability() const noexcept;
+
 private:
     // Open-addressed map from a window's 64-bit hash to its latest end position.
     struct WindowTable {
