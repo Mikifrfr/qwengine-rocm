@@ -318,6 +318,9 @@ __global__ __launch_bounds__(kThreads) void greedy_verify_accept_chunks_kernel(
 }
 
 // normalized q it drew from. Used only when QWR_SPEC_SAMPLED=1 and temperature > 0.
+__device__ __forceinline__ float uniform01(std::uint64_t seed, std::int32_t pos,
+                                           std::int32_t purpose);
+
 __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
     const float* __restrict__ logits, int32_t vocab, const int32_t* __restrict__ id_map,
     const float* __restrict__ src_hidden, float* __restrict__ dst_hidden,
@@ -455,6 +458,8 @@ __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
             dist->probs[k]   = probs[k] / sum;
         }
     }
+}
+
 __global__ __launch_bounds__(kThreads) void greedy_draft_advance_kernel(
     const float* __restrict__ logits, int32_t vocab, const int32_t* __restrict__ id_map,
     const float* __restrict__ src_hidden, float* __restrict__ dst_hidden,
@@ -905,7 +910,7 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
                                hipStream_t s, const kernels::SamplingConfig* config,
                                const std::int32_t* position) {
     if (config != nullptr && config->temperature > 0.0f && position != nullptr &&
-        kernels::dflash_spec_sampled_enabled()) {
+        step_spec_sampled_enabled()) {
         sampled_draft_advance_kernel<<<1, kThreads, 0, s>>>(
             logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position, dist,
             slot);
