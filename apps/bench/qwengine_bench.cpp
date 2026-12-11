@@ -50,6 +50,11 @@ int main(int argc, char** argv) {
     bool micro_moe             = false;
     bool micro_mem             = false;
     std::int32_t force_drafts  = 0;
+    float temperature          = 0.0f;
+    std::int32_t top_k         = 20;
+    float top_p                = 1.0f;
+    float min_p                = 0.0f;
+    unsigned long long seed    = 0;
     std::string prompt_ids_str;
     std::string model_dir      = QWR_MODELS_DIR;
     for (int i = 1; i < argc; ++i) {
@@ -89,12 +94,23 @@ int main(int argc, char** argv) {
             micro_mem = true;
         } else if (a == "--force-drafts") {
             force_drafts = std::atoi(arg_value(argc, argv, i, a.c_str()).c_str());
+        } else if (a == "--temp" || a == "--temperature") {
+            temperature = std::strtof(arg_value(argc, argv, i, a.c_str()).c_str(), nullptr);
+        } else if (a == "--top-k") {
+            top_k = std::atoi(arg_value(argc, argv, i, a.c_str()).c_str());
+        } else if (a == "--top-p") {
+            top_p = std::strtof(arg_value(argc, argv, i, a.c_str()).c_str(), nullptr);
+        } else if (a == "--min-p") {
+            min_p = std::strtof(arg_value(argc, argv, i, a.c_str()).c_str(), nullptr);
+        } else if (a == "--seed") {
+            seed = std::strtoull(arg_value(argc, argv, i, a.c_str()).c_str(), nullptr, 10);
         } else if (a == "--models") {
             model_dir = arg_value(argc, argv, i, a.c_str());
         } else if (a == "-h" || a == "--help") {
             std::printf("usage: qwengine-rocm-bench -m MODEL.gguf [--ple E.gguf] [--dflash D.gguf]\n"
                         "       qwengine-rocm-bench --exl3 EXL3_DIR --ple E.gguf [--gguf SHARD1]\n"
-                        "  -p prompt_tokens -n gen_tokens --ctx N --prefill-chunk N --no-graph\n");
+                        "  -p prompt_tokens -n gen_tokens --ctx N --prefill-chunk N --no-graph\n"
+                        "  --temp T --top-k K --top-p P --min-p M --seed S (sampled decode)\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
@@ -352,7 +368,11 @@ int main(int argc, char** argv) {
         qwr::model::StepRunner runner(rt, use_graphs, /*mtp=*/false, /*diag=*/false, dflash);
         runner.warmup_graphs();
         qwr::kernels::SamplingConfig sampling{};
-        sampling.temperature = 0.0f;
+        sampling.temperature = temperature;
+        sampling.top_k       = top_k;
+        sampling.top_p       = top_p;
+        sampling.min_p       = min_p;
+        sampling.seed        = seed;
         runner.set_sampling(sampling);
 
         std::vector<std::int32_t> prompt;
