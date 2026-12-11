@@ -94,6 +94,7 @@ void PromptLookup::index_until(std::span<const TokenId> context, std::size_t end
 std::uint32_t PromptLookup::propose(std::span<const TokenId> context, std::span<TokenId> out) {
     proposal_.clear();
     proposal_window_         = -1;
+    proposal_match_          = 0;
     const std::size_t length = context.size();
     if (indexed_ > length || (indexed_ != 0 && context[indexed_ - 1] != indexed_last_)) {
         for (WindowTable& table : tables_) { table.clear(); }
@@ -155,6 +156,15 @@ float PromptLookup::log_probability() const noexcept {
 
 bool PromptLookup::confident() const noexcept {
     return proposal_window_ >= 0 && log_probability() >= std::log(kConfident);
+}
+
+std::span<const TokenId> PromptLookup::last_proposal() const noexcept {
+    return {proposal_.data(), proposal_.size()};
+}
+
+float PromptLookup::proposal_probability() const noexcept {
+    if (proposal_window_ < 0) { return 0.0F; }
+    return std::exp(log_probability());
 }
 
 } // namespace qwr::text
