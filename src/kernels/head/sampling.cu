@@ -186,6 +186,170 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_finalize_sample_k
     }
 }
 
+// ---- plain-sampler-compatible tiled route ------------------------------------------------------
+// The T=1 decode sampler in step_kernels.cu (sample_kernel) is one 1024-thread CTA that makes K=20
+// serial full-vocab passes. This route builds the identical K=20 candidate list with one coalesced
+// tiled pass (<= 64 CTAs) plus one finalize CTA, then replays sample_kernel's arithmetic verbatim:
+// same numeric value/id order (sampling_sort_key canonicalizes -0.0 so zeros tie exactly like the
+// sampled loop's `v == prev` test), same penalty adjustment, same __expf association, same
+// min-p/top-p order, and the same counter RNG (seed, *position, purpose). For finite logits and
+// temperature > 0 it emits exactly the same token, so enabling it does not shift the stream.
+
+// Bit-identical to step_kernels.cu's uniform01 (and w5's spec_uniform01): one splitmix64 of
+// seed ^ (uint32(position) << 32) ^ uint32(purpose), 24 bits. Kept local so this translation unit
+// does not depend on model internals; test_sampler_fast pins the equivalence to sample_kernel.
+__device__ __forceinline__ float plain_uniform01(std::uint64_t seed, std::int32_t pos,
+                                                 std::int32_t purpose) {
+    std::uint64_t s = seed ^ (std::uint64_t(std::uint32_t(pos)) << 32) ^
+                      std::uint64_t(std::uint32_t(purpose));
+    s += 0x9E3779B97F4A7C15ull;
+    std::uint64_t z = s;
+    z              = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z              = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return float((z >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+// sample_kernel's penalty adjustment, expression for expression: one subtraction of the combined
+// penalty, only for counts above zero. sampling_adjusted_logit() splits the subtraction in two and
+// can differ by an ulp when frequency_penalty != 0.
+__device__ __forceinline__ float plain_adjusted_logit(float raw, int v,
+                                                      const SamplingConfig& c) {
+    float x                    = raw;
+    const std::int32_t* counts = c.token_counts;
+    if (counts != nullptr) {
+        const int cc = counts[v];
+        if (cc > 0) x -= c.presence_penalty + c.frequency_penalty * static_cast<float>(cc);
+    }
+    return x;
+}
+
+__launch_bounds__(kSamplerBlock) __global__ void sampling_plain_partial_kernel(
+    const float* logits, const SamplingConfig* cfg_ptr, std::int32_t vocab,
+    std::int32_t num_tiles, SamplingWorkspace workspace) {
+    const int tile                  = static_cast<int>(blockIdx.x);
+    const SamplingConfig cfg        = *cfg_ptr;
+    const int tile_len              = (vocab + num_tiles - 1) / num_tiles;
+    const int t_begin               = tile * tile_len;
+    const int t_end                 = min(vocab, t_begin + tile_len);
+    const int warp                  = static_cast<int>(threadIdx.x) >> 5;
+    const int lane                  = static_cast<int>(threadIdx.x) & 31;
+    unsigned long long top20        = 0ull;
+    for (int chunk = t_begin + warp * 32; chunk < t_end; chunk += kSamplerBlock) {
+        const int v            = chunk + lane;
+        unsigned long long key = 0ull;
+        if (v < t_end) { key = sampling_sort_key(plain_adjusted_logit(logits[v], v, cfg), v); }
+        top20 = sampling_warp_merge_top20_from32(top20, key, kSamplerCandidateCap, lane);
+    }
+
+    __shared__ unsigned long long smem[kSamplerBlock / 32][kSamplerCandidateCap];
+    if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long merged = (lane < kSamplerCandidateCap) ? smem[0][lane] : 0ull;
+#pragma unroll
+        for (int w = 1; w < kSamplerBlock / 32; ++w) {
+            const unsigned long long cand = (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
+            merged                        = sampling_warp_merge_top20(merged, cand, lane);
+        }
+        if (lane < kSamplerCandidateCap) {
+            workspace.partial_keys[sampling_partial_offset(workspace, 0, tile, lane)] = merged;
+        }
+    }
+}
+
+__launch_bounds__(kSamplerGroupBlock) __global__ void sampling_plain_finalize_kernel(
+    std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* position,
+    std::int32_t purpose, std::int32_t num_tiles, SamplingWorkspace workspace) {
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int warp           = tid >> 5;
+    const int lane           = tid & 31;
+    const SamplingConfig c   = *cfg_ptr;
+    __shared__ float cand_val[kSamplerCandidateCap];
+    __shared__ std::int32_t cand_idx[kSamplerCandidateCap];
+
+    unsigned long long top20 = 0ull;
+    for (int t = warp; t < num_tiles; t += (kSamplerGroupBlock / 32)) {
+        const unsigned long long cand =
+            (lane < kSamplerCandidateCap)
+                ? workspace.partial_keys[sampling_partial_offset(workspace, 0, t, lane)]
+                : 0ull;
+        top20 = sampling_warp_merge_top20(top20, cand, lane);
+    }
+    __shared__ unsigned long long smem[kSamplerGroupBlock / 32][kSamplerCandidateCap];
+    if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long merged = (lane < kSamplerCandidateCap) ? smem[0][lane] : 0ull;
+#pragma unroll
+        for (int w = 1; w < kSamplerGroupBlock / 32; ++w) {
+            const unsigned long long cand = (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
+            merged                        = sampling_warp_merge_top20(merged, cand, lane);
+        }
+        if (lane < kSamplerCandidateCap) {
+            cand_val[lane] = sampling_key_float(merged);
+            cand_idx[lane] = sampling_key_index(merged);
+        }
+    }
+    __syncthreads();
+    if (tid != 0) { return; }
+
+    // sample_kernel's sampler arithmetic, copied verbatim (K is fixed; top_k is deliberately
+    // ignored exactly as in the plain sampler).
+    constexpr int K = kSamplerCandidateCap;
+    float vals[K];
+    std::int32_t ids[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        vals[k] = cand_val[k];
+        ids[k]  = cand_idx[k];
+    }
+    float mx = vals[0];
+    for (int k = 1; k < K; ++k) mx = fmaxf(mx, vals[k]);
+    const float inv_t = 1.0f / c.temperature;
+    float probs[K];
+    float z = 0.0f;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        probs[k] = __expf((vals[k] - mx) * inv_t);
+        z += probs[k];
+    }
+    float maxp = 0.0f;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        probs[k] /= z;
+        maxp = fmaxf(maxp, probs[k]);
+    }
+    int n = K;
+    if (c.min_p > 0.0f) {
+        while (n > 1 && probs[n - 1] < c.min_p * maxp) --n;
+    }
+    if (c.top_p < 1.0f) {
+        float cum = 0.0f;
+        int keep  = 1;
+        for (int k = 0; k < n; ++k) {
+            cum += probs[k];
+            keep = k + 1;
+            if (cum >= c.top_p) break;
+        }
+        n = keep;
+    }
+    float sum = 0.0f;
+    for (int k = 0; k < n; ++k) sum += probs[k];
+    const float u         = plain_uniform01(c.seed, *position, purpose);
+    float cdf             = 0.0f;
+    std::int32_t picked   = ids[n - 1];
+    for (int k = 0; k < n; ++k) {
+        cdf += probs[k] / sum;
+        if (u < cdf) {
+            picked = ids[k];
+            break;
+        }
+    }
+    out[0] = picked;
+    if (c.token_counts != nullptr) { atomicAdd(&c.token_counts[picked], 1); }
+}
+
 __global__ void increment_token_counts_kernel(const std::int32_t* token_ids, std::int32_t count,
                                               std::int32_t* token_counts) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -236,6 +400,26 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
     if (T == 0) { return; }
     launch_sample(logits, T, token_domain, dims::kVocab, config, positions, purpose, out,
                   DraftArgs{}, workspace, workspace_bytes, stream, "sample");
+}
+
+void sample_plain_topk(const float* logits, std::int32_t token_domain,
+                       const SamplingConfig* config, const std::int32_t* position,
+                       std::int32_t purpose, std::int32_t* out, void* workspace,
+                       std::size_t workspace_bytes, hipStream_t stream) {
+    check_route(token_domain, 1, "sample_plain_topk");
+    const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, 1);
+    if (workspace_bytes < layout.bytes) {
+        throw std::invalid_argument("sample_plain_topk: workspace too small");
+    }
+    const std::int32_t partial_blocks = sampler_partial_blocks(token_domain);
+    const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
+    const SamplingWorkspace scratch   = layout.bind(workspace);
+    sampling_plain_partial_kernel<<<static_cast<unsigned int>(num_tiles), kSamplerBlock, 0,
+                                    stream>>>(logits, config, token_domain, num_tiles, scratch);
+    QWR_HIP_CHECK(hipGetLastError());
+    sampling_plain_finalize_kernel<<<1, kSamplerGroupBlock, 0, stream>>>(
+        out, config, position, purpose, num_tiles, scratch);
+    QWR_HIP_CHECK(hipGetLastError());
 }
 
 void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_domain,
