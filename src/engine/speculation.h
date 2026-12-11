@@ -6,6 +6,8 @@
 #include <optional>
 #include <string_view>
 
+#include "engine/draft_policy.h"
+
 namespace qwr::engine {
 
 enum class SpeculationMode { Auto, Mtp, DFlash, Lookup, None };
@@ -133,6 +135,47 @@ struct SpecSourceStats {
     }
 };
 
+// Host-side telemetry for the adaptive sampled-draft policy. Decision counters describe what
+// decide_sampled() chose; outcome counters describe what the verifier returned and only move when
+// the caller records a round.
+struct DraftPolicyStats {
+    std::uint64_t decisions       = 0;
+    std::uint64_t drafted_rounds  = 0;
+    std::uint64_t plain_rounds    = 0;
+    std::uint64_t proposed_drafts = 0;
+    std::uint64_t rounds          = 0;
+    std::uint64_t drafts_offered  = 0;
+    std::uint64_t drafts_accepted = 0;
+    std::array<std::uint64_t, kDraftAbortReasonCount> aborted_reasons{};
+    std::array<std::uint64_t, kDraftPolicyMaxDrafts> offered_per_position{};
+    std::array<std::uint64_t, kDraftPolicyMaxDrafts> accepted_per_position{};
+
+    double acceptance() const {
+        return drafts_offered ? double(drafts_accepted) / double(drafts_offered) : 0.0;
+    }
+    double acceptance(int position) const {
+        if (position < 0 || position >= kDraftPolicyMaxDrafts) return 0.0;
+        const auto offered = offered_per_position[std::size_t(position)];
+        return offered ? double(accepted_per_position[std::size_t(position)]) / double(offered)
+                       : 0.0;
+    }
+    std::uint64_t aborted(DraftAbortReason reason) const {
+        return aborted_reasons[std::size_t(reason)];
+    }
+    double tokens_per_round() const {
+        return rounds ? double(rounds + drafts_accepted) / double(rounds) : 0.0;
+    }
+};
+
+// Result of SpeculationController::decide_sampled(). `spec` is exactly what the engine executes;
+// `policy` carries the pure policy detail for logging (prefix probability, expected tok/rd,
+// abort reason).
+struct SampledDecision {
+    SpecDecision spec{};
+    DraftPolicyDecision policy{};
+    bool drafted() const { return spec.source == SpecSource::Mtp && spec.k > 0; }
+};
+
 class SpeculationController {
 public:
     // Capacity is 16 columns (anchor + 15 drafts, i.e. two chained 8-row DFlash blocks). The
@@ -176,10 +219,25 @@ public:
     static constexpr double kSampledMinConfidence = 0.01;
 
     explicit SpeculationController(SpeculationMode mode, int max_mtp = kMaxMtpDrafts,
-                                   int max_lookup = kMaxLookupDrafts);
+                                   int max_lookup = kMaxLookupDrafts,
+                                   DraftPolicyConfig draft_policy = {});
 
     SpecDecision decide(int mtp_drafts_available, int lookup_drafts_available,
                         float lookup_token_prob, int lookup_window = 0);
+
+    // Confidence/entropy-adaptive model drafting for sampled (temperature > 0) DFlash/MTP.
+    // `positions` are per-draft q statistics in draft order; `max_verify_width` is the T of the
+    // fixed verify block (k <= T-1) and `context_drafts` the KV budget. When the policy is off or
+    // QWR_DRAFT_MIN_PROB is unset this returns the ordinary decide() proposal unchanged, so a
+    // caller may invoke it unconditionally. Lookup proposals carry no q and stay on decide().
+    SampledDecision decide_sampled(int mtp_drafts_available, const DraftPositionStats* positions,
+                                   int position_count, int max_verify_width = kMaxWidth,
+                                   int context_drafts = kMaxModelDrafts);
+    void set_draft_policy(DraftPolicyConfig config) { draft_policy_ = config; }
+    const DraftPolicyConfig& draft_policy() const { return draft_policy_; }
+    void record_sampled_outcome(int offered, int accepted);
+    const DraftPolicyStats& draft_policy_stats() const { return draft_stats_; }
+    double sampled_acceptance(int position) const { return draft_stats_.acceptance(position); }
     void record_step(int T, double seconds, double cpu_seconds);
     void record_mtp_outcome(int offered, int accepted);
     void record_lookup_outcome(int window, int offered, int accepted);
@@ -215,6 +273,8 @@ private:
     double lookup_prob(float token_prob, int window) const;
     double expected_tokens(SpecSource source, int k, double p) const;
     void age_mtp(int offered);
+    SpecDecision decide_impl(int mtp_drafts_available, int lookup_drafts_available,
+                             float lookup_token_prob, int lookup_window, bool record_stats);
 
     SpeculationMode mode_;
     int max_mtp_;
@@ -235,6 +295,8 @@ private:
     std::array<double, kLookupWindows.size()> lookup_accept_{0.8, 0.8, 0.8};
     std::array<SpecSourceStats, 3> stats_{};
     SampledSpecStats sampled_{};
+    DraftPolicyConfig draft_policy_{};
+    DraftPolicyStats draft_stats_{};
     int since_probe_  = 0;
     bool probe_wider_ = false;
     std::uint64_t probes_ = 0;
