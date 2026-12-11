@@ -209,11 +209,36 @@ __device__ __forceinline__ int sampling_pick_from_support(const int* cand_idx, c
     return picked;
 }
 
+// Proposal contract for the exact sampled verifier (thread-0 only, <= 32 entries). A matched q was
+// built with the same SamplingConfig as p (temperature and the plain sampler's top-20 truncation)
+// and is the exact distribution the draft was drawn from: ids distinct, probabilities strictly
+// positive, descending, normalized, and n <= cap (cap <= kDraftSupport = 32). A violating proposal
+// is a caller contract error; the verifier rejects the draft instead of using a different q, which
+// would silently invalidate the residual identity P(X=x) = p(x).
+__device__ __forceinline__ bool sampling_proposal_ok(const DraftDistribution& q, int cap,
+                                                     float sum_tol = 2.0e-4f) {
+    if (q.n < 1 || q.n > kDraftSupport || q.n > cap) { return false; }
+    float sum = 0.0f;
+    for (int j = 0; j < q.n; ++j) {
+        const float p = q.probs[j];
+        if (!(p > 0.0f) || !(p <= 1.0f)) { return false; }
+        if (j > 0 && p > q.probs[j - 1]) { return false; }
+        for (int t = 0; t < j; ++t) {
+            if (q.ids[t] == q.ids[j]) { return false; }
+        }
+        sum += p;
+    }
+    return sum > 1.0f - sum_tol && sum < 1.0f + sum_tol;
+}
+
 // thread-0 helper: inverse-CDF pick from the residual max(0, p - q) of speculative sampling,
-// renormalized.
+// renormalized. `n` is the target support (<= kSamplerCandidateCap = 20); q may be wider (up to
+// kDraftSupport = 32). q ids outside the target support contribute zero residual; target ids with
+// p <= q contribute zero residual, so the normalizer equals 1 - sum(min(p,q)) exactly.
 __device__ __forceinline__ int sampling_pick_residual(const int* cand_idx, const float* prob, int n,
                                                       const std::int32_t* q_idx,
                                                       const float* q_prob, int q_n, float u) {
+    if (q_n > kDraftSupport) { q_n = kDraftSupport; }
     float residual[kSamplerCandidateCap];
     float mass = 0.0f;
     for (int j = 0; j < n; ++j) {

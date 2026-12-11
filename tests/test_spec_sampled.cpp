@@ -12,6 +12,9 @@
 //   [4] device: chi-square over the real kernels (512-token vocab, matched top-20 support)
 //   [5] device: greedy path parity between QWR_SPEC_SAMPLED=0/1 and the explicit option
 //   [6] device: QWR_SPEC_SAMPLED env gate selects the same path as the explicit option
+//   [7] device: fully accepted bonus == plain T=1 sampler at the same seed/position
+//   [8] device: deterministic options-seed path (replay, override, separation)
+//   [9] device: proposal contract; 32-wide q accepted, wider-than-cap/malformed q rejected
 //
 // The device sections skip cleanly when no HIP device is present; the CPU sections always run.
 #include "core/device.h"
@@ -729,6 +732,162 @@ void test_bonus_matches_plain_sampler(int vocab) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// [8] deterministic seed path and [9] proposal contract / 32-wide support
+struct OneRound {
+    std::int32_t accepted = -1;
+    std::int32_t count    = -1;
+    std::int32_t first    = -1;
+    std::int32_t second   = -1;
+};
+
+void test_seed_and_proposal_contract(int vocab) {
+    constexpr int k = 1;
+    std::vector<float> logits(static_cast<std::size_t>(vocab), -30.0f);
+    for (int j = 0; j < 20; ++j) {
+        const std::int32_t id = (j * 23 + 7) % vocab;
+        logits[static_cast<std::size_t>(id)] = -0.15f * static_cast<float>(j);
+    }
+    const Dist p = build_target(logits, vocab, 1.0f, 0.0f, 1.0f);
+    // q differs from p only by moving 1e-3 of mass off the argmax, so q(argmax) < p(argmax) and the
+    // first draft accepts with probability 1 (the round always reaches the bonus draw).
+    Dist q = p;
+    {
+        const double moved = 1.0e-3;
+        q.probs[0] -= moved;
+        double rest = 0.0;
+        for (std::size_t j = 1; j < q.probs.size(); ++j) rest += q.probs[j];
+        for (std::size_t j = 1; j < q.probs.size(); ++j) q.probs[j] += moved * q.probs[j] / rest;
+    }
+    CHECK(q.probs[0] < p.probs[0]);
+    std::mt19937_64 rng(0x0BADF00Dull);
+    Dist q_wide = make_q_wide(p, 12, rng);
+    CHECK(q_wide.ids.size() == 32);
+
+    DeviceBuffers mem;
+    float* d_logits = mem.alloc<float>(logits.size());
+    QWR_HIP_CHECK(hipMemcpy(d_logits, logits.data(), logits.size() * sizeof(float),
+                            hipMemcpyHostToDevice));
+    std::int32_t* d_drafts = mem.alloc<std::int32_t>(1);
+    const std::int32_t draft = p.ids[0];
+    QWR_HIP_CHECK(hipMemcpy(d_drafts, &draft, sizeof(draft), hipMemcpyHostToDevice));
+    std::int32_t* d_extent = mem.alloc<std::int32_t>(1);
+    const std::int32_t extent = 1;
+    QWR_HIP_CHECK(hipMemcpy(d_extent, &extent, sizeof(extent), hipMemcpyHostToDevice));
+    std::int32_t* d_targets = mem.alloc<std::int32_t>(2);
+    const std::int32_t zero_targets[2] = {0, 0};
+    QWR_HIP_CHECK(hipMemcpy(d_targets, zero_targets, sizeof(zero_targets),
+                            hipMemcpyHostToDevice));
+    std::int32_t* d_length = mem.alloc<std::int32_t>(1);
+    std::int32_t* d_anchor = mem.alloc<std::int32_t>(1);
+    std::int32_t* d_licensed = mem.alloc<std::int32_t>(2);
+    std::int32_t* d_count = mem.alloc<std::int32_t>(1);
+    std::int32_t* d_accepted = mem.alloc<std::int32_t>(1);
+    std::int32_t* d_kind = mem.alloc<std::int32_t>(1);
+    const std::int32_t kind = 1;
+    QWR_HIP_CHECK(hipMemcpy(d_kind, &kind, sizeof(kind), hipMemcpyHostToDevice));
+
+    auto to_device_dist = [](const Dist& src) {
+        DraftDistribution d{};
+        d.n = static_cast<std::int32_t>(src.ids.size());
+        for (int j = 0; j < d.n; ++j) {
+            d.ids[j]   = src.ids[static_cast<std::size_t>(j)];
+            d.probs[j] = static_cast<float>(src.probs[static_cast<std::size_t>(j)]);
+        }
+        return d;
+    };
+    const DraftDistribution q_host      = to_device_dist(q);
+    const DraftDistribution q_wide_host = to_device_dist(q_wide);
+    DraftDistribution* d_q       = mem.alloc<DraftDistribution>(1);
+    DraftDistribution* d_q_wide  = mem.alloc<DraftDistribution>(1);
+    QWR_HIP_CHECK(hipMemcpy(d_q, &q_host, sizeof(q_host), hipMemcpyHostToDevice));
+    QWR_HIP_CHECK(hipMemcpy(d_q_wide, &q_wide_host, sizeof(q_wide_host),
+                            hipMemcpyHostToDevice));
+    DraftDistribution q_bad = q_host;
+    q_bad.probs[1] = q_bad.probs[0] + 0.01f;  // not descending: contract violation
+    DraftDistribution* d_q_bad = mem.alloc<DraftDistribution>(1);
+    QWR_HIP_CHECK(hipMemcpy(d_q_bad, &q_bad, sizeof(q_bad), hipMemcpyHostToDevice));
+
+    SamplingConfig* d_cfg = mem.alloc<SamplingConfig>(1);
+    const std::size_t ws_bytes = qwr::kernels::speculative_accept_workspace_bytes(vocab, k);
+    void* ws                   = mem.alloc<unsigned char>(ws_bytes);
+
+    auto run = [&](const DraftDistribution* q_dev, SamplingConfig cfg,
+                   SpeculativeSamplingOptions opts) {
+        const std::int32_t length0 = 1000;
+        QWR_HIP_CHECK(hipMemcpy(d_length, &length0, sizeof(length0), hipMemcpyHostToDevice));
+        QWR_HIP_CHECK(hipMemcpy(d_cfg, &cfg, sizeof(cfg), hipMemcpyHostToDevice));
+        qwr::kernels::speculative_accept(d_targets, d_logits, d_drafts, d_extent, k, vocab, d_cfg,
+                                         d_length, d_anchor, d_licensed, d_count, d_accepted, ws,
+                                         ws_bytes, nullptr, q_dev, d_kind, &opts);
+        QWR_HIP_CHECK(hipStreamSynchronize(nullptr));
+        OneRound out;
+        std::int32_t licensed[2] = {-1, -1};
+        QWR_HIP_CHECK(hipMemcpy(&out.accepted, d_accepted, sizeof(std::int32_t),
+                                hipMemcpyDeviceToHost));
+        QWR_HIP_CHECK(hipMemcpy(&out.count, d_count, sizeof(std::int32_t),
+                                hipMemcpyDeviceToHost));
+        QWR_HIP_CHECK(hipMemcpy(licensed, d_licensed, sizeof(licensed), hipMemcpyDeviceToHost));
+        out.first  = licensed[0];
+        out.second = licensed[1];
+        return out;
+    };
+    auto same_round = [](const OneRound& a, const OneRound& b) {
+        return a.accepted == b.accepted && a.count == b.count && a.first == b.first &&
+               a.second == b.second;
+    };
+
+    SamplingConfig cfg;
+    cfg.temperature = 1.0f;
+    cfg.top_k       = 20;
+    cfg.top_p       = 1.0f;
+    cfg.min_p       = 0.0f;
+    cfg.seed        = 0x1234ABCDull;
+
+    SpeculativeSamplingOptions seeded;
+    seeded.sampled        = 1;
+    seeded.target_support = kSpecTargetSupport;
+    seeded.use_seed       = 1;
+    seeded.seed           = 0x5EED0001ull;
+
+    const OneRound a = run(d_q, cfg, seeded);
+    const OneRound b = run(d_q, cfg, seeded);
+    CHECK_MSG(same_round(a, b), "[8] identical options seed must reproduce the round bit-for-bit");
+    CHECK_MSG(a.accepted == 1 && a.count == 2 && a.first == draft,
+              "[8] q=p round must accept the draft");
+
+    SpeculativeSamplingOptions cfg_seeded = seeded;
+    cfg_seeded.use_seed                   = 0;
+    cfg.seed                              = seeded.seed;
+    const OneRound c = run(d_q, cfg, cfg_seeded);
+    CHECK_MSG(same_round(a, c), "[8] options seed overrides config seed identically");
+
+    int distinct = 0;
+    for (std::uint64_t s = 0; s < 32; ++s) {
+        SpeculativeSamplingOptions other = seeded;
+        other.seed                       = seeded.seed + s + 1;
+        const OneRound r                 = run(d_q, cfg, other);
+        if (r.second != a.second) ++distinct;
+    }
+    CHECK_MSG(distinct > 0, "[8] different seeds must explore the target stream");
+
+    // [9] 32-wide q is consumed when proposal_support = 32, rejected when capped at 20.
+    SpeculativeSamplingOptions wide = seeded;
+    wide.proposal_support           = 32;
+    const OneRound w32              = run(d_q_wide, cfg, wide);
+    CHECK_MSG(w32.accepted == 1 && w32.first == draft, "[9] 32-wide proposal accepted");
+    wide.proposal_support = 20;
+    const OneRound w20    = run(d_q_wide, cfg, wide);
+    CHECK_MSG(w20.accepted == 0, "[9] q wider than proposal_support is a contract rejection");
+
+    // [9] a malformed q is rejected, never silently renormalized or used with a wrong q.
+    SpeculativeSamplingOptions strict = seeded;
+    const OneRound bad                = run(d_q_bad, cfg, strict);
+    CHECK_MSG(bad.accepted == 0, "[9] malformed proposal must not accept its draft");
+
+    std::printf("[8] deterministic seed path + [9] 32-wide proposal contract: OK\n");
+}
+
+// ---------------------------------------------------------------------------------------------
 // [5] greedy parity (legacy vs exact option) and [6] env gate
 struct VerifierOutputs {
     std::int32_t accepted = -1;
@@ -874,6 +1033,7 @@ int main() {
         test_device_chi_square(512);
         test_greedy_parity_and_env_gate(512);
         test_bonus_matches_plain_sampler(512);
+        test_seed_and_proposal_contract(512);
     }
 
     if (g_failures == 0) {

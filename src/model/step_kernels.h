@@ -1,8 +1,8 @@
-#pragma once
+﻿#pragma once
 
 // Device-side glue for decode/verify steps. All fused kernels are single-workgroup (grid = 1):
 // gfx1101 does not guarantee cross-CTA co-residency once grid > CUs x waves, so the CUDA port's
-// spin barriers are replaced by one 1024-thread workgroup (Q4 blueprint §3.5.11).
+// spin barriers are replaced by one 1024-thread workgroup (Q4 blueprint Â§3.5.11).
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
@@ -85,8 +85,10 @@ static_assert(offsetof(StepOutDev, target_gap) == offsetof(qwr::StepOut, target_
 // Exact stochastic verification needs the target p and the draft q to be the *same kind of object*:
 // a deterministic top-k truncation, exponentiated at `temperature`, pruned by min_p/top_p, and
 // renormalized so each support sums to one. `kernels::DraftDistribution` is already that object
-// (sorted ids/probs, kDraftSupport = 20), so it is reused here rather than introducing a second
-// layout. The union and residual live in `SpecCandidateUnion`.
+// (sorted ids/probs, capacity kDraftSupport = 32), so it is reused here rather than introducing a
+// second layout. The target p is always truncated to kTargetSupportCap = 20 (the plain T=1
+// sampler's fixed width); a proposal q may retain up to kProposalSupportCap = 32 candidates. The
+// sorted union and residual live in `SpecCandidateUnion` (up to 52 ids).
 //
 // Exactness condition (see WAVE_W4_SPEC_C.md): if p and q are built by `spec_normalize_sorted`
 // from identical truncation rules, d ~ q, and u is independent of d, then
@@ -112,13 +114,13 @@ static_assert(offsetof(StepOutDev, target_gap) == offsetof(qwr::StepOut, target_
 
 namespace spec {
 
-// The plain T=1 sampler ranks exactly 20 candidates (`sample_kernel` ignores top_k), so the target
-// support p this library builds is capped at 20 no matter how wide a proposal q is. A proposal may
-// hold up to kernels::kDraftSupport (32) ids, so the p-union-q support is 20 + 32 wide.
-inline constexpr std::int32_t kTargetSupportCap = 20;  // plain sampler's fixed support
-inline constexpr std::int32_t kSupportCap       = kTargetSupportCap;
-inline constexpr std::int32_t kDraftSupportCap  = kernels::kDraftSupport;  // 32
-inline constexpr std::int32_t kUnionCap         = kSupportCap + kDraftSupportCap;  // 52
+// The plain T=1 sampler always ranks K = 20 candidates and ignores top_k; the verifier's p must use
+// the same width, independent of the request's top_k. A proposal q is consumed as the distribution
+// the draft was actually drawn from, so its capacity is the selector's 32 (kDraftSupport).
+inline constexpr std::int32_t kTargetSupportCap   = 20;
+inline constexpr std::int32_t kProposalSupportCap = kernels::kDraftSupport;  // 32
+inline constexpr std::int32_t kSupportCap         = kProposalSupportCap;     // scratch capacity
+inline constexpr std::int32_t kUnionCap = kTargetSupportCap + kProposalSupportCap;  // 52
 
 // Deterministic total order identical to the sampler's top-k selection: score descending, lower id
 // wins numeric ties, +0 and -0 compare equal. Key zero is the sentinel below every finite pair.
@@ -163,13 +165,11 @@ QWR_STEP_SPEC_HD inline std::int32_t spec_key_id(std::uint64_t key) {
     return static_cast<std::int32_t>(0xffffffffu - static_cast<std::uint32_t>(key));
 }
 
-// The plain sampler's counter RNG: one pure draw from (seed, absolute position, purpose). The
-// residual/accept/bonus draws use kSamplePurposeSpeculative{Correction,Accept,Bonus} at the
-// produced token's absolute position, which is the existing verifier's key discipline.
-//
-// There is exactly one hash implementation in the tree: `kernels::spec_splitmix64` /
-// `kernels::spec_uniform` (head/head.h), which the plain `sample_kernel` and the exact verifier
-// also call. These wrappers only forward so the `spec::` helpers and their tests share it.
+// The plain sampler's counter RNG: one pure draw from (seed, absolute position, purpose). There is
+// exactly one implementation in the tree, kernels::spec_uniform (head/head.h); the verifier and
+// this model-side helper share it so a fully accepted speculative bonus token is bit-identical to
+// the plain T=1 draw at the same seed/position. The residual/accept/bonus draws use
+// kSamplePurposeSpeculative{Correction,Accept,Bonus} at the produced token's absolute position.
 QWR_STEP_SPEC_HD inline std::uint64_t spec_splitmix64(std::uint64_t state) {
     return kernels::spec_splitmix64(state);
 }
@@ -179,11 +179,13 @@ QWR_STEP_SPEC_HD inline float spec_uniform01(std::uint64_t seed, std::int32_t po
     return kernels::spec_uniform(seed, pos, purpose);
 }
 
-// top_k candidate count, clamped to the sampler cap and the vocabulary. Mirrors
-// `sampling_candidate_cap` (top_k <= 0 keeps the cap; > cap is the cap).
+// top_k candidate count for the matched builder. The plain sampler's semantic width is fixed at 20
+// (it ignores top_k), so this never widens past kTargetSupportCap; top_k < 20 narrows it only for
+// callers that are intentionally building a narrower experimental support. The verifier's p
+// ignores top_k entirely and always uses 20.
 QWR_STEP_SPEC_HD inline std::int32_t spec_candidate_cap(const kernels::SamplingConfig& cfg,
                                                         std::int32_t vocab) {
-    std::int32_t cap = kSupportCap;
+    std::int32_t cap = kTargetSupportCap;
     if (cfg.top_k > 0 && cfg.top_k < cap) { cap = cfg.top_k; }
     if (vocab < cap) { cap = vocab; }
     return cap < 1 ? 1 : cap;
@@ -211,10 +213,11 @@ QWR_STEP_SPEC_HD inline float spec_adjusted_logit(float raw, std::int32_t v,
 
 // Turns sorted top-k values/ids (score descending, lower id on ties) into the normalized support.
 // Same arithmetic order as `sample_kernel`: exp((v - max) / T), divide by the top-k sum, min_p
-// (relative to max), then top_p over the descending list, then renormalize. n is the truncated
-// candidate count (<= 20); the output support may be shorter after min_p/top_p. `probs` is caller
-// scratch (kSupportCap floats): the device builder passes shared memory so the kernel carries no
-// per-thread private array.
+// (relative to max), then top_p over the descending list, then renormalize. This is the single
+// temperature/truncation path for both sides of a round: pass n = kTargetSupportCap for the target
+// p, or n = kProposalSupportCap (32) for a proposal q built from a wide selector. The output support
+// may be shorter after min_p/top_p. `probs` is caller scratch (kSupportCap floats): the device
+// builder passes shared memory so the kernel carries no per-thread private array.
 QWR_STEP_SPEC_HD inline void spec_normalize_sorted_to(const kernels::SamplingConfig& cfg,
                                                       const float* vals,
                                                       const std::int32_t* ids, std::int32_t n,
@@ -222,7 +225,7 @@ QWR_STEP_SPEC_HD inline void spec_normalize_sorted_to(const kernels::SamplingCon
                                                       kernels::DraftDistribution& out) {
     out.n = 0;
     if (n <= 0) { return; }
-    if (n > kSupportCap) { n = kSupportCap; }
+    if (n > kProposalSupportCap) { n = kProposalSupportCap; }
     if (!(cfg.temperature > 0.0f)) {
         out.n       = 1;
         out.ids[0]  = ids[0];
@@ -272,13 +275,56 @@ QWR_STEP_SPEC_HD inline void spec_normalize_sorted(const kernels::SamplingConfig
     spec_normalize_sorted_to(cfg, vals, ids, n, probs, out);
 }
 
+// Matched target/proposal builders. Both apply the *same* pipeline: keep the top
+// kTargetSupportCap=20 scores (the plain sampler's fixed width), scale by 1/T, min_p/top_p prune,
+// renormalize. The target builder must be used for p; the proposal builder must be used by the
+// drafter when it has candidate logits, so the q it draws from and exports is already the object
+// the verifier consumes (a proposal q that is not the draw distribution cannot be corrected
+// exactly by a post-hoc truncation). `ids`/`vals` must be sorted descending with the lower id on
+// ties, which the selector's order key produces.
+QWR_STEP_SPEC_HD inline void spec_build_matched_target(const kernels::SamplingConfig& cfg,
+                                                       const float* vals, const std::int32_t* ids,
+                                                       std::int32_t n,
+                                                       kernels::DraftDistribution& out) {
+    std::int32_t cap = n < kTargetSupportCap ? n : kTargetSupportCap;
+    spec_normalize_sorted(cfg, vals, ids, cap, out);
+}
+
+QWR_STEP_SPEC_HD inline void spec_build_matched_proposal(const kernels::SamplingConfig& cfg,
+                                                         const float* vals, const std::int32_t* ids,
+                                                         std::int32_t n,
+                                                         kernels::DraftDistribution& out) {
+    std::int32_t cap = n < kTargetSupportCap ? n : kTargetSupportCap;
+    spec_normalize_sorted(cfg, vals, ids, cap, out);
+}
+
 QWR_STEP_SPEC_HD inline std::int32_t spec_support_find(const kernels::DraftDistribution& d,
                                                        std::int32_t id) {
-    const std::int32_t n = d.n < kDraftSupportCap ? d.n : kDraftSupportCap;
+    const std::int32_t n = d.n < kProposalSupportCap ? d.n : kProposalSupportCap;
     for (std::int32_t j = 0; j < n; ++j) {
         if (d.ids[j] == id) { return j; }
     }
     return -1;
+}
+
+// Proposal contract shared by the verifier and the tests (WAVE W5 Â§4): n in [1,32], ids distinct,
+// probabilities strictly positive, descending, and summing to one within float tolerance. A
+// distribution that fails this was not the distribution the draft was drawn from, so exactness is
+// not defined; the verifier rejects such a draft instead of silently renormalizing it.
+QWR_STEP_SPEC_HD inline bool spec_support_valid(const kernels::DraftDistribution& d,
+                                                float sum_tol = 2.0e-4f) {
+    if (d.n < 1 || d.n > kProposalSupportCap) { return false; }
+    float sum = 0.0f;
+    for (std::int32_t j = 0; j < d.n; ++j) {
+        const float p = d.probs[j];
+        if (!(p > 0.0f) || !(p <= 1.0f)) { return false; }
+        if (j > 0 && p > d.probs[j - 1]) { return false; }
+        for (std::int32_t t = 0; t < j; ++t) {
+            if (d.ids[t] == d.ids[j]) { return false; }
+        }
+        sum += p;
+    }
+    return sum > 1.0f - sum_tol && sum < 1.0f + sum_tol;
 }
 
 QWR_STEP_SPEC_HD inline float spec_support_prob(const kernels::DraftDistribution& d,
@@ -299,7 +345,7 @@ QWR_STEP_SPEC_HD inline void spec_point_mass(std::int32_t id,
 // already divided by the support sum). `u` must be in [0,1); returns -1 for an empty support.
 QWR_STEP_SPEC_HD inline std::int32_t spec_pick_support(const kernels::DraftDistribution& d,
                                                        float u) {
-    const std::int32_t n = d.n < kDraftSupportCap ? d.n : kDraftSupportCap;
+    const std::int32_t n = d.n < kProposalSupportCap ? d.n : kProposalSupportCap;
     if (n <= 0) { return -1; }
     float cdf = 0.0f;
     std::int32_t picked = d.ids[n - 1];
@@ -358,8 +404,8 @@ QWR_STEP_SPEC_HD inline void spec_union_build(const kernels::DraftDistribution& 
                                               SpecCandidateUnion& out) {
     out.n             = 0;
     out.residual_mass = 0.0f;
-    const std::int32_t pn = p.n < kSupportCap ? p.n : kSupportCap;
-    const std::int32_t qn = q.n < kDraftSupportCap ? q.n : kDraftSupportCap;
+    const std::int32_t pn = p.n < kProposalSupportCap ? p.n : kProposalSupportCap;
+    const std::int32_t qn = q.n < kProposalSupportCap ? q.n : kProposalSupportCap;
     for (std::int32_t j = 0; j < pn; ++j) {
         spec_union_add(out, p.ids[j], p.probs[j], spec_support_prob(q, p.ids[j]));
     }
@@ -368,7 +414,7 @@ QWR_STEP_SPEC_HD inline void spec_union_build(const kernels::DraftDistribution& 
             spec_union_add(out, q.ids[j], spec_support_prob(p, q.ids[j]), q.probs[j]);
         }
     }
-    // Insertion sort by descending combined mass, lower id on an exact tie. n <= 40.
+    // Insertion sort by descending combined mass, lower id on an exact tie. n <= p(20)+q(32)=52.
     for (std::int32_t i = 1; i < out.n; ++i) {
         const std::int32_t id = out.ids[i];
         const float pv        = out.p[i];
@@ -481,8 +527,8 @@ void step_sample(const float* logits, std::int32_t vocab, const kernels::Samplin
 // policy share one gate. The helpers themselves have no effect unless called.
 [[nodiscard]] bool step_spec_sampled_enabled();
 
-// One kernels::DraftDistribution per row (up to 32 sorted ids/probs, 260 B). Union workspace is
-// one SpecCandidateUnion per row (52 slots, 848 B).
+// One kernels::DraftDistribution per row (32-slot capacity, n <= 20 for a matched target builder).
+// Union workspace is one SpecCandidateUnion per row (52 slots).
 [[nodiscard]] std::size_t step_spec_support_bytes(std::int32_t rows);
 [[nodiscard]] std::size_t step_spec_union_bytes(std::int32_t rows);
 
@@ -490,6 +536,11 @@ void step_sample(const float* logits, std::int32_t vocab, const kernels::Samplin
 // rows in one launch (one 1024-thread workgroup per row). `overlay` carries the round-local token
 // counts for tokens already emitted in the current speculative round. Supports any row stride;
 // only vocabulary ids < `vocab` participate. `config` is a device pointer (HIP-graph capturable).
+// This is the canonical builder for BOTH sides of a round: target p and (with the drafter's own
+// logits) proposal q must be built here with the same SamplingConfig so temperature, top_k=20,
+// min_p/top_p and the renormalization order match before acceptance. A q exported by a drafter that
+// already drew from its own normalized support is consumed as-is (it is the draw distribution);
+// see SpeculativeSamplingOptions::validate_proposal.
 void step_spec_build_support(const float* logits, std::int32_t rows, std::int32_t row_stride,
                              std::int32_t vocab, const kernels::SamplingConfig* config,
                              kernels::DraftDistribution* out, const std::int32_t* overlay,
@@ -507,13 +558,11 @@ void step_spec_sample_residual(const SpecCandidateUnion* unions, std::int32_t ro
                                unsigned long long seed, const std::int32_t* positions,
                                const std::int32_t* fallback, std::int32_t* out, hipStream_t s);
 
-// Draft-side confidence telemetry for the engine policy (QWR_SPEC_SAMPLED only): from the q the
-// DFlash drafter just produced, write the first slot's top-1 probability and its Shannon entropy
-// to host-mapped memory (zero-copy, HIP-graph capturable). `top1`/`entropy` may be null. n <= 1 is
-// the fixed-draft point mass, where top-1 is 1 and the entropy is 0.
+// Fused top-1/entropy summary of the first draft distribution; writes straight to host-mapped
+// memory (zero-copy, HIP-graph capturable). `top1`/`entropy` may be null. n <= 1 is the fixed-draft
+// point mass, where top-1 is 1 and the entropy is 0.
 void step_draft_confidence(const kernels::DraftDistribution* dists, std::int32_t slots,
                            float* top1, float* entropy, hipStream_t s);
-
 void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,
                            std::int32_t T, hipStream_t s, const float* dir2 = nullptr,
                            const float* weight2 = nullptr);
@@ -524,3 +573,4 @@ void step_log_softmax_gather(const float* logits, std::int32_t rows, std::int32_
                              std::int32_t* out_argmax, hipStream_t s);
 
 }  // namespace qwr::model
+

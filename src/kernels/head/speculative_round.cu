@@ -140,9 +140,11 @@ __device__ __forceinline__ void speculative_accept_walk(
     const std::int32_t* drafts, std::int32_t extent, std::int32_t k, bool exact,
     const SamplingConfig& cfg, const SamplingWorkspace& workspace,
     const DraftDistribution* draft_dist, const std::int32_t* draft_kind, std::int32_t L,
-    std::int32_t* length, std::int32_t* anchor, std::int32_t* licensed_tokens,
-    std::int32_t* licensed_count, std::int32_t* accepted) {
+    unsigned long long rng_seed, bool use_seed, std::int32_t proposal_cap,
+    bool validate_proposal, std::int32_t* length, std::int32_t* anchor,
+    std::int32_t* licensed_tokens, std::int32_t* licensed_count, std::int32_t* accepted) {
     const bool coupled = draft_dist != nullptr && draft_kind != nullptr && *draft_kind != 0;
+    const unsigned long long seed = use_seed ? rng_seed : cfg.seed;
     int a              = 0;
     int tstar          = 0;
     for (int i = 0; i <= extent; ++i) {
@@ -159,32 +161,45 @@ __device__ __forceinline__ void speculative_accept_walk(
                 }
             }
             // q(d) of the distribution the draft was drawn from; one-hot (q(d) = 1) for a fixed
-            // draft, or when the legacy contract does not hold the draft. The exact path treats a
-            // coupled draft missing from q as a contract violation and rejects it.
+            // draft, or when the legacy contract does not hold the draft. The exact path enforces
+            // the matched-proposal contract (sorted, normalized, distinct, <= proposal cap) and
+            // treats a violating or missing draft as a contract error: the draft is rejected so
+            // the verifier can never emit a token from a q that was not the draw distribution.
             const DraftDistribution* q = nullptr;
             float qd                   = 1.0f;
+            bool q_defined             = true;
             if (coupled) {
                 const DraftDistribution& dd = draft_dist[i];
-                const int q_n = dd.n < kDraftSupport ? dd.n : kDraftSupport;
-                for (int j = 0; j < q_n; ++j) {
-                    if (dd.ids[j] == d && dd.probs[j] > 0.0f) {
-                        q  = &dd;
-                        qd = dd.probs[j];
-                        break;
+                if (dd.n == 0) {
+                    // Explicit point mass: q = delta_d, q(d) = 1; the residual excludes d.
+                    qd = 1.0f;
+                } else {
+                    const int q_n = dd.n < kDraftSupport ? dd.n : kDraftSupport;
+                    if (exact && validate_proposal &&
+                        !sampling_proposal_ok(dd, proposal_cap)) {
+                        q_defined = false;
+                    } else {
+                        for (int j = 0; j < q_n; ++j) {
+                            if (dd.ids[j] == d && dd.probs[j] > 0.0f) {
+                                q  = &dd;
+                                qd = dd.probs[j];
+                                break;
+                            }
+                        }
+                        if (exact && q == nullptr) { q_defined = false; }
                     }
                 }
             }
             const float u = exact
-                                ? spec_uniform(cfg.seed, L + i, kSamplePurposeDecode)
+                                ? spec_uniform(seed, L + i, kSamplePurposeDecode)
                                 : sampling_uniform(cfg.seed, L + i + 1,
                                                    kSamplePurposeSpeculativeAccept, 0u);
-            const bool q_defined = !exact || !coupled || q != nullptr;
             if (q_defined && u * qd < pd) {
                 a = i + 1;
                 continue;
             }
             const float ur = exact
-                                 ? spec_uniform(cfg.seed, L + i,
+                                 ? spec_uniform(seed, L + i,
                                                 kSamplePurposeSpeculativeCorrection)
                                  : sampling_uniform(cfg.seed, L + i + 1,
                                                     kSamplePurposeSpeculativeCorrection, 0u);
@@ -197,7 +212,7 @@ __device__ __forceinline__ void speculative_accept_walk(
         // Bonus draw: same position/purpose as the plain sampler's draw for this token, so a full
         // acceptance samples p with exactly the plain path's key and CDF comparison.
         const float u =
-            exact ? spec_uniform(cfg.seed, L + extent, kSamplePurposeDecode)
+            exact ? spec_uniform(seed, L + extent, kSamplePurposeDecode)
                   : sampling_uniform(cfg.seed, L + extent + 1,
                                      kSamplePurposeSpeculativeBonus, 0u);
         tstar = exact ? spec_pick_bonus(dist_idx, dist_prob, n, u)
@@ -295,8 +310,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     std::int32_t* licensed_tokens, std::int32_t* licensed_count, std::int32_t* accepted,
     const SamplingConfig* config, std::int32_t token_domain, std::int32_t k,
     std::int32_t num_tiles, std::int32_t exact, std::int32_t target_support,
-    SamplingWorkspace workspace, const DraftDistribution* draft_dist,
-    const std::int32_t* draft_kind) {
+    std::uint64_t rng_seed, std::int32_t use_seed, std::int32_t proposal_cap,
+    std::int32_t validate_proposal, SamplingWorkspace workspace,
+    const DraftDistribution* draft_dist, const std::int32_t* draft_kind) {
     const int col = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     int extent    = *current_extent;
@@ -414,7 +430,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         if (done_cols == extent + 1) {
             __threadfence();
             speculative_accept_walk(drafts, extent, k, exact != 0, cfg, workspace, draft_dist,
-                                    draft_kind, *length, length, anchor, licensed_tokens,
+                                    draft_kind, *length, rng_seed, use_seed != 0, proposal_cap,
+                                    validate_proposal != 0, length, anchor, licensed_tokens,
                                     licensed_count, accepted);
             *workspace.speculative_finalize_count = 0;
         }
@@ -472,12 +489,25 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
     }
     const bool exact = options != nullptr ? options->sampled != 0 : spec_sampled_enabled();
     std::int32_t target_support = kSpecTargetSupport;
+    std::int32_t proposal_cap   = kSpecProposalSupport;
+    std::int32_t validate_q     = 1;
+    std::uint64_t rng_seed      = 0;
+    std::int32_t use_seed       = 0;
     if (exact && options != nullptr) {
         if (options->target_support < 1 || options->target_support > kSpecTargetSupport) {
             throw std::invalid_argument(
                 "speculative_accept: target_support must be in [1, kSpecTargetSupport]");
         }
+        if (options->proposal_support < 1 ||
+            options->proposal_support > kSpecProposalSupport) {
+            throw std::invalid_argument(
+                "speculative_accept: proposal_support must be in [1, kSpecProposalSupport]");
+        }
         target_support = options->target_support;
+        proposal_cap   = options->proposal_support;
+        validate_q     = options->validate_proposal != 0 ? 1 : 0;
+        use_seed       = options->use_seed != 0 ? 1 : 0;
+        rng_seed       = options->seed;
     }
     const std::int32_t partial_blocks = sampler_partial_blocks(token_domain);
     const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
@@ -490,8 +520,8 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
     const dim3 final_grid(1u, static_cast<unsigned int>(cols));
     speculative_sampling_group_finalize_kernel<<<final_grid, kSamplerGroupBlock, 0, stream>>>(
         target_tokens, drafts, current_extent, length, anchor, licensed_tokens, licensed_count,
-        accepted, config, token_domain, k, num_tiles, exact ? 1 : 0, target_support, scratch,
-        draft_dist, draft_kind);
+        accepted, config, token_domain, k, num_tiles, exact ? 1 : 0, target_support, rng_seed,
+        use_seed, proposal_cap, validate_q, scratch, draft_dist, draft_kind);
     QWR_HIP_CHECK(hipGetLastError());
 }
 

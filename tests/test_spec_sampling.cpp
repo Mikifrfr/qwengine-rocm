@@ -95,6 +95,8 @@ void test_counter_rng() {
                 const float got = spec::spec_uniform01(seed, pos, purpose);
                 const float ref = ref_uniform(seed, pos, purpose);
                 require(same_bits(got, ref), "uniform01 must match the plain sampler hash");
+                require(same_bits(got, qwr::kernels::spec_uniform(seed, pos, purpose)),
+                        "model helper and verifier share one RNG implementation");
                 require(got >= 0.0f && got < 1.0f, "uniform01 range");
             }
         }
@@ -108,6 +110,89 @@ void test_counter_rng() {
     }
     require(!same_bits(spec::spec_uniform01(9ull, 123, 2), spec::spec_uniform01(9ull, 124, 2)),
             "position separates the draw");
+}
+
+void test_support_capacities() {
+    require(spec::kTargetSupportCap == 20, "plain sampler target width is 20");
+    require(spec::kProposalSupportCap == 32, "proposal capacity is 32");
+    require(spec::kUnionCap == 52, "union covers p(20) + q(32)");
+
+    // p keeps 20, q keeps 32, and the union represents every id once.
+    DraftDistribution p;
+    p.n = spec::kTargetSupportCap;
+    for (int j = 0; j < p.n; ++j) {
+        p.ids[j]   = 1000 + j;
+        p.probs[j] = 1.0f / 20.0f;
+    }
+    DraftDistribution q;
+    q.n = spec::kProposalSupportCap;
+    q.probs[0] = 0.30f;
+    q.ids[0]   = 1000;  // one shared id
+    for (int j = 1; j < q.n; ++j) {
+        q.ids[j]   = 5000 + j;
+        q.probs[j] = (1.0f - q.probs[0]) / 31.0f;
+    }
+    SpecCandidateUnion u;
+    spec::spec_union_build(p, q, u);
+    require(u.n == 20 + 32 - 1, "union is p+q minus the shared id");
+    require(u.n <= spec::kUnionCap, "union capacity");
+    for (int j = 0; j < u.n; ++j) {
+        for (int t = 0; t < j; ++t) { require(u.ids[t] != u.ids[j], "union ids unique"); }
+    }
+    require(spec::spec_union_find(u, 5000 + 31) >= 0, "q-only tail id retained");
+    require(u.residual[spec::spec_union_find(u, 5000 + 1)] == 0.0f, "q-only residual is zero");
+    require(spec::spec_support_valid(q), "32-wide normalized q is valid");
+
+    DraftDistribution bad = q;
+    bad.probs[1] = bad.probs[0] + 0.01f;
+    require(!spec::spec_support_valid(bad), "ascending probs are invalid");
+    bad = q;
+    bad.probs[5] = 0.0f;
+    require(!spec::spec_support_valid(bad), "zero probability is invalid");
+    bad = q;
+    bad.ids[3] = bad.ids[2];
+    require(!spec::spec_support_valid(bad), "duplicate ids are invalid");
+    bad = q;
+    for (int j = 0; j < bad.n; ++j) { bad.probs[j] *= 0.5f; }
+    require(!spec::spec_support_valid(bad), "un-normalized q is invalid");
+    bad = q;
+    bad.n = 33;
+    require(!spec::spec_support_valid(bad), "n above 32 is invalid");
+}
+
+void test_matcher_builder() {
+    SamplingConfig cfg = base_config();
+    cfg.temperature     = 2.0f;
+    const float vals[25] = {5.0f, 4.0f, 3.0f, 2.0f, 1.0f, 0.9f, 0.8f, 0.7f, 0.6f, 0.5f,
+                            0.4f, 0.3f, 0.2f, 0.1f, 0.0f, -0.1f, -0.2f, -0.3f, -0.4f, -0.5f,
+                            -0.6f, -0.7f, -0.8f, -0.9f, -1.0f};
+    std::int32_t ids[25];
+    for (int j = 0; j < 25; ++j) { ids[j] = 1000 + j; }
+
+    DraftDistribution p;
+    DraftDistribution q;
+    spec::spec_build_matched_target(cfg, vals, ids, 25, p);
+    spec::spec_build_matched_proposal(cfg, vals, ids, 25, q);
+    require(p.n == 20 && q.n == 20, "matched builders truncate to the plain sampler's 20");
+    for (int j = 0; j < 20; ++j) {
+        require(p.ids[j] == q.ids[j] && same_bits(p.probs[j], q.probs[j]),
+                "target and proposal builders are the same pipeline");
+    }
+    // exp((v - max)/T) with the top-20 renormalized.
+    double z = 0.0;
+    double e[20];
+    for (int j = 0; j < 20; ++j) {
+        e[j] = std::exp(double(vals[j] - vals[0]) / 2.0);
+        z += e[j];
+    }
+    for (int j = 0; j < 20; ++j) {
+        require(std::fabs(double(p.probs[j]) - e[j] / z) <= 2.0e-6,
+                "temperature scaling is exp((v-max)/T)");
+    }
+    require(spec::spec_support_valid(p) && spec::spec_support_valid(q),
+            "matched builders emit a valid normalized support");
+    require(spec::spec_support_prob(q, ids[19]) > 0.0f, "20th candidate retained");
+    require(spec::spec_support_find(q, ids[20]) < 0, "21st candidate truncated");
 }
 
 void test_candidate_cap() {
@@ -359,6 +444,10 @@ int main() {
         std::cout << "  order key ok\n";
         test_counter_rng();
         std::cout << "  counter RNG ok\n";
+        test_support_capacities();
+        std::cout << "  support capacities (20/32/52) + proposal contract ok\n";
+        test_matcher_builder();
+        std::cout << "  matched target/proposal builder ok\n";
         test_candidate_cap();
         std::cout << "  candidate cap ok\n";
         test_normalize_truncation_and_ties();

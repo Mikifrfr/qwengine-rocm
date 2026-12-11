@@ -1,4 +1,4 @@
-#include "model/step_kernels.h"
+﻿#include "model/step_kernels.h"
 
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -485,7 +485,10 @@ __global__ __launch_bounds__(kThreads) void spec_build_support_kernel(
     const int lane = tid & 31;
     const float* x = logits + std::size_t(row) * std::size_t(row_stride);
 
-    __shared__ unsigned long long warp_keys[kThreads / 32][spec::kSupportCap];
+    // The plain sampler's canonical width is 20; the warp merge below is a top-20 network, so this
+    // builder's lane guards are pinned to kTargetSupportCap (independent of kDraftSupport = 32,
+    // which is only the proposal/distribution capacity).
+    __shared__ unsigned long long warp_keys[kThreads / 32][spec::kTargetSupportCap];
     unsigned long long top = 0ull;
     for (int base = warp * 32; base < vocab; base += kThreads) {
         const int v = base + lane;
@@ -496,20 +499,20 @@ __global__ __launch_bounds__(kThreads) void spec_build_support_kernel(
         }
         top = kernels::sampling_warp_merge_top20_from32(top, key, cap, lane);
     }
-    if (lane < spec::kSupportCap) { warp_keys[warp][lane] = top; }
+    if (lane < spec::kTargetSupportCap) { warp_keys[warp][lane] = top; }
     __syncthreads();
 
-    __shared__ float support_val[spec::kSupportCap];
-    __shared__ std::int32_t support_idx[spec::kSupportCap];
-    __shared__ float support_prob[spec::kSupportCap];
+    __shared__ float support_val[spec::kTargetSupportCap];
+    __shared__ std::int32_t support_idx[spec::kTargetSupportCap];
+    __shared__ float support_prob[spec::kTargetSupportCap];
     if (warp == 0) {
         unsigned long long merged =
-            (lane < spec::kSupportCap) ? warp_keys[0][lane] : 0ull;
+            (lane < spec::kTargetSupportCap) ? warp_keys[0][lane] : 0ull;
         // Keep this loop rolled: unrolling 31 warp merges costs ~14k static instructions for a
         // 31-iteration dynamic loop and thrashes the instruction cache.
         for (int w = 1; w < kThreads / 32; ++w) {
             const unsigned long long cand =
-                (lane < spec::kSupportCap) ? warp_keys[w][lane] : 0ull;
+                (lane < spec::kTargetSupportCap) ? warp_keys[w][lane] : 0ull;
             merged = kernels::sampling_warp_merge_top20(merged, cand, lane);
         }
         if (lane < cap) {
@@ -825,10 +828,6 @@ void step_spec_sample_residual(const SpecCandidateUnion* unions, std::int32_t ro
     spec_sample_residual_kernel<<<grid, 128, 0, s>>>(unions, rows, seed, positions, fallback, out);
     QWR_HIP_CHECK(hipGetLastError());
 }
-
-// One thread reads the first draft slot's q and writes two floats to host-mapped memory. The
-// pointer is stable for the process (StepRunner owns the mapped buffer), so the launch is
-// HIP-graph capturable; the host reads the values after the step's stream sync.
 __global__ void draft_confidence_kernel(const kernels::DraftDistribution* __restrict__ dists,
                                         std::int32_t slots, float* __restrict__ top1_out,
                                         float* __restrict__ entropy_out) {
@@ -839,7 +838,6 @@ __global__ void draft_confidence_kernel(const kernels::DraftDistribution* __rest
         const kernels::DraftDistribution& q = dists[0];
         const int n = q.n < kernels::kDraftSupport ? q.n : kernels::kDraftSupport;
         if (n <= 1) {
-            // Fixed-draft point mass: q = delta_d.
             top1 = 1.0f;
         } else {
             top1 = q.probs[0] > 0.0f ? q.probs[0] : 0.0f;
@@ -859,7 +857,6 @@ void step_draft_confidence(const kernels::DraftDistribution* dists, std::int32_t
     draft_confidence_kernel<<<1, 1, 0, s>>>(dists, slots, top1, entropy);
     QWR_HIP_CHECK(hipGetLastError());
 }
-
 void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,
                            int32_t T, hipStream_t s, const float* dir2, const float* weight2) {
     ablate_delta_add_kernel<<<unsigned(T * dims::kStreams), 256, 0, s>>>(X, delta, dir, weight,
@@ -880,3 +877,4 @@ void step_log_softmax_gather(const float* logits, std::int32_t rows, std::int32_
 }
 
 }  // namespace qwr::model
+
