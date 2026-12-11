@@ -299,6 +299,9 @@ struct Exl3MoeWorkspace {
 
 // Decode / verify (1 <= M <= 16): builds the (unique expert, slot mask) list, rotates x per expert
 // (H128(x * suh_gate) and H128(x * suh_up)), then gate/up + SwiGLU into ws.act.
+// QWR_MOE_T1_BW=1 (T = 1 only, strip trellis layout, bits <= 4) instead runs the bandwidth-first
+// pass: 16 up / 8 down k slices, the input rotation computed in-block into LDS (no rot_up / xr
+// round trip) and a peeled strip loop; =2 keeps the deployed 8 / 4 slices and is bit-identical.
 void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& experts,
                         const Exl3MoeWorkspace& ws, hipStream_t stream);
 

@@ -1287,12 +1287,42 @@ void test_moe_repack() {
                      std::memcmp(a.yrot.data(), d.yrot.data(), a.yrot.size() * 4) == 0 &&
                      std::memcmp(a.X.data(), d.X.data(), a.X.size() * 4) == 0;
             }
-            std::printf("    T=%2d %-7s legacy-vs-strip %s, layout sensitivity %s, fused+strip %s\n",
+            // [4c] w6-moe-t1-bw: the T = 1 bandwidth kernel in dicts LDS rotation + last-arrival
+            // reduce. Mode 2 keeps the deployed 8/4 slice geometry, so it must be bit-identical to
+            // the split/fused block; mode 1 (16/8 slices) regroups the FP32 slice sums, so it is
+            // deterministic (two runs equal) and within the same 1e-3 relative gate as the rest.
+            bool ae2 = true, ae1 = true, det = true;
+            if (!prefill && M == 1) {
+                set_env("QWR_MOE_T1_BW", "2");
+                const Run e2 = run(dev_strip, kExl3TrellisLayoutStrip, false);
+                set_env("QWR_MOE_T1_BW", "1");
+                const Run e1 = run(dev_strip, kExl3TrellisLayoutStrip, false);
+                const Run f1 = run(dev_strip, kExl3TrellisLayoutStrip, false);
+                set_env("QWR_MOE_T1_BW", "");
+                ae2 = std::memcmp(b.act.data(), e2.act.data(), b.act.size() * 2) == 0 &&
+                      std::memcmp(b.yrot.data(), e2.yrot.data(), b.yrot.size() * 4) == 0 &&
+                      std::memcmp(b.X.data(), e2.X.data(), b.X.size() * 4) == 0;
+                det = std::memcmp(e1.act.data(), f1.act.data(), e1.act.size() * 2) == 0 &&
+                      std::memcmp(e1.yrot.data(), f1.yrot.data(), e1.yrot.size() * 4) == 0 &&
+                      std::memcmp(e1.X.data(), f1.X.data(), e1.X.size() * 4) == 0;
+                std::vector<float> e1_act(e1.act.size()), b_act(b.act.size());
+                for (std::size_t i = 0; i < e1_act.size(); ++i) e1_act[i] = bf16_host_bits(e1.act[i]);
+                for (std::size_t i = 0; i < b_act.size(); ++i) b_act[i] = bf16_host_bits(b.act[i]);
+                ae1 = rel_rms(e1_act, b_act) <= 1e-3 && rel_rms(e1.yrot, b.yrot) <= 1e-3 &&
+                      rel_rms(e1.X, b.X) <= 1e-3;
+            }
+            std::printf("    T=%2d %-7s legacy-vs-strip %s, layout sensitivity %s, fused+strip %s, "
+                        "bw-exact %s, bw-mode1 %s, deterministic %s\n",
                         M, prefill ? "prefill" : "decode", ab ? "bit-identical" : "DIFF",
-                        ac ? "NOT SENSITIVE" : "ok", ad ? "bit-identical" : "DIFF");
+                        ac ? "NOT SENSITIVE" : "ok", ad ? "bit-identical" : "DIFF",
+                        ae2 ? "bit-identical" : "DIFF", ae1 ? "within 1e-3" : "DIFF",
+                        det ? "yes" : "NO");
             CHECK(ab);
             CHECK(!ac);
             CHECK(ad);
+            CHECK(ae2);
+            CHECK(ae1);
+            CHECK(det);
         }
     }
     exl3_trellis_set_layout(kExl3TrellisLayoutLegacy);
