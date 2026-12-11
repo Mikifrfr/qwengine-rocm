@@ -185,7 +185,7 @@ public:
     // steady-state width stays 8 until the second draft block lands, so the first seven
     // acceptance entries (all the controller can currently observe) are unchanged.
     static constexpr int kMaxWidth         = 16;
-    static constexpr int kMaxMtpDrafts     = 3;
+    static constexpr int kMaxMtpDrafts     = 7;
     static constexpr int kMaxDflashDrafts  = 14;
     static constexpr int kMaxModelDrafts   = 14;
     static constexpr int kMaxLookupDrafts  = 7;
