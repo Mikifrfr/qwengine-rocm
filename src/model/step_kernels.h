@@ -517,18 +517,21 @@ void step_greedy_verify_accept_chunks(const kernels::Exl3HeadChunk* chunks, std:
                                       const kernels::SamplingConfig* config,
                                       bool do_mtp_transition, hipStream_t s);
 // Fused raw-greedy draft argmax + optional hidden copy + ar_advance, one workgroup.
-// Gate-off (default) is the legacy greedy walk, byte-identical. When QWR_SPEC_SAMPLED=1 and both
-// `config` and `position` are non-null (config is DEVICE memory and is only read by the kernel),
-// the draft is drawn from the plain sampler's exact top-20 q (temperature, presence/frequency
-// penalties, min_p/top_p) and that q (normalized, descending) is exported to `dist`; `position`
-// keys the deterministic draw with kSamplePurposeDraft. With the gate on but a greedy config, the
-// kernel takes its greedy branch and `dist` is an explicit point mass (n = 1) instead of n = 0.
+// Gate-off (default) is the legacy greedy walk, byte-identical. When QWR_SPEC_SAMPLED=1 (or
+// `force_sampled` is set) and both `config` and `position` are non-null (config is DEVICE memory
+// and is only read by the kernel), the draft is drawn from the plain sampler's exact top-20 q
+// (temperature, presence/frequency penalties, min_p/top_p) and that q (normalized, descending) is
+// exported to `dist`; `position` keys the deterministic draw with kSamplePurposeDraft. With the
+// gate on but a greedy config, the kernel takes its greedy branch and `dist` is an explicit point
+// mass (n = 1) instead of n = 0. `force_sampled` is for callers that armed exact verification
+// without QWR_SPEC_SAMPLED (sampled MTP under QWR_MTP).
 void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const std::int32_t* id_map,
                                const float* src_hidden, float* dst_hidden, StepOutDev* out,
                                StepScratch* scratch, kernels::DraftDistribution* dist,
                                std::int32_t slot, hipStream_t s,
                                const kernels::SamplingConfig* config = nullptr,
-                               const std::int32_t* position = nullptr);
+                               const std::int32_t* position = nullptr,
+                               bool force_sampled = false);
 
 // Sampled T=1 decode (temperature > 0): top-20 exact, min-p/top-p, counter RNG. One workgroup.
 void step_sample(const float* logits, std::int32_t vocab, const kernels::SamplingConfig* config,

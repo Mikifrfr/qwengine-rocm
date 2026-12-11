@@ -320,9 +320,6 @@ void Engine::Impl::start_runtime() {
     rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_hip_graph, mtp,
                                                   /*logit_diagnostics=*/false, dflash);
-    if (mtp && options.use_hip_graph) {
-        spdlog::warn("QWR_MTP=1 uses eager decode steps; graph capture stays enabled for non-MTP");
-    }
     // Publish the exact sampled-verify capability before the first request is prepared. DFlash
     // keeps its QWR_SPEC_SAMPLED gate; MTP is opted in by QWR_MTP and must verify drafts exactly
     // at temperature > 0 so its emitted marginal stays the target p.
@@ -331,8 +328,9 @@ void Engine::Impl::start_runtime() {
     mtp_active_    = mtp;
     if (mtp) sampled_spec_.enabled = true;
     runner_->warmup_graphs();
-    const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
-                                  : engine::SpeculationController::kMaxMtpDrafts;
+    const int source_cap = mtp ? runner_->mtp_k()
+                               : dflash ? engine::SpeculationController::kMaxDflashDrafts
+                                        : engine::SpeculationController::kMaxMtpDrafts;
     const int max_mtp = options.speculative.max_mtp_drafts == 0
                             ? source_cap
                             : static_cast<int>(std::min<std::uint32_t>(

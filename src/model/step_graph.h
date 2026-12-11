@@ -55,6 +55,8 @@ public:
 
     [[nodiscard]] bool mtp() const noexcept { return mtp_; }
     [[nodiscard]] bool dflash() const noexcept { return dflash_; }
+    // Number of MTP drafts produced per round (QWR_MTP_K, clamped to [1, kMtpDrafts]).
+    [[nodiscard]] std::int32_t mtp_k() const noexcept { return mtp_k_; }
 
     void set_sampling(const kernels::SamplingConfig& config);
     StepResult first_token(std::int32_t length);
@@ -68,7 +70,8 @@ private:
     void enqueue_sampled_accept(std::int32_t T, hipStream_t s);
     void enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s, bool transition_done);
     void draft_and_advance(const std::int32_t* position, std::int32_t slot,
-                           kernels::DraftDistribution* dist, hipStream_t s);
+                           kernels::DraftDistribution* dist, hipStream_t s,
+                           const float* src_hidden = nullptr, float* dst_hidden = nullptr);
     StepResult finish(double seconds, bool draft);
 
     ModelRuntime& rt_;
@@ -78,16 +81,16 @@ private:
     bool logit_diagnostics_;
     bool raw_greedy_ = true;
     bool head_fuse_  = true;  // QWR_HEAD_FUSE=0 disables the fused raw-greedy head/verify tail
-    // QWR_SPEC_SAMPLED=1 opts sampled DFlash speculation in. sampled_dflash_ is true only when the
-    // gate is on, a temperature > 0 sampling config is active, and DFlash2 is loaded; every other
-    // case keeps the master path byte-for-byte.
+    // QWR_SPEC_SAMPLED=1 opts sampled DFlash speculation in; MTP arms the same exact verifier
+    // through QWR_MTP alone. sampled_dflash_ is true only when the gate is on and a temperature > 0
+    // sampling config is active; every other case keeps the master path byte-for-byte.
     bool sampled_spec_gate_ = false;
     bool sampled_dflash_    = false;
     float temperature_      = 0.0f;
+    std::int32_t mtp_k_ = 1;  // QWR_MTP_K drafts per round (1..kMtpDrafts); the verifier uses T=k+1
     int32_t bg_fold_ctas_ = 128;
     DeviceBuffer dev_;
     MappedHostBuffer host_;
-    MappedHostBuffer draft_stats_host_;
     StepInDev* in_dev_           = nullptr;
     StepOutDev* out_dev_         = nullptr;
     StepScratch* scratch_        = nullptr;
@@ -99,8 +102,11 @@ private:
     StepOutDev* out_host_        = nullptr;
     const StepInDev* in_mapped_  = nullptr;
     StepOutDev* out_mapped_      = nullptr;
-    float* draft_conf_host_      = nullptr;
-    float* draft_entropy_host_   = nullptr;
+    // Device-side draft confidence/entropy: written inside the (captured) step, copied to these
+    // host scalars in finish() after the stream sync.
+    float* draft_stats_dev_      = nullptr;
+    float draft_confidence_      = 0.0f;
+    float draft_entropy_         = 0.0f;
     std::array<std::int32_t, kStepMaxTokens> last_mtp_{};
     std::int32_t last_mtp_count_ = 0;
     std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 3> graphs_{};

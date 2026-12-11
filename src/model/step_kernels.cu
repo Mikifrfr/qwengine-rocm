@@ -930,10 +930,11 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
                                const float* src_hidden, float* dst_hidden, StepOutDev* out,
                                StepScratch* scratch, kernels::DraftDistribution* dist, int32_t slot,
                                hipStream_t s, const kernels::SamplingConfig* config,
-                               const std::int32_t* position) {
+                               const std::int32_t* position, bool force_sampled) {
     // `config` is DEVICE memory (the kernel copies it), so the host must not inspect its fields;
     // the kernel's own temperature check handles the greedy case defensively.
-    if (config != nullptr && position != nullptr && step_spec_sampled_enabled()) {
+    if (config != nullptr && position != nullptr &&
+        (force_sampled || step_spec_sampled_enabled())) {
         sampled_draft_advance_kernel<<<1, kThreads, 0, s>>>(
             logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position, dist,
             slot);
