@@ -12,8 +12,11 @@
 #include "kernels/head/head.h"
 #include "qwr/types.h"
 
+#include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace qwr::model {
 
@@ -77,6 +80,359 @@ static_assert(offsetof(StepOutDev, mtp_drafts) == offsetof(qwr::StepOut, mtp_dra
 static_assert(offsetof(StepOutDev, target_gap) == offsetof(qwr::StepOut, target_gap),
               "StepOut.target_gap");
 
+// ---- matched-support speculative sampling -----------------------------------------------------
+//
+// Exact stochastic verification needs the target p and the draft q to be the *same kind of object*:
+// a deterministic top-k truncation, exponentiated at `temperature`, pruned by min_p/top_p, and
+// renormalized so each support sums to one. `kernels::DraftDistribution` is already that object
+// (sorted ids/probs, kDraftSupport = 20), so it is reused here rather than introducing a second
+// layout. The union and residual live in `SpecCandidateUnion`.
+//
+// Exactness condition (see WAVE_W4_SPEC_C.md): if p and q are built by `spec_normalize_sorted`
+// from identical truncation rules, d ~ q, and u is independent of d, then
+//   P(X=x) = q(x) min(1, p(x)/q(x)) + TV(p,q) * max(0, p(x)-q(x)) / TV(p,q) = p(x).
+// q may have support outside p (those ids enter the union with p = 0 and residual 0); p may have
+// support outside q (residual = p there). The fixed-draft contract q = delta_d is the point-mass
+// case. This is the residual sampler of Leviathan et al. with the plain sampler's counter RNG.
+//
+// Everything below is inert unless a caller invokes it; existing greedy/sampling kernels are
+// unchanged (the helpers are the opt-in surface for QWR_SPEC_SAMPLED / verifier/policy owners).
+
+#if defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
+#    define QWR_STEP_SPEC_HD __host__ __device__
+#else
+#    define QWR_STEP_SPEC_HD
+#endif
+
+#if defined(__HIP_DEVICE_COMPILE__)
+#    define QWR_STEP_SPEC_EXP(x) __expf(x)
+#else
+#    define QWR_STEP_SPEC_EXP(x) std::exp(x)
+#endif
+
+namespace spec {
+
+// The plain T=1 sampler ranks exactly 20 candidates (`sample_kernel` ignores top_k), so the target
+// support p this library builds is capped at 20 no matter how wide a proposal q is. A proposal may
+// hold up to kernels::kDraftSupport (32) ids, so the p-union-q support is 20 + 32 wide.
+inline constexpr std::int32_t kTargetSupportCap = 20;  // plain sampler's fixed support
+inline constexpr std::int32_t kSupportCap       = kTargetSupportCap;
+inline constexpr std::int32_t kDraftSupportCap  = kernels::kDraftSupport;  // 32
+inline constexpr std::int32_t kUnionCap         = kSupportCap + kDraftSupportCap;  // 52
+
+// Deterministic total order identical to the sampler's top-k selection: score descending, lower id
+// wins numeric ties, +0 and -0 compare equal. Key zero is the sentinel below every finite pair.
+QWR_STEP_SPEC_HD inline std::uint32_t spec_float_bits(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __float_as_uint(v);
+#else
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+#endif
+}
+
+QWR_STEP_SPEC_HD inline float spec_bits_float(std::uint32_t u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __uint_as_float(u);
+#else
+    float v = 0.0f;
+    std::memcpy(&v, &u, sizeof(v));
+    return v;
+#endif
+}
+
+QWR_STEP_SPEC_HD inline std::uint64_t spec_order_key(float value, std::int32_t id) {
+    if (id == INT_MAX) { return 0; }
+    if (value == 0.0f) { value = 0.0f; }
+    const std::uint32_t bits    = spec_float_bits(value);
+    const std::uint32_t ordered = (bits & 0x80000000u) != 0 ? ~bits : (bits ^ 0x80000000u);
+    return (static_cast<std::uint64_t>(ordered) << 32) |
+           static_cast<std::uint32_t>(0xffffffffu - static_cast<std::uint32_t>(id));
+}
+
+QWR_STEP_SPEC_HD inline float spec_key_value(std::uint64_t key) {
+    const std::uint32_t ordered = static_cast<std::uint32_t>(key >> 32);
+    const std::uint32_t bits =
+        (ordered & 0x80000000u) != 0 ? (ordered ^ 0x80000000u) : ~ordered;
+    return spec_bits_float(bits);
+}
+
+QWR_STEP_SPEC_HD inline std::int32_t spec_key_id(std::uint64_t key) {
+    if (key == 0) { return INT_MAX; }
+    return static_cast<std::int32_t>(0xffffffffu - static_cast<std::uint32_t>(key));
+}
+
+// The plain sampler's counter RNG: one pure draw from (seed, absolute position, purpose). The
+// residual/accept/bonus draws use kSamplePurposeSpeculative{Correction,Accept,Bonus} at the
+// produced token's absolute position, which is the existing verifier's key discipline.
+//
+// There is exactly one hash implementation in the tree: `kernels::spec_splitmix64` /
+// `kernels::spec_uniform` (head/head.h), which the plain `sample_kernel` and the exact verifier
+// also call. These wrappers only forward so the `spec::` helpers and their tests share it.
+QWR_STEP_SPEC_HD inline std::uint64_t spec_splitmix64(std::uint64_t state) {
+    return kernels::spec_splitmix64(state);
+}
+
+QWR_STEP_SPEC_HD inline float spec_uniform01(std::uint64_t seed, std::int32_t pos,
+                                             std::int32_t purpose) {
+    return kernels::spec_uniform(seed, pos, purpose);
+}
+
+// top_k candidate count, clamped to the sampler cap and the vocabulary. Mirrors
+// `sampling_candidate_cap` (top_k <= 0 keeps the cap; > cap is the cap).
+QWR_STEP_SPEC_HD inline std::int32_t spec_candidate_cap(const kernels::SamplingConfig& cfg,
+                                                        std::int32_t vocab) {
+    std::int32_t cap = kSupportCap;
+    if (cfg.top_k > 0 && cfg.top_k < cap) { cap = cfg.top_k; }
+    if (vocab < cap) { cap = vocab; }
+    return cap < 1 ? 1 : cap;
+}
+
+// Presence/frequency adjustment exactly as `sample_kernel` performs it (combined subtract), with
+// the verifier's optional round-local count overlay for tokens already emitted in this round.
+QWR_STEP_SPEC_HD inline float spec_adjusted_logit(float raw, std::int32_t v,
+                                                  const kernels::SamplingConfig& cfg,
+                                                  const std::int32_t* overlay = nullptr,
+                                                  std::int32_t overlay_len = 0) {
+    float x = raw;
+    if (cfg.presence_penalty == 0.0f && cfg.frequency_penalty == 0.0f) { return x; }
+    std::int32_t count = cfg.token_counts != nullptr ? cfg.token_counts[v] : 0;
+    if (overlay != nullptr) {
+        for (std::int32_t j = 0; j < overlay_len; ++j) {
+            if (overlay[j] == v) { ++count; }
+        }
+    }
+    if (count > 0) {
+        x -= cfg.presence_penalty + cfg.frequency_penalty * static_cast<float>(count);
+    }
+    return x;
+}
+
+// Turns sorted top-k values/ids (score descending, lower id on ties) into the normalized support.
+// Same arithmetic order as `sample_kernel`: exp((v - max) / T), divide by the top-k sum, min_p
+// (relative to max), then top_p over the descending list, then renormalize. n is the truncated
+// candidate count (<= 20); the output support may be shorter after min_p/top_p. `probs` is caller
+// scratch (kSupportCap floats): the device builder passes shared memory so the kernel carries no
+// per-thread private array.
+QWR_STEP_SPEC_HD inline void spec_normalize_sorted_to(const kernels::SamplingConfig& cfg,
+                                                      const float* vals,
+                                                      const std::int32_t* ids, std::int32_t n,
+                                                      float* probs,
+                                                      kernels::DraftDistribution& out) {
+    out.n = 0;
+    if (n <= 0) { return; }
+    if (n > kSupportCap) { n = kSupportCap; }
+    if (!(cfg.temperature > 0.0f)) {
+        out.n       = 1;
+        out.ids[0]  = ids[0];
+        out.probs[0] = 1.0f;
+        return;
+    }
+    const float inv_t = 1.0f / cfg.temperature;
+    const float mx    = vals[0];
+    float sum = 0.0f;
+    for (std::int32_t k = 0; k < n; ++k) {
+        probs[k] = QWR_STEP_SPEC_EXP((vals[k] - mx) * inv_t);
+        sum += probs[k];
+    }
+    float maxp = 0.0f;
+    for (std::int32_t k = 0; k < n; ++k) {
+        probs[k] /= sum;
+        maxp = probs[k] > maxp ? probs[k] : maxp;
+    }
+    std::int32_t support = n;
+    if (cfg.min_p > 0.0f) {
+        while (support > 1 && probs[support - 1] < cfg.min_p * maxp) { --support; }
+    }
+    if (cfg.top_p < 1.0f) {
+        float cum = 0.0f;
+        std::int32_t keep = 1;
+        for (std::int32_t k = 0; k < support; ++k) {
+            cum += probs[k];
+            keep = k + 1;
+            if (cum >= cfg.top_p) { break; }
+        }
+        support = keep;
+    }
+    float keep_sum = 0.0f;
+    for (std::int32_t k = 0; k < support; ++k) { keep_sum += probs[k]; }
+    out.n = support;
+    for (std::int32_t k = 0; k < support; ++k) {
+        out.ids[k]   = ids[k];
+        out.probs[k] = probs[k] / keep_sum;
+    }
+}
+
+QWR_STEP_SPEC_HD inline void spec_normalize_sorted(const kernels::SamplingConfig& cfg,
+                                                   const float* vals, const std::int32_t* ids,
+                                                   std::int32_t n,
+                                                   kernels::DraftDistribution& out) {
+    float probs[kSupportCap];
+    spec_normalize_sorted_to(cfg, vals, ids, n, probs, out);
+}
+
+QWR_STEP_SPEC_HD inline std::int32_t spec_support_find(const kernels::DraftDistribution& d,
+                                                       std::int32_t id) {
+    const std::int32_t n = d.n < kDraftSupportCap ? d.n : kDraftSupportCap;
+    for (std::int32_t j = 0; j < n; ++j) {
+        if (d.ids[j] == id) { return j; }
+    }
+    return -1;
+}
+
+QWR_STEP_SPEC_HD inline float spec_support_prob(const kernels::DraftDistribution& d,
+                                                std::int32_t id) {
+    const std::int32_t j = spec_support_find(d, id);
+    return j >= 0 ? d.probs[j] : 0.0f;
+}
+
+// The fixed-draft contract: q = delta_id (the greedy drafter's one-hot distribution).
+QWR_STEP_SPEC_HD inline void spec_point_mass(std::int32_t id,
+                                             kernels::DraftDistribution& out) {
+    out.n       = 1;
+    out.ids[0]  = id;
+    out.probs[0] = 1.0f;
+}
+
+// The inverse-CDF draw over one normalized support, identical to sample_kernel's pick (probs are
+// already divided by the support sum). `u` must be in [0,1); returns -1 for an empty support.
+QWR_STEP_SPEC_HD inline std::int32_t spec_pick_support(const kernels::DraftDistribution& d,
+                                                       float u) {
+    const std::int32_t n = d.n < kDraftSupportCap ? d.n : kDraftSupportCap;
+    if (n <= 0) { return -1; }
+    float cdf = 0.0f;
+    std::int32_t picked = d.ids[n - 1];
+    for (std::int32_t j = 0; j < n; ++j) {
+        cdf += d.probs[j];
+        if (u < cdf) {
+            picked = d.ids[j];
+            break;
+        }
+    }
+    return picked;
+}
+
+// Draw from a support with the plain sampler's key discipline (draft proposals use kSamplePurpose-
+// Draft, the bonus token uses kSamplePurposeSpeculativeBonus at the produced position).
+QWR_STEP_SPEC_HD inline std::int32_t spec_sample_support(const kernels::DraftDistribution& d,
+                                                         std::uint64_t seed, std::int32_t pos,
+                                                         std::int32_t purpose) {
+    return spec_pick_support(d, spec_uniform01(seed, pos, purpose));
+}
+
+// Deterministic sorted candidate union of p and q. Every id appears once, ordered by descending
+// (p+q) with the lower id on exact ties; p/q are looked up from the two supports and default to 0.
+// `residual[]` is max(0, p-q) renormalized by its own mass (TV(p,q)), so it sums to 1 when q != p.
+// q ids outside p are retained (p = 0) so the union is a complete support for the residual; their
+// residual is exactly 0. When p == q the mass is 0 and every residual entry is 0.
+struct alignas(16) SpecCandidateUnion {
+    std::int32_t n             = 0;
+    float residual_mass        = 0.0f;
+    std::int32_t ids[kUnionCap]      = {};
+    float p[kUnionCap]               = {};
+    float q[kUnionCap]               = {};
+    float residual[kUnionCap]        = {};
+};
+
+QWR_STEP_SPEC_HD inline std::int32_t spec_union_find(const SpecCandidateUnion& u,
+                                                     std::int32_t id) {
+    const std::int32_t n = u.n < kUnionCap ? u.n : kUnionCap;
+    for (std::int32_t j = 0; j < n; ++j) {
+        if (u.ids[j] == id) { return j; }
+    }
+    return -1;
+}
+
+QWR_STEP_SPEC_HD inline void spec_union_add(SpecCandidateUnion& out, std::int32_t id, float pv,
+                                            float qv) {
+    if (out.n >= kUnionCap) { return; }
+    out.ids[out.n] = id;
+    out.p[out.n]   = pv;
+    out.q[out.n]   = qv;
+    ++out.n;
+}
+
+QWR_STEP_SPEC_HD inline void spec_union_build(const kernels::DraftDistribution& p,
+                                              const kernels::DraftDistribution& q,
+                                              SpecCandidateUnion& out) {
+    out.n             = 0;
+    out.residual_mass = 0.0f;
+    const std::int32_t pn = p.n < kSupportCap ? p.n : kSupportCap;
+    const std::int32_t qn = q.n < kDraftSupportCap ? q.n : kDraftSupportCap;
+    for (std::int32_t j = 0; j < pn; ++j) {
+        spec_union_add(out, p.ids[j], p.probs[j], spec_support_prob(q, p.ids[j]));
+    }
+    for (std::int32_t j = 0; j < qn; ++j) {
+        if (spec_union_find(out, q.ids[j]) < 0) {
+            spec_union_add(out, q.ids[j], spec_support_prob(p, q.ids[j]), q.probs[j]);
+        }
+    }
+    // Insertion sort by descending combined mass, lower id on an exact tie. n <= 40.
+    for (std::int32_t i = 1; i < out.n; ++i) {
+        const std::int32_t id = out.ids[i];
+        const float pv        = out.p[i];
+        const float qv        = out.q[i];
+        const float score     = pv + qv;
+        std::int32_t j        = i - 1;
+        while (j >= 0 &&
+               (out.p[j] + out.q[j] < score ||
+                (out.p[j] + out.q[j] == score && out.ids[j] > id))) {
+            out.ids[j + 1] = out.ids[j];
+            out.p[j + 1]   = out.p[j];
+            out.q[j + 1]   = out.q[j];
+            --j;
+        }
+        out.ids[j + 1] = id;
+        out.p[j + 1]   = pv;
+        out.q[j + 1]   = qv;
+    }
+    float mass = 0.0f;
+    for (std::int32_t j = 0; j < out.n; ++j) {
+        const float rv = out.p[j] - out.q[j];
+        out.residual[j] = rv > 0.0f ? rv : 0.0f;
+        mass += out.residual[j];
+    }
+    out.residual_mass = mass;
+    if (mass > 0.0f) {
+        const float inv = 1.0f / mass;
+        for (std::int32_t j = 0; j < out.n; ++j) { out.residual[j] *= inv; }
+    } else {
+        for (std::int32_t j = 0; j < out.n; ++j) { out.residual[j] = 0.0f; }
+    }
+}
+
+// Inverse-CDF draw from the normalized residual max(0,p-q)/Z. `fallback` is returned when Z == 0
+// (p == q: the residual is empty and the caller must not reach this branch). The draw is
+// r < cumulative, the same strict comparison the plain sampler uses.
+QWR_STEP_SPEC_HD inline std::int32_t spec_pick_residual(const SpecCandidateUnion& u, float r,
+                                                        std::int32_t fallback) {
+    if (!(u.residual_mass > 0.0f)) { return fallback; }
+    float cdf = 0.0f;
+    std::int32_t picked = fallback;
+    for (std::int32_t j = 0; j < u.n; ++j) {
+        if (!(u.residual[j] > 0.0f)) { continue; }
+        cdf += u.residual[j];
+        picked = u.ids[j];
+        if (r < cdf) { return picked; }
+    }
+    return picked;
+}
+
+// Exact acceptance test: accept with probability min(1, p(d)/q(d)) via u*q(d) < p(d). For q(d)=0
+// the ratio is +inf and the token is always accepted (unreachable under matched sampling, kept
+// well-defined for hand-built supports).
+QWR_STEP_SPEC_HD inline bool spec_accept_token(float pd, float qd, float u) {
+    return u * qd < pd;
+}
+
+}  // namespace spec
+
+using SpecCandidateUnion = spec::SpecCandidateUnion;
+
+#undef QWR_STEP_SPEC_EXP
+#undef QWR_STEP_SPEC_HD
+
 void step_copy(void* dst, const void* src, std::size_t bytes, hipStream_t s);
 void step_finish_single(const StepInDev* in, StepOutDev* out, hipStream_t s);
 void step_logit_gaps(const float* logits, std::int32_t rows, StepOutDev* out, hipStream_t s);
@@ -118,6 +474,45 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
 void step_sample(const float* logits, std::int32_t vocab, const kernels::SamplingConfig* config,
                  const std::int32_t* position, std::int32_t purpose, std::int32_t* out,
                  hipStream_t s);
+
+// ---- matched-support speculative sampling (opt-in; only callers behind QWR_SPEC_SAMPLED) ---------
+//
+// `step_spec_sampled_enabled` reads QWR_SPEC_SAMPLED (default off) so the verifier and the engine
+// policy share one gate. The helpers themselves have no effect unless called.
+[[nodiscard]] bool step_spec_sampled_enabled();
+
+// One kernels::DraftDistribution per row (up to 32 sorted ids/probs, 260 B). Union workspace is
+// one SpecCandidateUnion per row (52 slots, 848 B).
+[[nodiscard]] std::size_t step_spec_support_bytes(std::int32_t rows);
+[[nodiscard]] std::size_t step_spec_union_bytes(std::int32_t rows);
+
+// Builds the deterministic top-k -> exp/T -> min_p/top_p -> renormalize support for `rows` logit
+// rows in one launch (one 1024-thread workgroup per row). `overlay` carries the round-local token
+// counts for tokens already emitted in the current speculative round. Supports any row stride;
+// only vocabulary ids < `vocab` participate. `config` is a device pointer (HIP-graph capturable).
+void step_spec_build_support(const float* logits, std::int32_t rows, std::int32_t row_stride,
+                             std::int32_t vocab, const kernels::SamplingConfig* config,
+                             kernels::DraftDistribution* out, const std::int32_t* overlay,
+                             std::int32_t overlay_len, hipStream_t s);
+
+// Sorted candidate union + normalized residual max(0,p-q) for `rows` (p,q) support pairs.
+void step_spec_build_union(const kernels::DraftDistribution* p,
+                           const kernels::DraftDistribution* q, SpecCandidateUnion* out,
+                           std::int32_t rows, hipStream_t s);
+
+// Residual sampler with the plain sampler's key discipline: one draw
+// spec_uniform01(seed, positions[row], kSamplePurposeSpeculativeCorrection) per row, then the
+// inverse-CDF pick over that row's normalized residual. `fallback` may be null (first union id).
+void step_spec_sample_residual(const SpecCandidateUnion* unions, std::int32_t rows,
+                               unsigned long long seed, const std::int32_t* positions,
+                               const std::int32_t* fallback, std::int32_t* out, hipStream_t s);
+
+// Draft-side confidence telemetry for the engine policy (QWR_SPEC_SAMPLED only): from the q the
+// DFlash drafter just produced, write the first slot's top-1 probability and its Shannon entropy
+// to host-mapped memory (zero-copy, HIP-graph capturable). `top1`/`entropy` may be null. n <= 1 is
+// the fixed-draft point mass, where top-1 is 1 and the entropy is 0.
+void step_draft_confidence(const kernels::DraftDistribution* dists, std::int32_t slots,
+                           float* top1, float* entropy, hipStream_t s);
 
 void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,
                            std::int32_t T, hipStream_t s, const float* dir2 = nullptr,

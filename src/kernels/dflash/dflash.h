@@ -59,6 +59,42 @@ inline constexpr std::int32_t kDflashTopkTileCapacity =
 inline constexpr std::int32_t kDflashMaxSupplement = 512;
 
 // ---------------------------------------------------------------------------------------------
+// Draft-side proposal support for the exact sampled verifier (Wave 2 / w4-spec-d).
+//
+// The selector walk re-scores the draft head's native top-16 candidates. At temperature 1.0 the
+// exact acceptance of a draft token d is min(1, p(d)/q(d)) and the round acceptance is
+// sum_c min(p(c), q(c)), so it is bounded by the target mass that q puts on its support. B1
+// measured p_max ~ 0.15 with a point-mass q: the binding constraint is *which* tokens q can
+// propose, not how q is shaped inside the native 16. The cheap way to widen the support reuses the
+// per-tile top-16 lists the draft head already wrote (kDflashTopkTiles blocks) and merges a global
+// top-32 -- no extra head pass, no full-vocabulary softmax.
+//
+// kDflashDraftSupportMax is the widest selector support; kDflashSelectorTopK (16) is the legacy
+// support that every existing caller still gets. The QWR_DFLASH_DRAFT_TOPK=1 gate selects the wide
+// path; with the gate off the walk scores only the native top-16 prefix, which is bit-identical to
+// the legacy candidate set and therefore keeps greedy DFlash tokens unchanged.
+inline constexpr std::int32_t kDflashDraftSupportMax = 32;
+inline constexpr std::int32_t kDflashDraftSupportLegacy = kDflashSelectorTopK;  // 16
+
+// Temperature-scaled draft proposal q exported to the verifier. Layout follows DraftDistribution
+// (n, ids[], probs[]) so a future 32-slot DraftDistribution is layout-compatible:
+//   n == 0                 point mass (legacy contract; q = delta_d)
+//   n == 1, probs[0] == 1  same point mass with the token named explicitly
+//   n > 1                  truncated draft q at the drafter's temperature: sum(probs) == 1,
+//                          ids[] sorted by descending probability, and the entries are exactly
+//                          the weights the draft token was drawn from (q(d) in the verifier).
+struct alignas(16) DFlashDraftProposal {
+    std::int32_t n = 0;
+    std::int32_t ids[kDflashDraftSupportMax] = {};
+    float probs[kDflashDraftSupportMax] = {};
+};
+
+// QWR_DFLASH_DRAFT_TOPK: 1 => 32-candidate draft support for the sampled selector; unset/0/off
+// => legacy top-16 (default, all existing tokens unchanged). Host-only; reads the environment on
+// each call so a test can toggle it without a static-cache reset.
+[[nodiscard]] std::int32_t dflash_draft_topk_support();
+
+// ---------------------------------------------------------------------------------------------
 // Weight storage. `DFMat` mirrors one GGUF tensor: `n` output rows, `k` reduction values,
 // row-major `n x k`, row_bytes bytes per row, `type` selects the decode path. `data` is a
 // device pointer (or a host-mapped pointer for zero-copy tensors). F32/BF16 tensors also expose
@@ -256,6 +292,21 @@ void dflash_topk16(const float* logits, std::int32_t rows, std::int32_t vocab,
 void dflash_topk16_merge(const unsigned long long* tile_ws, std::int32_t rows,
                          std::int32_t num_tiles, float* out_vals, std::int32_t* out_ids,
                          hipStream_t stream);
+// Stage 2 only, widened: merge the same per-tile top-16 lists into the row top-32. The first 16
+// entries are exactly the dflash_topk16_merge() output (a global top-16 element is always within
+// its tile's top-16), so a greedy walk over the first 16 is bit-identical to legacy. The full 32 is
+// exact unless one tile contributes 17 of the global top-32, which cannot happen for the fused
+// head's 128-column tiles in practice; out_vals/out_ids have stride kDflashDraftSupportMax.
+// Requires num_tiles >= 2.
+void dflash_topk32_merge(const unsigned long long* tile_ws, std::int32_t rows,
+                         std::int32_t num_tiles, float* out_vals, std::int32_t* out_ids,
+                         hipStream_t stream);
+// Dense FP32 logits ([rows][vocab]) equivalent of the two-stage extractor, writing `support`
+// candidates per row (support is 16 or kDflashDraftSupportMax; the 16-wide form reproduces
+// dflash_topk16 exactly). `tile_ws` is the same workspace dflash_topk16() uses.
+void dflash_topk32(const float* logits, std::int32_t rows, std::int32_t vocab,
+                   const std::int32_t* id_map, unsigned long long* tile_ws, float* out_vals,
+                   std::int32_t* out_ids, std::int32_t support, hipStream_t stream);
 // Scores up to 512 supplement rows of the target lm_head (Q5_K/Q8_0/BF16) against BF16 x.
 void dflash_score_supplement(const hip_bfloat16* x, std::int32_t rows, const DFMat& lm_head,
                              const std::int32_t* supp_ids, const std::int32_t* supp_count_dev,
@@ -268,5 +319,21 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const std::uint32_t* seq_dev, const SamplingConfig* config,
                               std::int32_t slots, std::int32_t* drafts_out,
                               DraftDistribution* dists_out, hipStream_t stream);
+
+// Wide draft-side selector walk used by the exact sampled verifier. `topk_vals/topk_ids` have
+// stride `support` (16 or kDflashDraftSupportMax) and must be the sorted candidate list from
+// dflash_topk32_merge()/dflash_topk32(). Temperature comes from `config`; the drawn draft is always
+// sampled from the same `probs` array that is exported, so the verifier's q(d) is exact.
+//
+// Greedy (config->temperature <= 0): only the native top-16 prefix is scored -- the draft stream is
+// bit-identical to dflash_select_candidates() and a point mass (n = 1, probs[0] = 1) is exported.
+// Sampled: if QWR_DFLASH_DRAFT_TOPK=1 the softmax runs over all `support` candidates and n = support;
+// with the gate off only the first 16 are scored and n = 16 (legacy q).
+void dflash_select_candidates_topk(
+    const float* topk_vals, const std::int32_t* topk_ids, std::int32_t support,
+    const float* g_proj, const DFMat& pred_cb, const DFMat& succ_cb,
+    const std::int32_t* anchor_dev, const std::int32_t* frontier_dev,
+    const std::uint32_t* seq_dev, const SamplingConfig* config, std::int32_t slots,
+    std::int32_t* drafts_out, DFlashDraftProposal* proposals_out, hipStream_t stream);
 
 }  // namespace qwr::kernels

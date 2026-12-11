@@ -134,8 +134,10 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
         w.dflash_attn_ws   = static_cast<float*>(c.bytes(kernels::dflash_attn_workspace_bytes()));
         w.dflash_topk_ws   = static_cast<unsigned long long*>(
             c.bytes(kernels::dflash_topk_workspace_bytes()));
-        w.dflash_topk_vals = c.take<float>(S * kernels::kDflashSelectorTopK);
-        w.dflash_topk_ids  = c.take<std::int32_t>(S * kernels::kDflashSelectorTopK);
+        // Wide enough for the opt-in 32-candidate proposal (QWR_DFLASH_DRAFT_TOPK=1); the legacy
+        // 16-wide extraction writes the same leading elements.
+        w.dflash_topk_vals = c.take<float>(S * kernels::kDflashDraftSupportMax);
+        w.dflash_topk_ids  = c.take<std::int32_t>(S * kernels::kDflashDraftSupportMax);
         w.dflash_g         = c.take<float>(S * kernels::kDflashSelectorRank);
         w.dflash_frontier  = c.take<std::int32_t>(4);
         w.dflash_supp_ids  = c.take<std::int32_t>(kernels::kDflashMaxSupplement);

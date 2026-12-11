@@ -53,6 +53,16 @@ constexpr int kMaxLookupDrafts  = engine::SpeculationController::kMaxLookupDraft
 constexpr int kMaxPositionStats =
     std::max(kMaxLookupDrafts, engine::SpeculationController::kMaxDflashDrafts);
 
+// The exact stochastic verifier (src/kernels/head/speculative_round.cu, exact mode) and its
+// StepRunner dispatch are compiled into every engine build of this tree. Publish that capability
+// once at startup; the QWR_SPEC_SAMPLED env gate (SampledSpecConfig::enabled) still decides per
+// request whether it may arm. A narrower build can override the probe with set_sampled_verify_probe.
+engine::SampledVerifyCapability exact_sampled_verify_probe() {
+    return engine::SampledVerifyCapability{
+        true, true, engine::SpeculationController::kMaxWidth,
+        engine::SpeculationController::kMaxModelDrafts, engine::kSampledSupportDefault};
+}
+
 struct Event {
     enum class Kind : std::uint8_t { Start, Progress, Timing, Delta } kind = Kind::Delta;
     GenerationStart start;
@@ -195,6 +205,11 @@ private:
     std::unique_ptr<engine::SessionStore> sessions_;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
+    // QWR_SPEC_SAMPLED=1 opts DFlash/MTP drafting in at temperature > 0, but only when the exact
+    // sampled-verify capability probe reports a compiled+enabled verifier. Off = master.
+    engine::SampledSpecConfig sampled_spec_ = engine::SampledSpecConfig::from_env();
+    bool sampled_spec_warned_ = false;
+    bool dflash_active_       = false;
     RuntimeStats local_;
 };
 
@@ -285,6 +300,11 @@ void Engine::Impl::start_runtime() {
     rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_hip_graph, /*mtp=*/false,
                                                   /*logit_diagnostics=*/false, dflash);
+    // Publish the exact sampled-verify capability before the first request is prepared. The
+    // StepRunner wires the dispatch behind QWR_SPEC_SAMPLED; DFlash is the only backend whose
+    // proposals carry a q, so sampled speculation is armed only when dflash is loaded.
+    engine::set_sampled_verify_probe(&exact_sampled_verify_probe);
+    dflash_active_ = dflash;
     runner_->warmup_graphs();
     const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
                                   : engine::SpeculationController::kMaxMtpDrafts;
@@ -437,7 +457,27 @@ void Engine::Impl::process(RequestState& rq) {
     sampling.presence_penalty  = rq.sampling.presence_penalty;
     sampling.frequency_penalty = rq.sampling.frequency_penalty;
     sampling.seed              = rq.sampling.seed;
+    // Exact sampled speculation keeps one SamplingConfig for the drafter and the target pass. With
+    // QWR_SPEC_SAMPLED=1 resolve the support width once here (default 20) so both sides truncate
+    // identically; the default/off and temp=0 paths leave the request values untouched and do not
+    // even query the capability probe.
+    engine::SampledVerifyCapability sampled_caps{};
+    engine::SampledSpecDecision sampled_support{};
+    const bool sampled_spec_request =
+        sampled_spec_.enabled && sampling.temperature > 0.0f && dflash_active_;
+    if (sampled_spec_request) {
+        sampled_caps = engine::sampled_verify_capability();
+        sampled_support = engine::evaluate_sampled_spec(sampled_spec_, sampled_caps,
+                                                        sampling.temperature, sampling.top_k);
+    }
+    const bool sampled_spec_active = sampled_support.active;
+    if (sampled_spec_active) sampling.top_k = sampled_support.top_k;
     runner_->set_sampling(sampling);
+    if (sampled_spec_request && !sampled_spec_active && !sampled_spec_warned_) {
+        sampled_spec_warned_ = true;
+        spdlog::warn("QWR_SPEC_SAMPLED=1 is inert ({}); drafting stays disabled at temperature > 0",
+                     engine::to_string(sampled_support.status));
+    }
 
     std::int32_t reused = 0;
     try {
@@ -619,9 +659,30 @@ void Engine::Impl::process(RequestState& rq) {
             }
             engine::SpecDecision choice =
                 controller_->decide(std::min(mtp_available, kmax), look_n, look_p);
-            // Sampled decoding is exact only on the plain path: disable drafting when
-            // temperature > 0 (the controller still sees the timing).
-            if (sampling.temperature > 0.0f) choice = {engine::SpecSource::None, 0, 0.0, false};
+            if (sampling.temperature > 0.0f) {
+                if (sampled_spec_active) {
+                    // Width adaptation uses the per-position acceptance observed on earlier
+                    // sampled rounds. Only model drafts (DFlash/MTP, both SpecSource::Mtp) have
+                    // an exact q; anything else falls back to the plain path.
+                    const int telemetry_k = choice.source == engine::SpecSource::Mtp
+                                                ? controller_->sampled_width(choice.k)
+                                                : -1;
+                    const engine::SampledSpecDecision gated = engine::evaluate_sampled_spec(
+                        sampled_spec_, sampled_caps, sampling.temperature, sampling.top_k,
+                        choice.source, choice.k, telemetry_k);
+                    if (gated.draft) {
+                        choice.source = gated.source;
+                        choice.k      = gated.k;
+                        choice.probe  = false;
+                    } else {
+                        choice = {engine::SpecSource::None, 0, 0.0, false};
+                    }
+                } else {
+                    // Default / unsupported policy: sampled decoding is exact only on the plain
+                    // path, so disable drafting when temperature > 0.
+                    choice = {engine::SpecSource::None, 0, 0.0, false};
+                }
+            }
             record_timed();
             std::span<const std::int32_t> drafts;
             if (choice.source == engine::SpecSource::Mtp) {
@@ -638,6 +699,13 @@ void Engine::Impl::process(RequestState& rq) {
             timed = {width, r.seconds};
             if (look_n > 0) lookup_.observe(r.tokens());
             ++result.speculative.rounds;
+            // Exact sampled-verify telemetry: the accepted prefix and every offered column are
+            // counted, so the per-position survival a_i is visible even when width adaptation
+            // changes k between rounds. QWR_SPEC_STATS=1 prints it per request.
+            if (sampled_spec_active && choice.source == engine::SpecSource::Mtp) {
+                controller_->record_sampled_outcome(choice.k, r.accepted, sampling.top_k,
+                                                    r.draft_confidence, r.draft_entropy);
+            }
             switch (choice.source) {
             case engine::SpecSource::Mtp:
                 controller_->record_mtp_outcome(choice.k, r.accepted);
@@ -681,6 +749,23 @@ void Engine::Impl::process(RequestState& rq) {
         result.timings.generation_wall_seconds = seconds_between(t_first, t_end);
         local_.decode_seconds += result.timings.decode_seconds;
         sessions_->take(*rt_);
+        if (sampled_spec_.stats) {
+            const engine::SampledSpecStats& ss = controller_->sampled_stats();
+            if (ss.rounds > 0) {
+                std::string positions;
+                for (int i = 0; i < engine::kSampledMaxDrafts; ++i) {
+                    if (ss.offered_per_position[std::size_t(i)] == 0) continue;
+                    positions += " a" + std::to_string(i) + "=" +
+                                 std::to_string(ss.acceptance(i));
+                }
+                spdlog::info(
+                    "[spec.sampled] rounds={} top_k={} support={} temp={:.3f} tok/rd={:.3f} "
+                    "accept={:.3f} q_top1={:.3f} q_H={:.3f}{}",
+                    ss.rounds, ss.top_k, ss.support_width, sampling.temperature,
+                    ss.tokens_per_round(), ss.acceptance(), ss.last_draft_confidence,
+                    ss.last_draft_entropy, positions);
+            }
+        }
     } catch (...) {
         seq_.clear();
         sessions_->clear();

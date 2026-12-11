@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 
 #include "text/prompt_lookup.h"
 
@@ -12,6 +14,9 @@ static_assert(SpeculationController::kLookupWindows[0] == int(text::PromptLookup
                   SpeculationController::kLookupWindows[2] == int(text::PromptLookup::kWindows[2]),
               "lookup windows must match PromptLookup");
 static_assert(1 + SpeculationController::kMaxLookupDrafts <= SpeculationController::kMaxWidth);
+static_assert(SpeculationController::kMaxModelDrafts == kSampledMaxDrafts,
+              "sampled telemetry width must match the controller width");
+static_assert(kSampledSupportDefault == 20, "sampled verify support mirrors the sampler cap");
 
 std::optional<SpeculationMode> parse_speculation_mode(std::string_view s) {
     if (s == "auto") return SpeculationMode::Auto;
@@ -38,6 +43,27 @@ const char* to_string(SpecSource s) {
     case SpecSource::Lookup: return "lookup";
     }
     return "?";
+}
+const char* to_string(SampledSpecStatus s) {
+    switch (s) {
+    case SampledSpecStatus::Disabled: return "disabled";
+    case SampledSpecStatus::TemperatureZero: return "temperature_zero";
+    case SampledSpecStatus::VerifyUnavailable: return "verify_unavailable";
+    case SampledSpecStatus::TinySupport: return "tiny_support";
+    case SampledSpecStatus::WidthUnavailable: return "width_unavailable";
+    case SampledSpecStatus::LookupUnsupported: return "lookup_unsupported";
+    case SampledSpecStatus::NoProposal: return "no_proposal";
+    case SampledSpecStatus::AcceptanceBound: return "acceptance_bound";
+    case SampledSpecStatus::Drafting: return "drafting";
+    }
+    return "?";
+}
+
+double SampledSpecStats::acceptance(int position) const {
+    if (position < 0 || position >= kSampledMaxDrafts) return 0.0;
+    const auto offered = offered_per_position[std::size_t(position)];
+    if (offered == 0) return 0.0;
+    return double(accepted_per_position[std::size_t(position)]) / double(offered);
 }
 
 SpeculationController::SpeculationController(SpeculationMode mode, int max_mtp, int max_lookup)
@@ -212,6 +238,181 @@ double SpeculationController::tokens_per_round() const {
         tokens += s.rounds + s.drafts_accepted;
     }
     return rounds ? double(tokens) / double(rounds) : 0.0;
+}
+
+void SpeculationController::record_sampled_outcome(int offered, int accepted, int support_width,
+                                                   float draft_confidence, float draft_entropy) {
+    offered = std::clamp(offered, 0, kMaxModelDrafts);
+    if (offered <= 0) return;
+    accepted = std::clamp(accepted, 0, offered);
+    ++sampled_.rounds;
+    sampled_.drafts_offered += std::uint64_t(offered);
+    sampled_.drafts_accepted += std::uint64_t(accepted);
+    sampled_.top_k          = std::clamp(support_width, 0, kSampledSupportDefault);
+    sampled_.support_width  = sampled_.top_k;
+    sampled_.last_draft_confidence =
+        draft_confidence >= 0.0f && std::isfinite(draft_confidence) ? draft_confidence : 0.0f;
+    sampled_.last_draft_entropy =
+        draft_entropy >= 0.0f && std::isfinite(draft_entropy) ? draft_entropy : 0.0f;
+    for (int i = 0; i < offered; ++i) {
+        ++sampled_.offered_per_position[std::size_t(i)];
+        if (i < accepted) ++sampled_.accepted_per_position[std::size_t(i)];
+    }
+}
+
+int SpeculationController::sampled_width(int max_k) const {
+    max_k = std::clamp(max_k, 0, kMaxModelDrafts);
+    if (max_k <= 0) return 0;
+    // Draft-side confidence gate: a q whose top-1 probability is below 1% cannot cover enough
+    // target mass for the first draft to pay for its verify row; spend the round plain instead.
+    // The value describes the drafts the drafter just produced, i.e. exactly the incoming set.
+    if (sampled_.rounds > 0 && sampled_.last_draft_confidence > 0.0f &&
+        sampled_.last_draft_confidence < kSampledMinConfidence) {
+        return 0;
+    }
+    // A single draft is the safe probe: it is the cheapest verify shape and its acceptance is the
+    // number that decides whether any wider chain can pay for itself.
+    if (sampled_.rounds < std::uint64_t(kSampledWarmupRounds)) return 1;
+
+    int observed = 0;
+    for (int i = 0; i < kMaxModelDrafts; ++i)
+        if (sampled_.offered_per_position[std::size_t(i)] > 0) observed = i + 1;
+    // Explore at most one position beyond the widest one observed so far. Every additional draft
+    // has to earn its row; the telemetry supplies accepted/offered per position.
+    const int explore = std::min(max_k, observed + 1);
+    if (explore <= 0) return 1;
+
+    const double plain = 1.0 / step_latency(1);
+    int best_k         = 0;
+    double best_rate   = plain * (1.0 + kSampledMargin);
+    for (int k = 1; k <= explore; ++k) {
+        double tokens = 1.0;  // anchor
+        for (int i = 0; i < k; ++i) tokens += sampled_.acceptance(i);
+        const double rate = tokens / step_latency(1 + k);
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_k    = k;
+        }
+    }
+    return best_k;
+}
+
+namespace {
+
+bool env_flag(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') return false;
+    const std::string_view text(value);
+    return text != "0" && text != "false" && text != "off" && text != "no";
+}
+
+int env_int(const char* name, int fallback) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') return fallback;
+    char* end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    if (end == value) return fallback;
+    return int(std::clamp<long>(parsed, -1000000, 1000000));
+}
+
+SampledVerifyProbe g_sampled_verify_probe = nullptr;
+
+}  // namespace
+
+SampledSpecConfig SampledSpecConfig::from_env() {
+    SampledSpecConfig config;
+    config.enabled     = env_flag("QWR_SPEC_SAMPLED");
+    config.stats       = env_flag("QWR_SPEC_STATS");
+    config.top_k       = std::clamp(env_int("QWR_SPEC_TOP_K", kSampledSupportDefault), 1,
+                                    kSampledSupportDefault);
+    config.min_support = std::clamp(env_int("QWR_SPEC_MIN_SUPPORT", 2), 1, kSampledSupportDefault);
+    config.max_drafts  = std::clamp(env_int("QWR_SPEC_MAX_DRAFTS", 0), 0, kSampledMaxDrafts);
+    return config;
+}
+
+void set_sampled_verify_probe(SampledVerifyProbe probe) {
+    g_sampled_verify_probe = probe;
+}
+
+SampledVerifyCapability sampled_verify_capability() {
+    if (g_sampled_verify_probe != nullptr) return g_sampled_verify_probe();
+#if defined(QWR_EXACT_SAMPLED_VERIFY)
+    // The sampled-verify owner defines this when the exact accept/correction kernels and their
+    // StepRunner dispatch are compiled. A probe can override the widths for a narrower build.
+    return SampledVerifyCapability{true, true, SpeculationController::kMaxWidth,
+                                   SpeculationController::kMaxModelDrafts, kSampledSupportDefault};
+#else
+    return SampledVerifyCapability{};
+#endif
+}
+
+SampledSpecDecision evaluate_sampled_spec(const SampledSpecConfig& config,
+                                          const SampledVerifyCapability& caps, float temperature,
+                                          int requested_top_k, SpecSource proposed_source,
+                                          int proposed_k, int telemetry_k) {
+    SampledSpecDecision d;
+    d.temperature = temperature;
+    d.top_k       = requested_top_k > 0 ? requested_top_k : config.top_k;
+    if (temperature <= 0.0f) {
+        // The greedy/temp=0 path is untouched by this policy; pass the controller's decision
+        // through so callers can assert that behaviour without special-casing.
+        d.status      = SampledSpecStatus::TemperatureZero;
+        d.passthrough = true;
+        d.source      = proposed_source;
+        d.k           = std::max(proposed_k, 0);
+        return d;
+    }
+    if (!config.enabled) {
+        d.status = SampledSpecStatus::Disabled;
+        return d;
+    }
+    if (!caps.compiled || !caps.enabled || caps.support_width <= 0) {
+        d.status = SampledSpecStatus::VerifyUnavailable;
+        return d;
+    }
+    d.support_width = caps.support_width;
+    int top_k       = requested_top_k > 0 ? requested_top_k : config.top_k;
+    top_k           = std::clamp(top_k, 1, caps.support_width);
+    d.top_k         = top_k;
+    const int min_support = std::max(2, config.min_support);
+    if (caps.support_width < min_support || top_k < min_support) {
+        d.status = SampledSpecStatus::TinySupport;
+        return d;
+    }
+    if (caps.max_verify_width < 2 || caps.max_draft_width < 1) {
+        d.status = SampledSpecStatus::WidthUnavailable;
+        return d;
+    }
+    d.active = true;
+    if (proposed_source == SpecSource::Lookup) {
+        // Lookup proposals are not accompanied by a q distribution, so they cannot be verified
+        // exactly; they keep the plain path.
+        d.status = SampledSpecStatus::LookupUnsupported;
+        return d;
+    }
+    if (proposed_source != SpecSource::Mtp) {
+        d.status = SampledSpecStatus::NoProposal;
+        return d;
+    }
+    int limit = caps.max_draft_width;
+    limit     = std::min(limit, caps.max_verify_width - 1);
+    if (config.max_drafts > 0) limit = std::min(limit, config.max_drafts);
+    if (limit < 1) {
+        d.status = SampledSpecStatus::WidthUnavailable;
+        d.active = false;
+        return d;
+    }
+    int k = std::clamp(proposed_k, 0, limit);
+    if (telemetry_k >= 0) k = std::min(k, telemetry_k);
+    if (k <= 0) {
+        d.status = SampledSpecStatus::AcceptanceBound;
+        return d;
+    }
+    d.status = SampledSpecStatus::Drafting;
+    d.draft  = true;
+    d.source = SpecSource::Mtp;
+    d.k      = k;
+    return d;
 }
 
 }  // namespace qwr::engine

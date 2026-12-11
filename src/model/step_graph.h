@@ -1,9 +1,9 @@
 #pragma once
 
-// Decode/verify steps: one hipGraphExec per width T (1..16) and per mode {sampled, raw-greedy}
-// runs input refresh, embedding, the 40 layers, final mixer + lm_head, sampling or speculative
-// acceptance, the GDN/PLE folds, the DFlash2 draft block, then stores the step outputs into
-// device-mapped host memory.
+// Decode/verify steps: one hipGraphExec per width T (1..16) and per mode {sampled no-draft,
+// raw-greedy, sampled+DFlash} runs input refresh, embedding, the 40 layers, final mixer + lm_head,
+// sampling or speculative acceptance, the GDN/PLE folds, the DFlash2 draft block, then stores the
+// step outputs into device-mapped host memory.
 #include "core/arena.h"
 #include "core/graph.h"
 #include "core/host_memory.h"
@@ -18,6 +18,17 @@
 
 namespace qwr::model {
 
+// Graph-content modes: a sampled no-draft step, a raw-greedy step, and a sampled step that keeps
+// DFlash drafts and runs the exact stochastic verifier. They must never share a hipGraphExec: the
+// three have different kernel sequences (plain sample / greedy accept / sampled accept) and the
+// sampled+draft graph also contains the draft block.
+enum class StepGraphMode : int { SampledPlain = 0, RawGreedy = 1, SampledDflash = 2 };
+
+[[nodiscard]] constexpr StepGraphMode step_graph_mode(bool raw_greedy, bool sampled_dflash) {
+    if (raw_greedy) return StepGraphMode::RawGreedy;
+    return sampled_dflash ? StepGraphMode::SampledDflash : StepGraphMode::SampledPlain;
+}
+
 struct StepResult {
     std::int32_t licensed[kStepMaxTokens] = {};
     std::int32_t count                    = 0;
@@ -25,6 +36,10 @@ struct StepResult {
     std::int32_t mtp_drafts[kStepMaxTokens] = {};
     std::int32_t mtp_count                = 0;
     float target_gap[kStepMaxTokens]      = {};
+    // Draft-side confidence of the drafts produced by this step (q of the first slot): the top-1
+    // probability and the Shannon entropy. Zero when no sampled draft block ran.
+    float draft_confidence                = 0.0f;
+    float draft_entropy                   = 0.0f;
     double seconds                        = 0.0;
     [[nodiscard]] std::span<const std::int32_t> tokens() const {
         return {licensed, std::size_t(count)};
@@ -50,6 +65,7 @@ public:
 
 private:
     void enqueue_step(std::int32_t T, hipStream_t s, bool draft);
+    void enqueue_sampled_accept(std::int32_t T, hipStream_t s);
     void draft_and_advance(const std::int32_t* position, std::int32_t slot,
                            kernels::DraftDistribution* dist, hipStream_t s);
     StepResult finish(double seconds, bool draft);
@@ -61,9 +77,16 @@ private:
     bool logit_diagnostics_;
     bool raw_greedy_ = true;
     bool head_fuse_  = true;  // QWR_HEAD_FUSE=0 disables the fused raw-greedy head/verify tail
+    // QWR_SPEC_SAMPLED=1 opts sampled DFlash speculation in. sampled_dflash_ is true only when the
+    // gate is on, a temperature > 0 sampling config is active, and DFlash2 is loaded; every other
+    // case keeps the master path byte-for-byte.
+    bool sampled_spec_gate_ = false;
+    bool sampled_dflash_    = false;
+    float temperature_      = 0.0f;
     int32_t bg_fold_ctas_ = 128;
     DeviceBuffer dev_;
     MappedHostBuffer host_;
+    MappedHostBuffer draft_stats_host_;
     StepInDev* in_dev_           = nullptr;
     StepOutDev* out_dev_         = nullptr;
     StepScratch* scratch_        = nullptr;
@@ -75,9 +98,11 @@ private:
     StepOutDev* out_host_        = nullptr;
     const StepInDev* in_mapped_  = nullptr;
     StepOutDev* out_mapped_      = nullptr;
+    float* draft_conf_host_      = nullptr;
+    float* draft_entropy_host_   = nullptr;
     std::array<std::int32_t, kStepMaxTokens> last_mtp_{};
     std::int32_t last_mtp_count_ = 0;
-    std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2> graphs_{};
+    std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 3> graphs_{};
 };
 
 }  // namespace qwr::model
