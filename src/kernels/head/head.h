@@ -64,6 +64,18 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             const SamplingConfig* config, const std::int32_t* positions, std::int32_t purpose,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes, hipStream_t stream);
 
+// Exact one-row tiled top-20 sampler for temperature > 0. Bit-identical to
+// step_kernels.cu's sample_kernel: same value/id ranking (zeros tie), penalty adjustment,
+// __expf association, min-p/top-p order, and counter RNG (seed, *position, purpose). One pass
+// over the vocabulary
+// (<=64 CTAs, 20 keys per tile) followed by one finalize CTA, instead of 20 serial full-vocab
+// passes in a single CTA. Requires the sample() workspace contract and token_domain in
+// (kSamplerTileItems, kVocab].
+void sample_plain_topk(const float* logits, std::int32_t token_domain,
+                       const SamplingConfig* config, const std::int32_t* position,
+                       std::int32_t purpose, std::int32_t* out, void* workspace,
+                       std::size_t workspace_bytes, hipStream_t stream);
+
 // The truncated distribution a draft token was drawn from (ids, descending probability).
 inline constexpr std::int32_t kDraftSupport = 20;
 struct alignas(16) DraftDistribution {

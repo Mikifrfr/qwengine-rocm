@@ -119,6 +119,15 @@ void step_sample(const float* logits, std::int32_t vocab, const kernels::Samplin
                  const std::int32_t* position, std::int32_t purpose, std::int32_t* out,
                  hipStream_t s);
 
+// Token-identical tiled replacement for step_sample on the T=1 decode point: one coalesced
+// vocabulary pass (<=64 CTAs) + one finalize CTA instead of 20 serial full-vocab passes. Call
+// only when the host config has temperature > 0 (the caller knows; the config pointer is
+// device-resident). Falls back to step_sample for vocab <= 256 or a missing/short workspace.
+void step_sample_tiled(const float* logits, std::int32_t vocab,
+                       const kernels::SamplingConfig* config, const std::int32_t* position,
+                       std::int32_t purpose, std::int32_t* out, void* workspace,
+                       std::size_t workspace_bytes, hipStream_t s);
+
 void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,
                            std::int32_t T, hipStream_t s, const float* dir2 = nullptr,
                            const float* weight2 = nullptr);

@@ -61,6 +61,8 @@ private:
     bool logit_diagnostics_;
     bool raw_greedy_ = true;
     bool head_fuse_  = true;  // QWR_HEAD_FUSE=0 disables the fused raw-greedy head/verify tail
+    bool sampler_fast_ = false;  // QWR_SPEC_T1_SAMPLER=1 / QWR_SAMPLER_FAST=1 (token-identical)
+    bool sampled_      = false;  // host-side temperature > 0 of the current SamplingConfig
     int32_t bg_fold_ctas_ = 128;
     DeviceBuffer dev_;
     MappedHostBuffer host_;

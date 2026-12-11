@@ -4,6 +4,7 @@
 #include "core/model_dims.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/top2.cuh"
+#include "kernels/head/sampling_workspace.h"
 
 #include <stdexcept>
 
@@ -697,6 +698,22 @@ void step_sample(const float* logits, std::int32_t vocab, const kernels::Samplin
                  hipStream_t s) {
     sample_kernel<<<1, kThreads, 0, s>>>(logits, vocab, config, position, purpose, out);
     QWR_HIP_CHECK(hipGetLastError());
+}
+void step_sample_tiled(const float* logits, std::int32_t vocab,
+                       const kernels::SamplingConfig* config, const std::int32_t* position,
+                       std::int32_t purpose, std::int32_t* out, void* workspace,
+                       std::size_t workspace_bytes, hipStream_t s) {
+    // Exactness contract: the tiled route mirrors sample_kernel only for temperature > 0; the
+    // caller gates that (the device config cannot be inspected on the host). Tiny test
+    // vocabularies and a missing/short workspace stay on the proven single-CTA route.
+    if (config == nullptr || vocab <= kernels::kSamplerTileItems || vocab > dims::kVocab ||
+        workspace == nullptr ||
+        workspace_bytes < kernels::sampling_workspace_bytes(vocab, 1)) {
+        step_sample(logits, vocab, config, position, purpose, out, s);
+        return;
+    }
+    kernels::sample_plain_topk(logits, vocab, config, position, purpose, out, workspace,
+                               workspace_bytes, s);
 }
 void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,
                            int32_t T, hipStream_t s, const float* dir2, const float* weight2) {
