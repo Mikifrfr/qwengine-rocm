@@ -45,6 +45,14 @@ bool expert_repack_requested() {
     return v != nullptr && std::atoi(v) != 0;
 }
 
+// QWR_ROUTER_BF16: bind `mlp.gate.weight` as the source BF16 tensor (42 MB for the 40 layers)
+// instead of the 84 MB F32 expansion. Read at binding time like the repack flag so the planning
+// pass and the upload pass agree; the default (unset) keeps the F32 bytes unchanged.
+bool router_bf16_requested() {
+    const char* v = std::getenv("QWR_ROUTER_BF16");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
 [[noreturn]] void fail(const std::string& what) {
     throw std::runtime_error("exl3_weights: " + what);
 }
@@ -774,7 +782,11 @@ void bind_qsa(Binder& b, const std::string& prefix, Exl3QsaWeights& a) {
 
 void bind_moe(Binder& b, const std::string& prefix, Exl3MoeWeights& m) {
     const std::string p = prefix + "mlp.";
-    m.router      = bind_f32_view(b, p + "gate.weight", dims::kExperts * dims::kHidden, false);
+    if (router_bf16_requested()) {
+        m.router_bf16 = bind_bf16_view(b, p + "gate.weight", dims::kExperts * dims::kHidden);
+    } else {
+        m.router      = bind_f32_view(b, p + "gate.weight", dims::kExperts * dims::kHidden, false);
+    }
     m.shared_gate = bind_f32_view(b, p + "shared_expert_gate.weight", dims::kHidden, false);
     m.shared_gate_w = bind_exl3_plain(b, p + "shared_expert.gate_proj");
     m.shared_up_w   = bind_exl3_plain(b, p + "shared_expert.up_proj");
@@ -1408,6 +1420,11 @@ Exl3Weights Exl3Weights::load(const std::filesystem::path& model_dir, hipStream_
         fail("placement does not fit: dense " + std::to_string(binder.dense_bytes()) + "/" +
              std::to_string(w.arena_.bytes) + ", cold " + std::to_string(binder.cold_bytes()) +
              "/" + std::to_string(w.cold_arena_.bytes));
+    }
+    if (router_bf16_requested()) {
+        std::printf("[exl3 router] weights=BF16 source (QWR_ROUTER_BF16=1); 42 MB F32 expansion "
+                    "skipped\n");
+        std::fflush(stdout);
     }
     arena_map(binder);
 

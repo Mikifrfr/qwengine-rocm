@@ -109,6 +109,100 @@ __launch_bounds__(Warps * 32) __global__
 }
 
 // ---------------------------------------------------------------------------------------------
+// T=1 router GEMV with wide requests and an exact summation order (QWR_ROUTER_WIDE /
+// QWR_ROUTER_BF16). The f32 router ran one warp per row and issued 8 x 128 B weight loads plus
+// 8 x 64 B activation loads per 1 KB of progress, then drained to vmcnt(0) eight times: it was
+// request-latency bound (A7: 843 cycles per 128 B request, 87 GB/s), not bandwidth bound. Here a
+// lane fetches 16 B of one row (float4 for F32, 8 BF16 for BF16), the warp transposes the 512 B
+// groups through four per-warp LDS slots, and lane j still accumulates elements j, j+32, j+64, ...
+// in that order. The load pattern is therefore 512 B per instruction and 64 -> 16 requests per row
+// (F32) or 64 -> 8 (BF16), while the summation tree is unchanged, so the logits are bit-identical
+// to gemv_float_kernel. The BF16->F32 widening is exact (the checkpoint tensor is BF16), so the
+// bf16-weight variant is bit-identical too.
+template <ggml::GgmlType T, int Warps = kGemvWarps, int Batch = 4>
+__launch_bounds__(Warps * 32) __global__ void gemv_float_wide_kernel(
+    const void* __restrict__ w, const Bf16* __restrict__ x, std::int32_t k, std::int32_t n,
+    float* __restrict__ out) {
+    static_assert(T == GgmlType::F32 || T == GgmlType::BF16);
+    constexpr int kPerLane = (T == GgmlType::F32) ? 4 : 8;  // 16 B of weights per lane
+    constexpr int kGroup   = 32 * kPerLane;                // 128 F32 / 256 BF16 elements
+    constexpr int kRound   = Batch * kGroup;
+    // uint4 for both types: a float4 aggregate batch spilled to scratch on the F32 instantiation,
+    // the raw 16 B vector stays in VGPRs (F32 rows are a bit copy into the float slot).
+    using Vec = uint4;
+
+    extern __shared__ float smem[];
+    float* sx = smem;                 // [k] activation row, BF16 widened once per CTA
+    float* sw = smem + k;             // [Warps][Batch][kGroup] transposed weight groups
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    // Stage the single activation row once per CTA (8 BF16 per thread per pass). The tail keeps a
+    // k that is not a whole multiple of the CTA width correct.
+    for (int base = 0; base < k; base += (Warps * 32) * 8) {
+        const int i = base + tid * 8;
+        if (i + 8 <= k) {
+            const uint4 raw  = *reinterpret_cast<const uint4*>(x + i);
+            const float2 a0  = bf16x2_bits_to_float2(raw.x);
+            const float2 a1  = bf16x2_bits_to_float2(raw.y);
+            const float2 a2  = bf16x2_bits_to_float2(raw.z);
+            const float2 a3  = bf16x2_bits_to_float2(raw.w);
+            *reinterpret_cast<float4*>(sx + i) = make_float4(a0.x, a0.y, a1.x, a1.y);
+            *reinterpret_cast<float4*>(sx + i + 4) = make_float4(a2.x, a2.y, a3.x, a3.y);
+        } else {
+            for (int j = 0; i + j < k; ++j) sx[i + j] = bf16_to_float_d(x[i + j]);
+        }
+    }
+    __syncthreads();
+
+    const int row = static_cast<int>(blockIdx.x) * Warps + warp;
+    if (row >= n) return;
+    const float* row_f = static_cast<const float*>(w) + static_cast<std::int64_t>(row) * k;
+    const Bf16* row_b  = reinterpret_cast<const Bf16*>(w) + static_cast<std::int64_t>(row) * k;
+    float* slot        = sw + warp * (Batch * kGroup);
+    float partial      = 0.0f;
+
+    for (int base = 0; base < k; base += kRound) {
+        // One 512 B load per group and lane, staged straight into the warp's transpose slots so no
+        // vector needs to stay live across the fence.
+#pragma unroll
+        for (int g = 0; g < Batch; ++g) {
+            const int at = base + g * kGroup + kPerLane * lane;
+            if constexpr (T == GgmlType::F32) {
+                *reinterpret_cast<Vec*>(slot + g * kGroup + kPerLane * lane) =
+                    *reinterpret_cast<const Vec*>(row_f + at);
+            } else {
+                const Vec raw = *reinterpret_cast<const Vec*>(row_b + at);
+                const float2 y0 = bf16x2_bits_to_float2(raw.x);
+                const float2 y1 = bf16x2_bits_to_float2(raw.y);
+                const float2 y2 = bf16x2_bits_to_float2(raw.z);
+                const float2 y3 = bf16x2_bits_to_float2(raw.w);
+                *reinterpret_cast<float4*>(slot + g * kGroup + kPerLane * lane) =
+                    make_float4(y0.x, y0.y, y1.x, y1.y);
+                *reinterpret_cast<float4*>(slot + g * kGroup + kPerLane * lane + 4) =
+                    make_float4(y2.x, y2.y, y3.x, y3.y);
+            }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int g = 0; g < Batch; ++g) {
+#pragma unroll
+            for (int t = 0; t < kPerLane; ++t) {
+                const int idx = base + g * kGroup + lane + 32 * t;
+                partial += slot[g * kGroup + lane + 32 * t] * sx[idx];
+            }
+        }
+        // WAR fence: the next round reuses this warp's slots.
+        __syncwarp();
+    }
+
+    partial = warp_sum(partial);
+    if (lane == 0) out[row] = partial;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Prefill: dequantize-to-BF16 tiles + 16x16x16 WMMA, FP32 accumulate.
 
 inline constexpr int kPrefillWarps = 4;
@@ -492,6 +586,38 @@ void linear_q(const hip_bfloat16* x, std::int32_t tokens, const QWeight& weight,
         throw std::invalid_argument(std::string("linear_q: unsupported ggml type ") +
                                     std::to_string(static_cast<std::uint32_t>(weight.type)));
     }
+}
+
+bool router_gemv_wide(const QWeight& weight, const Bf16* x, float* out, hipStream_t stream) {
+    if (weight.data == nullptr || x == nullptr || out == nullptr) return false;
+    if (weight.n <= 0 || weight.k <= 0) return false;
+    if ((reinterpret_cast<std::uintptr_t>(weight.data) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(x) & 15u) != 0) {
+        return false;
+    }
+    const unsigned grid =
+        static_cast<unsigned>((weight.n + kGemvWarps - 1) / kGemvWarps);
+    if (weight.type == GgmlType::F32) {
+        // Batch 4: four 128-element transpose slots per warp + the widened activation row.
+        if ((weight.k % (4 * 128)) != 0) return false;
+        const std::size_t smem =
+            static_cast<std::size_t>(weight.k) * sizeof(float) +
+            std::size_t(kGemvWarps) * 4 * 128 * sizeof(float);
+        gemv_float_wide_kernel<GgmlType::F32><<<grid, kGemvBlockThreads, smem, stream>>>(
+            weight.data, x, weight.k, weight.n, out);
+        return true;
+    }
+    if (weight.type == GgmlType::BF16) {
+        // Batch 4: four 256-element transpose slots per warp + the widened activation row.
+        if ((weight.k % (4 * 256)) != 0) return false;
+        const std::size_t smem =
+            static_cast<std::size_t>(weight.k) * sizeof(float) +
+            std::size_t(kGemvWarps) * 4 * 256 * sizeof(float);
+        gemv_float_wide_kernel<GgmlType::BF16><<<grid, kGemvBlockThreads, smem, stream>>>(
+            weight.data, x, weight.k, weight.n, out);
+        return true;
+    }
+    return false;
 }
 
 }  // namespace qwr::kernels

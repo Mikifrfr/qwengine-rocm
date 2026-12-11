@@ -103,4 +103,11 @@ void linear_q(const Bf16* x, std::int32_t tokens, const QWeight& weight,
               const LinearEpilogueParams& epilogue, void* workspace, std::size_t workspace_bytes,
               hipStream_t stream);
 
+// Router GEMV with wide LDS-transposed requests (T = 1, F32/BF16 weights): one row per warp, a
+// 512 B weight read per warp instruction, and the same per-lane summation order as
+// gemv_float_kernel, so the F32 logits are bit-identical and the BF16 logits are bit-identical
+// because the source is BF16. Returns false (launching nothing) when the type, k or alignment
+// does not fit; the caller then uses linear_q().
+bool router_gemv_wide(const QWeight& weight, const Bf16* x, float* out, hipStream_t stream);
+
 }  // namespace qwr::kernels

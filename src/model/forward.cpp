@@ -61,6 +61,20 @@ QWeight bf16_weight(const Bf16View& v, std::int32_t n, std::int32_t k) {
                    reinterpret_cast<const Bf16*>(v.data)};
 }
 
+// QWR_ROUTER_WIDE: use the wide-request, exact-order router GEMV (F32 or BF16 weights).
+// QWR_ROUTER_BF16: store the router as the checkpoint's BF16 bytes and pair it with the wide
+// kernel by default. An explicit QWR_ROUTER_WIDE=0 keeps the generic lane-strided kernel (that is
+// the bf16-storage-only control from A7). Both unset keeps the historical f32 path byte-identical.
+bool router_wide_enabled() {
+    static const bool wide = [] {
+        const char* v = std::getenv("QWR_ROUTER_WIDE");
+        if (v != nullptr) return std::atoi(v) != 0;
+        const char* b = std::getenv("QWR_ROUTER_BF16");
+        return b != nullptr && std::atoi(b) != 0;
+    }();
+    return wide;
+}
+
 // QWR_DEBUG_GR=1 prints the RMS of the gated-residual intermediates (kept in the tree because it
 // is the fastest way to isolate an EXL3 GR mismatch from an attention/MoE mismatch).
 void debug_rms(const char* tag, const void* data, std::size_t count, bool bf16, hipStream_t s) {
@@ -697,8 +711,19 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     }
     auto mark = [&](int i) { if (prof_on) (void)hipEventRecord(ev[i], s); };
     mark(0);
-    linear(f32_weight(w.router, dims::kExperts, dims::kHidden), ws.mix_bf16, T,
-           k::linear_store_f32(ws.router), s);
+    // QWR_ROUTER_BF16 binds the router as BF16; the T=1 wide kernel keeps the exact per-lane
+    // order, so its logits are bit-identical to the f32 path with either weight format.
+    const bool router_bf16 = w.router_bf16.valid();
+    const QWeight router_w =
+        router_bf16 ? bf16_weight(w.router_bf16, dims::kExperts, dims::kHidden)
+                    : f32_weight(w.router, dims::kExperts, dims::kHidden);
+    bool router_wide = false;
+    if (router_wide_enabled() && T == 1) {
+        router_wide = k::router_gemv_wide(router_w, ws.mix_bf16, ws.router, s);
+    }
+    if (!router_wide) {
+        linear(router_w, ws.mix_bf16, T, k::linear_store_f32(ws.router), s);
+    }
     mark(1);
     k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
     mark(2);
