@@ -358,7 +358,9 @@ int main() {
         hipFree(dv32b); hipFree(di32b);
     }
 
-    // ---- wide draft q: normalization, gate, point mass, support coverage ----------
+    // ---- W5 calibrated wide draft q ------------------------------------------------
+    // g = 0 makes the selector score exactly the candidate logit, so the kernel's q can be
+    // compared against a CPU softmax and the acceptance proxy is independent of the codebooks.
     {
         constexpr int vocab = 64, rank = 256, slots = 2, sup = 32;
         std::mt19937 rng(31);
@@ -368,15 +370,14 @@ int main() {
         for (auto& v : succf) v = dist(rng);
         auto predq = make_q8_0(predf, vocab, rank);
         auto succq = make_q8_0(succf, vocab, rank);
-        // g = 0 makes the selector score exactly the candidate logit, so the CPU q reference is
-        // softmax(topv / T) and the support-coverage check is independent of the codebooks.
         std::vector<float> g(std::size_t(slots) * rank, 0.0f);
         std::vector<float> topv(std::size_t(slots) * sup), topv16(std::size_t(slots) * 16);
         std::vector<std::int32_t> topi(std::size_t(slots) * sup), topi16(std::size_t(slots) * 16);
         for (int s = 0; s < slots; ++s) {
             for (int j = 0; j < sup; ++j) {
                 topi[std::size_t(s) * sup + j] = (s * 32 + j) % vocab;
-                topv[std::size_t(s) * sup + j] = 4.0f - 0.02f * float(j);  // sorted, shallow decay
+                // Shallow descending 32-way distribution: top-20 carries ~79% of the mass.
+                topv[std::size_t(s) * sup + j] = 3.0f - 0.05f * float(j);
                 if (j < 16) {
                     topi16[std::size_t(s) * 16 + j] = topi[std::size_t(s) * sup + j];
                     topv16[std::size_t(s) * 16 + j] = topv[std::size_t(s) * sup + j];
@@ -389,7 +390,7 @@ int main() {
         std::int32_t *ddrafts = nullptr, *ddrafts16 = nullptr;
         std::uint32_t* dseq32 = nullptr;
         qwr::kernels::SamplingConfig* dcfg = nullptr;
-        qwr::kernels::DFlashDraftProposal* dprops = nullptr;
+        qwr::kernels::DraftDistribution* dprops = nullptr;
         CHECK(hipMalloc(&dpred, predq.size()) == hipSuccess);
         CHECK(hipMalloc(&dsucc, succq.size()) == hipSuccess);
         CHECK(hipMalloc(&dg, g.size() * 4) == hipSuccess);
@@ -403,7 +404,7 @@ int main() {
         CHECK(hipMalloc(&dcfg, sizeof(qwr::kernels::SamplingConfig)) == hipSuccess);
         CHECK(hipMalloc(&ddrafts, slots * 4) == hipSuccess);
         CHECK(hipMalloc(&ddrafts16, slots * 4) == hipSuccess);
-        CHECK(hipMalloc(&dprops, slots * sizeof(qwr::kernels::DFlashDraftProposal)) == hipSuccess);
+        CHECK(hipMalloc(&dprops, slots * sizeof(qwr::kernels::DraftDistribution)) == hipSuccess);
         CHECK(hipMemcpy(dpred, predq.data(), predq.size(), hipMemcpyHostToDevice) == hipSuccess);
         CHECK(hipMemcpy(dsucc, succq.data(), succq.size(), hipMemcpyHostToDevice) == hipSuccess);
         CHECK(hipMemcpy(dg, g.data(), g.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
@@ -420,38 +421,86 @@ int main() {
                                34 * (rank / 32), nullptr, nullptr};
         qwr::kernels::DFMat sm{dsucc, qwr::kernels::DFType::Q8_0, vocab, rank,
                                34 * (rank / 32), nullptr, nullptr};
+
+        // CPU reference: softmax(topv/T) -> stable descending order -> min(20, top_k) cap ->
+        // min_p / top_p exactly like the plain sampler -> renormalize.
+        auto ref_q = [&](int s, double temp, int top_k, double min_p, double top_p,
+                         std::vector<std::int32_t>& rid, std::vector<double>& rpr) {
+            std::vector<int> ord(sup);
+            for (int j = 0; j < sup; ++j) ord[std::size_t(j)] = j;
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                return topv[std::size_t(s) * sup + a] > topv[std::size_t(s) * sup + b];
+            });
+            int cap = std::min<int>(qwr::kernels::kDflashDraftQCap, sup);
+            if (top_k > 0 && top_k < cap) cap = top_k;
+            const double mx = double(topv[std::size_t(s) * sup + ord[0]]);
+            std::vector<double> e(sup);
+            for (int j = 0; j < sup; ++j) {
+                e[std::size_t(j)] =
+                    std::exp((double(topv[std::size_t(s) * sup + ord[std::size_t(j)]]) - mx) / temp);
+            }
+            double cap_sum = 0.0;
+            for (int j = 0; j < cap; ++j) cap_sum += e[std::size_t(j)];
+            const double min_thresh = min_p > 0.0 ? min_p * e[0] : -1.0;
+            const double tp_target  = top_p * cap_sum;
+            double cum = 0.0;
+            int n = 0;
+            for (int j = 0; j < cap; ++j) {
+                if (min_thresh >= 0.0 && e[std::size_t(j)] < min_thresh) break;
+                cum += e[std::size_t(j)];
+                n = j + 1;
+                if (top_p < 1.0 && cum >= tp_target) break;
+            }
+            if (n < 1) n = 1;
+            double sum = 0.0;
+            for (int j = 0; j < n; ++j) sum += e[std::size_t(j)];
+            rid.clear();
+            rpr.clear();
+            for (int j = 0; j < n; ++j) {
+                rid.push_back(topi[std::size_t(s) * sup + ord[std::size_t(j)]]);
+                rpr.push_back(e[std::size_t(j)] / sum);
+            }
+        };
+
         qwr::kernels::SamplingConfig cfg{};
         cfg.temperature = 1.0f;
+        cfg.top_k       = 20;
         cfg.seed        = 42;
-        CHECK(hipMemcpy(dcfg, &cfg, sizeof(cfg), hipMemcpyHostToDevice) == hipSuccess);
-#ifdef _WIN32
-        _putenv_s("QWR_DFLASH_DRAFT_TOPK", "1");
-#else
-        setenv("QWR_DFLASH_DRAFT_TOPK", "1", 1);
-#endif
-        CHECK(qwr::kernels::dflash_draft_topk_support() == 32);
-        qwr::kernels::dflash_select_candidates_topk(dtv, dti, sup, dg, pm, sm, danchor, dfrontier,
-                                                    dseq32, dcfg, slots, ddrafts, dprops, nullptr);
-        CHECK(hipDeviceSynchronize() == hipSuccess);
-        std::vector<qwr::kernels::DFlashDraftProposal> prop(slots);
-        std::vector<std::int32_t> drafts32(slots);
-        CHECK(hipMemcpy(prop.data(), dprops, slots * sizeof(prop[0]), hipMemcpyDeviceToHost) ==
-              hipSuccess);
-        CHECK(hipMemcpy(drafts32.data(), ddrafts, slots * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        auto run_wide = [&](int support, const float* vals, const std::int32_t* ids) {
+            CHECK(hipMemcpy(dcfg, &cfg, sizeof(cfg), hipMemcpyHostToDevice) == hipSuccess);
+            qwr::kernels::dflash_select_candidates_topk(vals, ids, support, dg, pm, sm, danchor,
+                                                        dfrontier, dseq32, dcfg, slots, ddrafts,
+                                                        dprops, nullptr);
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+        };
+        auto read_back = [&](std::vector<qwr::kernels::DraftDistribution>& prop,
+                             std::vector<std::int32_t>& drafts) {
+            CHECK(hipMemcpy(prop.data(), dprops,
+                            slots * sizeof(qwr::kernels::DraftDistribution),
+                            hipMemcpyDeviceToHost) == hipSuccess);
+            CHECK(hipMemcpy(drafts.data(), ddrafts, slots * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        };
+
+        // [1] T = 1: q is the plain sampler's top-20 of the 32 candidates, normalized and sorted.
+        run_wide(sup, dtv, dti);
+        std::vector<qwr::kernels::DraftDistribution> prop(slots);
+        std::vector<std::int32_t> drafts_wide(slots);
+        read_back(prop, drafts_wide);
         for (int s = 0; s < slots; ++s) {
-            CHECK(prop[std::size_t(s)].n == 32);
+            const auto& q = prop[std::size_t(s)];
+            CHECK(q.n == qwr::kernels::kDflashDraftQCap);
             double sum = 0.0;
-            for (int c = 0; c < prop[std::size_t(s)].n; ++c) {
-                const float pr = prop[std::size_t(s)].probs[c];
-                if (!(pr >= 0.0f)) { std::printf("FAIL wide q negative prob\n"); ++g_fail; }
+            for (int c = 0; c < q.n; ++c) {
+                const float pr = q.probs[c];
+                if (!(pr > 0.0f)) { std::printf("FAIL wide q non-positive prob\n"); ++g_fail; }
                 sum += double(pr);
-                if (c > 0 && prop[std::size_t(s)].probs[c] > prop[std::size_t(s)].probs[c - 1] + 1e-7f) {
-                    std::printf("FAIL wide q not descending at slot %d pos %d\n", s, c);
+                if (c > 0 && q.probs[c] > q.probs[c - 1]) {
+                    std::printf("FAIL wide q not descending slot %d pos %d\n", s, c);
                     ++g_fail;
                 }
                 for (int k = 0; k < c; ++k) {
-                    if (prop[std::size_t(s)].ids[k] == prop[std::size_t(s)].ids[c]) {
-                        std::printf("FAIL wide q duplicate id at slot %d\n", s);
+                    if (q.ids[k] == q.ids[c]) {
+                        std::printf("FAIL wide q duplicate id slot %d\n", s);
                         ++g_fail;
                     }
                 }
@@ -460,127 +509,175 @@ int main() {
                 std::printf("FAIL wide q normalization slot %d: sum %.8f\n", s, sum);
                 ++g_fail;
             }
-            // CPU reference q = softmax(candidate score / T) with the codebook term equal to zero.
-            double mx = -1e30, z = 0.0;
-            for (int j = 0; j < sup; ++j) mx = std::max(mx, double(topv[std::size_t(s) * sup + j]));
-            for (int j = 0; j < sup; ++j) z += std::exp((double(topv[std::size_t(s) * sup + j]) - mx) /
-                                                        double(cfg.temperature));
-            for (int c = 0; c < prop[std::size_t(s)].n; ++c) {
-                int j = -1;
-                for (int k = 0; k < sup; ++k) {
-                    if (topi[std::size_t(s) * sup + k] == prop[std::size_t(s)].ids[c]) { j = k; break; }
-                }
-                if (j < 0) { std::printf("FAIL wide q id outside support\n"); ++g_fail; continue; }
-                const double ref = std::exp((double(topv[std::size_t(s) * sup + j]) - mx) /
-                                            double(cfg.temperature)) / z;
-                if (std::fabs(double(prop[std::size_t(s)].probs[c]) - ref) > 2e-5) {
-                    std::printf("FAIL wide q prob slot %d pos %d got %.7f ref %.7f\n", s, c,
-                                double(prop[std::size_t(s)].probs[c]), ref);
+            std::vector<std::int32_t> rid;
+            std::vector<double> rpr;
+            ref_q(s, 1.0, 20, 0.0, 1.0, rid, rpr);
+            CHECK(q.n == int(rid.size()));
+            for (int c = 0; c < q.n; ++c) {
+                if (q.ids[c] != rid[std::size_t(c)]) {
+                    std::printf("FAIL wide q id slot %d pos %d got %d ref %d\n", s, c, q.ids[c],
+                                rid[std::size_t(c)]);
                     ++g_fail;
+                    break;
+                }
+                if (std::fabs(double(q.probs[c]) - rpr[std::size_t(c)]) > 2e-5) {
+                    std::printf("FAIL wide q prob slot %d pos %d got %.7f ref %.7f\n", s, c,
+                                double(q.probs[c]), rpr[std::size_t(c)]);
+                    ++g_fail;
+                    break;
                 }
             }
-            // The drawn draft must be one of the exported support entries.
+            // The drawn draft must be an exported entry with positive mass (q is the draw law).
             bool found = false;
-            for (int c = 0; c < prop[std::size_t(s)].n; ++c) {
-                if (prop[std::size_t(s)].ids[c] == drafts32[std::size_t(s)] &&
-                    prop[std::size_t(s)].probs[c] > 0.0f) {
-                    found = true;
-                }
+            for (int c = 0; c < q.n; ++c) {
+                if (q.ids[c] == drafts_wide[std::size_t(s)] && q.probs[c] > 0.0f) found = true;
             }
             CHECK(found);
+            // top_k truncation: no candidate beyond rank 19 may appear.
+            for (int c = 0; c < q.n; ++c) {
+                bool in_top20 = false;
+                for (int j = 0; j < qwr::kernels::kDflashDraftQCap; ++j) {
+                    if (q.ids[c] == topi[std::size_t(s) * sup + j]) in_top20 = true;
+                }
+                if (!in_top20) { std::printf("FAIL wide q escaped top-20\n"); ++g_fail; break; }
+            }
 
-            // Support coverage against a synthetic target that puts all of its mass on draft
-            // ranks 16..31. The legacy 16-candidate q cannot propose those tokens at all; the
-            // 32-candidate q covers the full target mass (coverage) and accepts its share of it.
-            std::vector<double> tl(vocab, -10.0), p(vocab, 0.0);
+            // Acceptance proxy with the ideal target p = softmax(same 32 candidates / T): q is the
+            // top-20 restriction of p, so alpha = sum min(p,q) = p(top-20) exactly.
+            double z32 = 0.0, mx32 = -1e30;
+            for (int j = 0; j < sup; ++j) mx32 = std::max(mx32, double(topv[std::size_t(s) * sup + j]));
             for (int j = 0; j < sup; ++j) {
-                tl[std::size_t(topi[std::size_t(s) * sup + j])] = (j < 16) ? -3.0 : 3.0;
+                z32 += std::exp(double(topv[std::size_t(s) * sup + j]) - mx32);
             }
-            double pmx = -1e30, pz = 0.0;
-            for (double v : tl) pmx = std::max(pmx, v);
-            for (int v = 0; v < vocab; ++v) p[std::size_t(v)] = std::exp(tl[std::size_t(v)] - pmx);
-            for (double v : p) pz += v;
-            for (double& v : p) v /= pz;
-            double cov32 = 0.0, cov16 = 0.0, alpha32 = 0.0, alpha16 = 0.0;
-            for (int c = 0; c < prop[std::size_t(s)].n; ++c) {
-                cov32 += p[std::size_t(prop[std::size_t(s)].ids[c])];
-                alpha32 += std::min(p[std::size_t(prop[std::size_t(s)].ids[c])],
-                                    double(prop[std::size_t(s)].probs[c]));
+            double cov20 = 0.0, alpha = 0.0;
+            for (int c = 0; c < q.n; ++c) {
+                int j = -1;
+                for (int k = 0; k < sup; ++k) {
+                    if (topi[std::size_t(s) * sup + k] == q.ids[c]) { j = k; break; }
+                }
+                if (j < 0) { std::printf("FAIL wide q id outside support\n"); ++g_fail; continue; }
+                const double pj = std::exp(double(topv[std::size_t(s) * sup + j]) - mx32) / z32;
+                cov20 += pj;
+                alpha += std::min(pj, double(q.probs[c]));
             }
-            double mx16 = -1e30, z16 = 0.0;
-            for (int j = 0; j < 16; ++j) mx16 = std::max(mx16, double(topv16[std::size_t(s) * 16 + j]));
-            for (int j = 0; j < 16; ++j) {
-                z16 += std::exp((double(topv16[std::size_t(s) * 16 + j]) - mx16) /
-                                double(cfg.temperature));
-            }
-            for (int j = 0; j < 16; ++j) {
-                const double qj = std::exp((double(topv16[std::size_t(s) * 16 + j]) - mx16) /
-                                           double(cfg.temperature)) / z16;
-                const std::int32_t id = topi16[std::size_t(s) * 16 + j];
-                cov16 += p[std::size_t(id)];
-                alpha16 += std::min(p[std::size_t(id)], qj);
-            }
-            if (!(cov32 > 0.99 && cov16 < 0.6 && alpha32 > 0.35 && alpha16 < 0.01)) {
-                std::printf("FAIL support coverage slot %d cov32 %.4f cov16 %.4f a32 %.4f a16 %.4f\n",
-                            s, cov32, cov16, alpha32, alpha16);
+            // Synthetic shallow drafter: top-20 covers ~79% of the 32-way mass. This is the
+            // unit-test form of the acceptance model, not the real 15.4% case.
+            if (!(cov20 > 0.75 && std::fabs(alpha - cov20) < 2e-5)) {
+                std::printf("FAIL acceptance proxy slot %d cov20 %.4f alpha %.4f\n", s, cov20,
+                            alpha);
                 ++g_fail;
             }
         }
 
-        // Gate off: a 32-wide candidate list still scores only the first 16 and must reproduce the
-        // legacy sampled draft stream exactly.
-#ifdef _WIN32
-        _putenv_s("QWR_DFLASH_DRAFT_TOPK", "0");
-#else
-        setenv("QWR_DFLASH_DRAFT_TOPK", "0", 1);
-#endif
-        CHECK(qwr::kernels::dflash_draft_topk_support() == 16);
-        qwr::kernels::dflash_select_candidates_topk(dtv, dti, sup, dg, pm, sm, danchor, dfrontier,
-                                                    dseq32, dcfg, slots, ddrafts, dprops, nullptr);
-        qwr::kernels::dflash_select_candidates(dtv16, dti16, dg, pm, sm, danchor, dfrontier, dseq32,
-                                               dcfg, slots, ddrafts16, nullptr, nullptr);
-        CHECK(hipDeviceSynchronize() == hipSuccess);
-        CHECK(hipMemcpy(prop.data(), dprops, slots * sizeof(prop[0]), hipMemcpyDeviceToHost) ==
-              hipSuccess);
-        std::vector<std::int32_t> drafts_off(slots), drafts_legacy(slots);
-        CHECK(hipMemcpy(drafts_off.data(), ddrafts, slots * 4, hipMemcpyDeviceToHost) == hipSuccess);
-        CHECK(hipMemcpy(drafts_legacy.data(), ddrafts16, slots * 4, hipMemcpyDeviceToHost) ==
-              hipSuccess);
+        // [2] Temperature scaling: T = 2 matches the CPU reference (same sort, same cap).
+        cfg.temperature = 2.0f;
+        run_wide(sup, dtv, dti);
+        read_back(prop, drafts_wide);
         for (int s = 0; s < slots; ++s) {
-            CHECK(prop[std::size_t(s)].n == 16);
-            CHECK(drafts_off[std::size_t(s)] == drafts_legacy[std::size_t(s)]);
+            std::vector<std::int32_t> rid;
+            std::vector<double> rpr;
+            ref_q(s, 2.0, 20, 0.0, 1.0, rid, rpr);
+            CHECK(prop[std::size_t(s)].n == int(rid.size()));
+            for (int c = 0; c < prop[std::size_t(s)].n; ++c) {
+                if (std::fabs(double(prop[std::size_t(s)].probs[c]) - rpr[std::size_t(c)]) > 2e-5) {
+                    std::printf("FAIL T=2 q prob slot %d pos %d\n", s, c);
+                    ++g_fail;
+                    break;
+                }
+            }
         }
 
-        // Greedy: the 32-wide walk scores the native top-16 prefix, emits an explicit point mass,
-        // and must reproduce the legacy greedy drafts exactly.
-#ifdef _WIN32
-        _putenv_s("QWR_DFLASH_DRAFT_TOPK", "1");
-#else
-        setenv("QWR_DFLASH_DRAFT_TOPK", "1", 1);
-#endif
+        // [3] top_k < 20 and top_p truncate exactly like the plain sampler.
+        cfg.temperature = 1.0f;
+        cfg.top_k       = 5;
+        run_wide(sup, dtv, dti);
+        read_back(prop, drafts_wide);
+        for (int s = 0; s < slots; ++s) {
+            std::vector<std::int32_t> rid;
+            std::vector<double> rpr;
+            ref_q(s, 1.0, 5, 0.0, 1.0, rid, rpr);
+            CHECK(prop[std::size_t(s)].n == 5);
+            CHECK(prop[std::size_t(s)].n == int(rid.size()));
+            for (int c = 0; c < prop[std::size_t(s)].n; ++c) {
+                if (prop[std::size_t(s)].ids[c] != rid[std::size_t(c)]) {
+                    std::printf("FAIL top_k=5 q id slot %d pos %d\n", s, c);
+                    ++g_fail;
+                    break;
+                }
+            }
+        }
+        cfg.top_k = 20;
+        cfg.top_p = 0.5f;
+        run_wide(sup, dtv, dti);
+        read_back(prop, drafts_wide);
+        for (int s = 0; s < slots; ++s) {
+            std::vector<std::int32_t> rid;
+            std::vector<double> rpr;
+            ref_q(s, 1.0, 20, 0.0, 0.5, rid, rpr);
+            CHECK(prop[std::size_t(s)].n == int(rid.size()));
+            for (int c = 0; c < prop[std::size_t(s)].n; ++c) {
+                if (prop[std::size_t(s)].ids[c] != rid[std::size_t(c)] ||
+                    std::fabs(double(prop[std::size_t(s)].probs[c]) - rpr[std::size_t(c)]) > 2e-5) {
+                    std::printf("FAIL top_p=0.5 q mismatch slot %d pos %d\n", s, c);
+                    ++g_fail;
+                    break;
+                }
+            }
+        }
+        cfg.top_p = 1.0f;
+
+        // [4] support = 16: q is capped at 16 (no reads past the legacy list).
+        run_wide(16, dtv16, dti16);
+        read_back(prop, drafts_wide);
+        for (int s = 0; s < slots; ++s) {
+            CHECK(prop[std::size_t(s)].n == 16);
+            for (int c = 0; c < 16; ++c) {
+                if (prop[std::size_t(s)].ids[c] != topi16[std::size_t(s) * 16 + c]) {
+                    std::printf("FAIL support=16 q id slot %d pos %d\n", s, c);
+                    ++g_fail;
+                    break;
+                }
+            }
+        }
+
+        // [5] Greedy wide walk: native top-16 argmax + explicit point mass, bit-identical tokens
+        // to the legacy greedy selector.
         cfg.temperature = 0.0f;
+        run_wide(sup, dtv, dti);
         CHECK(hipMemcpy(dcfg, &cfg, sizeof(cfg), hipMemcpyHostToDevice) == hipSuccess);
-        qwr::kernels::dflash_select_candidates_topk(dtv, dti, sup, dg, pm, sm, danchor, dfrontier,
-                                                    dseq32, dcfg, slots, ddrafts, dprops, nullptr);
-        qwr::kernels::dflash_select_candidates(dtv16, dti16, dg, pm, sm, danchor, dfrontier, dseq32,
-                                               dcfg, slots, ddrafts16, nullptr, nullptr);
+        qwr::kernels::dflash_select_candidates(dtv16, dti16, dg, pm, sm, danchor, dfrontier,
+                                               dseq32, dcfg, slots, ddrafts16, nullptr, nullptr);
         CHECK(hipDeviceSynchronize() == hipSuccess);
-        CHECK(hipMemcpy(prop.data(), dprops, slots * sizeof(prop[0]), hipMemcpyDeviceToHost) ==
-              hipSuccess);
-        CHECK(hipMemcpy(drafts_off.data(), ddrafts, slots * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        std::vector<std::int32_t> drafts_legacy(slots);
         CHECK(hipMemcpy(drafts_legacy.data(), ddrafts16, slots * 4, hipMemcpyDeviceToHost) ==
               hipSuccess);
+        read_back(prop, drafts_wide);
         for (int s = 0; s < slots; ++s) {
-            CHECK(drafts_off[std::size_t(s)] == drafts_legacy[std::size_t(s)]);
+            CHECK(drafts_wide[std::size_t(s)] == drafts_legacy[std::size_t(s)]);
             CHECK(prop[std::size_t(s)].n == 1);
             CHECK(prop[std::size_t(s)].probs[0] == 1.0f);
-            CHECK(prop[std::size_t(s)].ids[0] == drafts_off[std::size_t(s)]);
+            CHECK(prop[std::size_t(s)].ids[0] == drafts_wide[std::size_t(s)]);
         }
+
+        // [6] The env gate defaults off and flips with QWR_SPEC_SAMPLED.
 #ifdef _WIN32
-        _putenv_s("QWR_DFLASH_DRAFT_TOPK", "");
+        _putenv_s("QWR_SPEC_SAMPLED", "");
 #else
-        unsetenv("QWR_DFLASH_DRAFT_TOPK");
+        unsetenv("QWR_SPEC_SAMPLED");
 #endif
+        CHECK(!qwr::kernels::dflash_spec_sampled_enabled());
+#ifdef _WIN32
+        _putenv_s("QWR_SPEC_SAMPLED", "1");
+#else
+        setenv("QWR_SPEC_SAMPLED", "1", 1);
+#endif
+        CHECK(qwr::kernels::dflash_spec_sampled_enabled());
+#ifdef _WIN32
+        _putenv_s("QWR_SPEC_SAMPLED", "");
+#else
+        unsetenv("QWR_SPEC_SAMPLED");
+#endif
+
         hipFree(dpred); hipFree(dsucc); hipFree(dg); hipFree(dtv); hipFree(dtv16); hipFree(dti);
         hipFree(dti16); hipFree(danchor); hipFree(dfrontier); hipFree(dseq32); hipFree(dcfg);
         hipFree(ddrafts); hipFree(ddrafts16); hipFree(dprops);

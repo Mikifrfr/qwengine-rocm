@@ -1016,6 +1016,23 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
         if (kProfile) check(hipStreamSynchronize(s), "profile dflash layers");
         return std::chrono::steady_clock::now();
     }();
+    // QWR_SPEC_SAMPLED=1 and temperature > 0 select the calibrated sampled path: keep the native
+    // top-32 candidates and let the wide selector emit the plain sampler's top-20 q. Greedy
+    // (temperature <= 0) and the default gate-off path stay on the legacy top-16 exact route.
+    const bool spec_sampled = sampling_cfg != nullptr && sampling_cfg->temperature > 0.0f &&
+                              k::dflash_spec_sampled_enabled();
+    // Wide candidate scratch: ws.logits is unused here on the fused-head path and is already
+    // consumed by the time stage 2 writes on the dense path (same stream, stage 1 completes
+    // first), so S*32 floats + S*32 int32 fit inside it without a new workspace field.
+    float* wide_vals = ws.logits;
+    std::int32_t* wide_ids =
+        ws.logits != nullptr
+            ? reinterpret_cast<std::int32_t*>(ws.logits +
+                                              std::size_t(S) * k::kDflashDraftSupportMax)
+            : nullptr;
+    if (spec_sampled && wide_ids == nullptr) {
+        throw std::runtime_error("dflash_draft_block: no logits scratch for the wide draft list");
+    }
     // Fuse the 166k-vocabulary head with the exact top-16: the head writes one sorted top-16 per
     // 128-column chunk and the merge produces the same ids/values the dense logits did.
     // QWR_TAIL_FUSE=0 (whole tail) or QWR_DFLASH_HEAD_FUSE=0 restores lm_head + topk16.
@@ -1031,25 +1048,43 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
         if (head.n == dims::kVocab && (head.n % 128) == 0) {
             const std::int32_t tiles = head.n / 128;
             lm_head_topk(ws.dflash_n, S, ws.dflash_topk_ws, tiles, s);
-            k::dflash_topk16_merge(ws.dflash_topk_ws, S, tiles, ws.dflash_topk_vals,
-                                   ws.dflash_topk_ids, s);
+            if (spec_sampled) {
+                k::dflash_topk32_merge(ws.dflash_topk_ws, S, tiles, wide_vals, wide_ids, s);
+            } else {
+                k::dflash_topk16_merge(ws.dflash_topk_ws, S, tiles, ws.dflash_topk_vals,
+                                       ws.dflash_topk_ids, s);
+            }
             fused_head = true;
         }
     }
     if (!fused_head) {
         lm_head(ws.dflash_n, S, ws.logits, s);
-        k::dflash_topk16(ws.logits, S, dims::kVocab, nullptr, ws.dflash_topk_ws,
-                         ws.dflash_topk_vals, ws.dflash_topk_ids, s);
+        if (spec_sampled) {
+            k::dflash_topk32(ws.logits, S, dims::kVocab, nullptr, ws.dflash_topk_ws, wide_vals,
+                             wide_ids, k::kDflashDraftSupportMax, s);
+        } else {
+            k::dflash_topk16(ws.logits, S, dims::kVocab, nullptr, ws.dflash_topk_ws,
+                             ws.dflash_topk_vals, ws.dflash_topk_ids, s);
+        }
     }
     const auto qh = [&] {
         if (kProfile) check(hipStreamSynchronize(s), "profile dflash lm_head");
         return std::chrono::steady_clock::now();
     }();
     k::dflash_gemv(df.selector().hidden_projection, ws.dflash_n, S, ws.dflash_g, s);
-    k::dflash_select_candidates(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
-                                df.selector().predecessor_codebook,
-                                df.selector().successor_codebook, anchor_dev, ws.dflash_frontier,
-                                seq_dev, sampling_cfg, S, drafts_out, dists_out, s);
+    if (spec_sampled) {
+        k::dflash_select_candidates_topk(wide_vals, wide_ids, k::kDflashDraftSupportMax,
+                                         ws.dflash_g, df.selector().predecessor_codebook,
+                                         df.selector().successor_codebook, anchor_dev,
+                                         ws.dflash_frontier, seq_dev, sampling_cfg, S, drafts_out,
+                                         dists_out, s);
+    } else {
+        k::dflash_select_candidates(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
+                                    df.selector().predecessor_codebook,
+                                    df.selector().successor_codebook, anchor_dev,
+                                    ws.dflash_frontier, seq_dev, sampling_cfg, S, drafts_out,
+                                    dists_out, s);
+    }
     if (kProfile) {
         check(hipStreamSynchronize(s), "profile dflash draft");
         const auto q1 = std::chrono::steady_clock::now();

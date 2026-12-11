@@ -59,40 +59,37 @@ inline constexpr std::int32_t kDflashTopkTileCapacity =
 inline constexpr std::int32_t kDflashMaxSupplement = 512;
 
 // ---------------------------------------------------------------------------------------------
-// Draft-side proposal support for the exact sampled verifier (Wave 2 / w4-spec-d).
+// Calibrated sampled drafting for the exact speculative verifier (Wave 5 / w5-spec-draft).
 //
-// The selector walk re-scores the draft head's native top-16 candidates. At temperature 1.0 the
-// exact acceptance of a draft token d is min(1, p(d)/q(d)) and the round acceptance is
-// sum_c min(p(c), q(c)), so it is bounded by the target mass that q puts on its support. B1
-// measured p_max ~ 0.15 with a point-mass q: the binding constraint is *which* tokens q can
-// propose, not how q is shaped inside the native 16. The cheap way to widen the support reuses the
-// per-tile top-16 lists the draft head already wrote (kDflashTopkTiles blocks) and merges a global
-// top-32 -- no extra head pass, no full-vocabulary softmax.
+// At temperature 1.0 the exact acceptance of a draft token d drawn from q is min(1, p(d)/q(d));
+// the round acceptance is alpha(p, q) = sum_c min(p(c), q(c)) = 1 - TV(p, q), bounded by the
+// target mass that q covers. The selector walk therefore keeps its native top-32 candidates
+// (merged from the per-tile top-16 lists the fused head already writes) but exports q as the SAME
+// distribution the plain sampler would emit at this temperature:
 //
-// kDflashDraftSupportMax is the widest selector support; kDflashSelectorTopK (16) is the legacy
-// support that every existing caller still gets. The QWR_DFLASH_DRAFT_TOPK=1 gate selects the wide
-// path; with the gate off the walk scores only the native top-16 prefix, which is bit-identical to
-// the legacy candidate set and therefore keeps greedy DFlash tokens unchanged.
+//   1. temperature-scale the 32 selector scores,
+//   2. softmax, sort descending (stable; ids unique),
+//   3. keep min(20, top_k) entries -- the plain sampler's semantic top-20,
+//   4. apply min_p / top_p exactly like `sampling_normalize_support`,
+//   5. renormalize (sum(probs) == 1), then draw the draft token from that q.
+//
+// The draw uses the deterministic per-slot key (frontier + 1 + slot, kSamplePurposeDraft, seq), so
+// q is exactly the distribution the emitted draft was sampled from. QWR_SPEC_SAMPLED=1 enables
+// this path. Default off keeps the legacy top-16 selector, the greedy point mass and every
+// existing DFlash token bit-identical.
 inline constexpr std::int32_t kDflashDraftSupportMax = 32;
 inline constexpr std::int32_t kDflashDraftSupportLegacy = kDflashSelectorTopK;  // 16
+// Plain-sampler semantic cap: sample_kernel ranks exactly K = 20 candidates (top_k >= 20 keeps
+// 20). Keeping this 20 even if DraftDistribution is widened later preserves "q is the plain
+// sampler's distribution".
+inline constexpr std::int32_t kDflashDraftQCap = 20;
+static_assert(kDraftSupport >= kDflashDraftQCap,
+              "DraftDistribution must hold the plain sampler's top-20 q");
 
-// Temperature-scaled draft proposal q exported to the verifier. Layout follows DraftDistribution
-// (n, ids[], probs[]) so a future 32-slot DraftDistribution is layout-compatible:
-//   n == 0                 point mass (legacy contract; q = delta_d)
-//   n == 1, probs[0] == 1  same point mass with the token named explicitly
-//   n > 1                  truncated draft q at the drafter's temperature: sum(probs) == 1,
-//                          ids[] sorted by descending probability, and the entries are exactly
-//                          the weights the draft token was drawn from (q(d) in the verifier).
-struct alignas(16) DFlashDraftProposal {
-    std::int32_t n = 0;
-    std::int32_t ids[kDflashDraftSupportMax] = {};
-    float probs[kDflashDraftSupportMax] = {};
-};
-
-// QWR_DFLASH_DRAFT_TOPK: 1 => 32-candidate draft support for the sampled selector; unset/0/off
-// => legacy top-16 (default, all existing tokens unchanged). Host-only; reads the environment on
-// each call so a test can toggle it without a static-cache reset.
-[[nodiscard]] std::int32_t dflash_draft_topk_support();
+// QWR_SPEC_SAMPLED: 1 => sampled DFlash drafting scores the top-32 candidates, exports the
+// calibrated top-20 q above, and draws the draft from it. Unset/0 => legacy top-16 selection
+// (default; byte-identical tokens). Host-only; read per call so a test can toggle it.
+[[nodiscard]] bool dflash_spec_sampled_enabled();
 
 // ---------------------------------------------------------------------------------------------
 // Weight storage. `DFMat` mirrors one GGUF tensor: `n` output rows, `k` reduction values,
@@ -320,20 +317,21 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               std::int32_t slots, std::int32_t* drafts_out,
                               DraftDistribution* dists_out, hipStream_t stream);
 
-// Wide draft-side selector walk used by the exact sampled verifier. `topk_vals/topk_ids` have
+// Wide draft-side selector walk for the calibrated sampled path. `topk_vals/topk_ids` have
 // stride `support` (16 or kDflashDraftSupportMax) and must be the sorted candidate list from
-// dflash_topk32_merge()/dflash_topk32(). Temperature comes from `config`; the drawn draft is always
-// sampled from the same `probs` array that is exported, so the verifier's q(d) is exact.
+// dflash_topk32_merge()/dflash_topk32(). Temperature, top_k, min_p, top_p and penalties come from
+// `config`.
 //
 // Greedy (config->temperature <= 0): only the native top-16 prefix is scored -- the draft stream is
-// bit-identical to dflash_select_candidates() and a point mass (n = 1, probs[0] = 1) is exported.
-// Sampled: if QWR_DFLASH_DRAFT_TOPK=1 the softmax runs over all `support` candidates and n = support;
-// with the gate off only the first 16 are scored and n = 16 (legacy q).
+// bit-identical to dflash_select_candidates() and an explicit point mass (n = 1, probs[0] = 1) is
+// exported. Sampled: q is the temperature-scaled, min_p/top_p-truncated top-20 of the `support`
+// candidates (see kDflashDraftQCap), sorted by descending probability and renormalized; the drawn
+// draft is exactly an inverse-CDF draw from the same exported q, so the verifier's q(d) is exact.
 void dflash_select_candidates_topk(
     const float* topk_vals, const std::int32_t* topk_ids, std::int32_t support,
     const float* g_proj, const DFMat& pred_cb, const DFMat& succ_cb,
     const std::int32_t* anchor_dev, const std::int32_t* frontier_dev,
     const std::uint32_t* seq_dev, const SamplingConfig* config, std::int32_t slots,
-    std::int32_t* drafts_out, DFlashDraftProposal* proposals_out, hipStream_t stream);
+    std::int32_t* drafts_out, DraftDistribution* dists_out, hipStream_t stream);
 
 }  // namespace qwr::kernels

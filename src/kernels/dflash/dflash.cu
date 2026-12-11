@@ -1387,8 +1387,7 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
     const std::int32_t* __restrict__ anchor_dev, const std::int32_t* __restrict__ frontier_dev,
     const std::uint32_t* __restrict__ seq_dev, const SamplingConfig* __restrict__ cfg_ptr,
     std::int32_t slots, std::int32_t* __restrict__ drafts,
-    DraftDistribution* __restrict__ dists, std::int32_t support, std::int32_t nsel_max,
-    DFlashDraftProposal* __restrict__ props) {
+    DraftDistribution* __restrict__ dists, std::int32_t support) {
     const int r     = int(threadIdx.x);
     const int lane  = r & 31;
     const int warp  = r >> 5;
@@ -1400,16 +1399,17 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
     const bool greedy        = !(cfg.temperature > 0.0f);
     const std::int32_t frontier = *frontier_dev;
     const std::uint32_t seq     = seq_dev ? *seq_dev : 0u;
+    constexpr int kQCap = kDflashDraftQCap < kDraftSupport ? kDflashDraftQCap : kDraftSupport;
     if (r == 0) s_pred = *anchor_dev;
     __syncthreads();
 
     const int block_of = r >> 5;
     const int elem     = r & 31;
-    // `support` is the input stride (16 or 32). The number of candidates actually scored is the
-    // legacy 16 for the greedy walk (so the draft stream is unchanged) and `nsel_max` for a sampled
-    // walk (which the host caps to 16 when QWR_DFLASH_DRAFT_TOPK is off).
+    // `support` is the input stride (16 or 32). The greedy walk always scores the native top-16
+    // prefix so its draft stream is unchanged; a sampled wide walk scores the whole support and
+    // truncates the exported q to kQCap (the plain sampler's top-20 semantics).
     const int stride = Wide ? support : kDflashSelectorTopK;
-    const int nsel   = Wide ? (greedy ? kDflashSelectorTopK : nsel_max) : kDflashSelectorTopK;
+    const int nsel   = Wide ? (greedy ? kDflashSelectorTopK : support) : kDflashSelectorTopK;
 
     for (int i = 0; i < slots; ++i) {
         const std::int32_t pred = s_pred;
@@ -1450,12 +1450,92 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
                 for (int c = 1; c < nsel; ++c) {
                     if (scores[c] > bs) { bs = scores[c]; best = c; }
                 }
-                if (!Wide && dists) dists[i].n = 0;
+                if constexpr (Wide) {
+                    if (dists) {
+                        dists[i].n        = 1;
+                        dists[i].ids[0]   = s_cids[best];
+                        dists[i].probs[0] = 1.0f;
+                    }
+                } else {
+                    if (dists) dists[i].n = 0;
+                }
+            } else if constexpr (Wide) {
+                // ---- W5 calibrated q -------------------------------------------------------
+                // Same semantic truncation as the plain sampler: temperature softmax, descending
+                // sort, top-20 cap (top_k may lower it), min_p then top_p, renormalize. The draw
+                // is an inverse-CDF on the exact exported probabilities.
+                const bool penalties = cfg.presence_penalty != 0.0f ||
+                                       cfg.frequency_penalty != 0.0f;
+                float mx = -INFINITY;
+                for (int c = 0; c < nsel; ++c) {
+                    float s = scores[c];
+                    if (penalties && cfg.token_counts != nullptr) {
+                        const int cc = cfg.token_counts[s_cids[c]];
+                        if (cc > 0) {
+                            s -= cfg.presence_penalty + cfg.frequency_penalty * float(cc);
+                        }
+                    }
+                    scores[c] = s;
+                    mx        = fmaxf(mx, s);
+                }
+                const float inv_t = 1.0f / cfg.temperature;
+                float probs[kDflashDraftSupportMax];
+                for (int c = 0; c < nsel; ++c) probs[c] = __expf((scores[c] - mx) * inv_t);
+
+                int order[kDflashDraftSupportMax];
+                for (int c = 0; c < nsel; ++c) order[c] = c;
+                for (int a = 1; a < nsel; ++a) {  // stable descending sort by probability
+                    const int key = order[a];
+                    int b         = a - 1;
+                    while (b >= 0 && probs[order[b]] < probs[key]) {
+                        order[b + 1] = order[b];
+                        --b;
+                    }
+                    order[b + 1] = key;
+                }
+                int cap = nsel < kQCap ? nsel : kQCap;
+                if (cfg.top_k > 0 && cfg.top_k < cap) cap = cfg.top_k;
+                const float e0           = probs[order[0]];
+                const float min_p_thresh = cfg.min_p > 0.0f ? cfg.min_p * e0 : -1.0f;
+                const bool top_p_active  = cfg.top_p < 1.0f;
+                float cap_sum            = 0.0f;
+                for (int j = 0; j < cap; ++j) cap_sum += probs[order[j]];
+                const float top_p_target = cfg.top_p * cap_sum;
+                float cum                = 0.0f;
+                int n                    = 0;
+                for (int j = 0; j < cap; ++j) {
+                    if (min_p_thresh >= 0.0f && probs[order[j]] < min_p_thresh) break;
+                    cum += probs[order[j]];
+                    n = j + 1;
+                    if (top_p_active && cum >= top_p_target) break;
+                }
+                if (n < 1) n = 1;
+                float ssum = 0.0f;
+                for (int j = 0; j < n; ++j) ssum += probs[order[j]];
+                const float inv = 1.0f / ssum;
+                for (int j = 0; j < n; ++j) probs[order[j]] *= inv;
+
+                const float u = df_uniform(cfg.seed, frontier + 1 + i, kSamplePurposeDraft, seq);
+                float cdf     = 0.0f;
+                int pick      = n - 1;
+                for (int j = 0; j < n; ++j) {
+                    cdf += probs[order[j]];
+                    if (u < cdf) { pick = j; break; }
+                }
+                if (dists) {
+                    dists[i].n = n;
+                    for (int j = 0; j < n; ++j) {
+                        dists[i].ids[j]   = s_cids[order[j]];
+                        dists[i].probs[j] = probs[order[j]];
+                    }
+                }
+                best = order[pick];
             } else {
+                // Legacy sampled path (Wide == false): behaviour and arithmetic unchanged.
                 float mx = scores[0];
                 for (int c = 1; c < nsel; ++c) mx = fmaxf(mx, scores[c]);
                 const float inv_t = 1.0f / cfg.temperature;
-                float probs[Wide ? kDflashDraftSupportMax : kDflashSelectorTopK];
+                float probs[kDflashSelectorTopK];
                 float z = 0.0f;
                 for (int c = 0; c < nsel; ++c) {
                     probs[c] = __expf((scores[c] - mx) * inv_t);
@@ -1463,7 +1543,7 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
                 }
                 const float iz = 1.0f / z;
                 for (int c = 0; c < nsel; ++c) probs[c] *= iz;
-                if (!Wide && dists) {
+                if (dists) {
                     dists[i].n = kDflashSelectorTopK;
                     for (int c = 0; c < kDflashSelectorTopK; ++c) {
                         dists[i].ids[c] = s_cids[c];
@@ -1472,39 +1552,15 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
                 }
                 const float u = df_uniform(cfg.seed, frontier + 1 + i, kSamplePurposeDraft, seq);
                 float cdf = 0.0f;
-                best      = nsel - 1;
-                for (int c = 0; c < nsel; ++c) {
+                best      = kDflashSelectorTopK - 1;
+                for (int c = 0; c < kDflashSelectorTopK; ++c) {
                     cdf += probs[c];
                     if (u < cdf) { best = c; break; }
-                }
-                if (Wide && props) {
-                    // Export exactly the q the draw used, sorted by descending probability.
-                    int order[kDflashDraftSupportMax];
-                    for (int c = 0; c < nsel; ++c) order[c] = c;
-                    for (int a = 1; a < nsel; ++a) {
-                        const int key = order[a];
-                        int b         = a - 1;
-                        while (b >= 0 && probs[order[b]] < probs[key]) {
-                            order[b + 1] = order[b];
-                            --b;
-                        }
-                        order[b + 1] = key;
-                    }
-                    props[i].n = nsel;
-                    for (int c = 0; c < nsel; ++c) {
-                        props[i].ids[c]   = s_cids[order[c]];
-                        props[i].probs[c] = probs[order[c]];
-                    }
                 }
             }
             const std::int32_t chosen = s_cids[best];
             drafts[i] = chosen;
             s_pred    = chosen;
-            if (Wide && props && greedy) {
-                props[i].n        = 1;
-                props[i].ids[0]   = chosen;
-                props[i].probs[0] = 1.0f;
-            }
         }
         __syncthreads();
     }
@@ -1896,10 +1952,9 @@ void dflash_score_supplement(const hip_bfloat16* x, std::int32_t rows, const DFM
         x, rows, lm_head, supp_ids, supp_count_dev, supp_logits);
     QWR_HIP_CHECK(hipGetLastError());
 }
-std::int32_t dflash_draft_topk_support() {
-    const char* env = std::getenv("QWR_DFLASH_DRAFT_TOPK");
-    return (env != nullptr && std::atoi(env) != 0) ? kDflashDraftSupportMax
-                                                  : kDflashDraftSupportLegacy;
+bool dflash_spec_sampled_enabled() {
+    const char* env = std::getenv("QWR_SPEC_SAMPLED");
+    return env != nullptr && std::atoi(env) != 0;
 }
 
 void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_ids,
@@ -1910,7 +1965,7 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               DraftDistribution* dists_out, hipStream_t stream) {
     select_candidates_kernel<false><<<1, 256, 0, stream>>>(
         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
-        slots, drafts_out, dists_out, kDflashSelectorTopK, kDflashSelectorTopK, nullptr);
+        slots, drafts_out, dists_out, kDflashSelectorTopK);
     QWR_HIP_CHECK(hipGetLastError());
 }
 
@@ -1921,20 +1976,16 @@ void dflash_select_candidates_topk(const float* topk_vals, const std::int32_t* t
                                    const std::int32_t* frontier_dev,
                                    const std::uint32_t* seq_dev, const SamplingConfig* config,
                                    std::int32_t slots, std::int32_t* drafts_out,
-                                   DFlashDraftProposal* proposals_out, hipStream_t stream) {
+                                   DraftDistribution* dists_out, hipStream_t stream) {
     if (support != kDflashSelectorTopK && support != kDflashDraftSupportMax) {
         throw std::invalid_argument("dflash_select_candidates_topk: support must be 16 or 32");
     }
-    // The gate only decides how many candidates a *sampled* walk may score. The greedy walk is
-    // pinned to the native top-16 prefix of the (sorted) candidate list and therefore reproduces
-    // dflash_select_candidates() bit-for-bit even when a 32-wide list is supplied.
-    const std::int32_t nsel_max =
-        (support == kDflashDraftSupportMax && dflash_draft_topk_support() == kDflashDraftSupportMax)
-            ? kDflashDraftSupportMax
-            : kDflashSelectorTopK;
+    // The caller owns the QWR_SPEC_SAMPLED gate; this entry point always runs the wide walk. The
+    // greedy walk is pinned to the native top-16 prefix of the (sorted) candidate list and
+    // therefore reproduces dflash_select_candidates() bit-for-bit even with a 32-wide list.
     select_candidates_kernel<true><<<1, 256, 0, stream>>>(
         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
-        slots, drafts_out, nullptr, support, nsel_max, proposals_out);
+        slots, drafts_out, dists_out, support);
     QWR_HIP_CHECK(hipGetLastError());
 }
 
