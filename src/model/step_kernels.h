@@ -511,10 +511,18 @@ void step_greedy_verify_accept_chunks(const kernels::Exl3HeadChunk* chunks, std:
                                       const kernels::SamplingConfig* config,
                                       bool do_mtp_transition, hipStream_t s);
 // Fused raw-greedy draft argmax + optional hidden copy + ar_advance, one workgroup.
+// Gate-off (default) is the legacy greedy walk, byte-identical. When `config != nullptr`,
+// `config->temperature > 0` and QWR_SPEC_SAMPLED=1, the kernel instead draws the draft from the
+// plain sampler's exact top-20 q (temperature, presence/frequency penalties, min_p/top_p) and
+// exports that q (normalized, descending) to `dist`; `position` keys the deterministic draw with
+// kSamplePurposeDraft. With the gate on but a greedy config, `dist` is an explicit point mass
+// (n = 1) instead of n = 0; tokens are unchanged either way.
 void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const std::int32_t* id_map,
                                const float* src_hidden, float* dst_hidden, StepOutDev* out,
                                StepScratch* scratch, kernels::DraftDistribution* dist,
-                               std::int32_t slot, hipStream_t s);
+                               std::int32_t slot, hipStream_t s,
+                               const kernels::SamplingConfig* config = nullptr,
+                               const std::int32_t* position = nullptr);
 
 // Sampled T=1 decode (temperature > 0): top-20 exact, min-p/top-p, counter RNG. One workgroup.
 void step_sample(const float* logits, std::int32_t vocab, const kernels::SamplingConfig* config,

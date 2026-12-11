@@ -26,13 +26,6 @@
 namespace qwr::model {
 namespace k = qwr::kernels;
 
-// The draft proposal the selector exports is the same object the verifier consumes; the widest
-// selector support is the verifier's DraftDistribution width.
-static_assert(sizeof(k::DFlashDraftProposal) == sizeof(k::DraftDistribution),
-              "DFlashDraftProposal must be layout-compatible with DraftDistribution");
-static_assert(k::kDflashDraftSupportMax == k::kDraftSupport,
-              "selector and verifier proposal widths must match");
-
 namespace {
 void check(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
@@ -1023,32 +1016,41 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
         if (kProfile) check(hipStreamSynchronize(s), "profile dflash layers");
         return std::chrono::steady_clock::now();
     }();
-    // Fuse the 166k-vocabulary head with the exact top-16 (or the wide top-32 when
-    // QWR_DFLASH_DRAFT_TOPK=1): the head writes one sorted top-16 per 128-column chunk and the
-    // merge produces the same ids/values the dense logits did. QWR_TAIL_FUSE=0 (whole tail) or
-    // QWR_DFLASH_HEAD_FUSE=0 restores lm_head + topk16.
+    // QWR_SPEC_SAMPLED=1 and temperature > 0 select the calibrated sampled path: keep the native
+    // top-32 candidates and let the wide selector emit the plain sampler's top-20 q. Greedy
+    // (temperature <= 0) and the default gate-off path stay on the legacy top-16 exact route.
+    const bool spec_sampled = sampling_cfg != nullptr && sampling_cfg->temperature > 0.0f &&
+                              k::dflash_spec_sampled_enabled();
+    // Wide candidate scratch: ws.logits is unused here on the fused-head path and is already
+    // consumed by the time stage 2 writes on the dense path (same stream, stage 1 completes
+    // first), so S*32 floats + S*32 int32 fit inside it without a new workspace field.
+    float* wide_vals = ws.logits;
+    std::int32_t* wide_ids =
+        ws.logits != nullptr
+            ? reinterpret_cast<std::int32_t*>(ws.logits +
+                                              std::size_t(S) * k::kDflashDraftSupportMax)
+            : nullptr;
+    if (spec_sampled && wide_ids == nullptr) {
+        throw std::runtime_error("dflash_draft_block: no logits scratch for the wide draft list");
+    }
+    // Fuse the 166k-vocabulary head with the exact top-16: the head writes one sorted top-16 per
+    // 128-column chunk and the merge produces the same ids/values the dense logits did.
+    // QWR_TAIL_FUSE=0 (whole tail) or QWR_DFLASH_HEAD_FUSE=0 restores lm_head + topk16.
     static const bool kFuseHead = [] {
         const char* v = std::getenv("QWR_TAIL_FUSE");
         if (v != nullptr && std::atoi(v) == 0) return false;
         const char* d = std::getenv("QWR_DFLASH_HEAD_FUSE");
         return d == nullptr || std::atoi(d) != 0;
     }();
-    // 16 (legacy, default) or 32 (QWR_DFLASH_DRAFT_TOPK=1). The wide list's first 16 entries are
-    // the legacy list, so the greedy draft stream is unchanged in either case.
-    const std::int32_t support = k::dflash_draft_topk_support();
-    bool wide_support          = support == k::kDflashDraftSupportMax;
     bool fused_head = false;
     if (ctx_.exl3 && kFuseHead && S <= 8) {
         const auto& head = ctx_.exl3->lm_head();
         if (head.n == dims::kVocab && (head.n % 128) == 0) {
             const std::int32_t tiles = head.n / 128;
             lm_head_topk(ws.dflash_n, S, ws.dflash_topk_ws, tiles, s);
-            if (wide_support && tiles >= 2) {
-                k::dflash_topk32_merge(ws.dflash_topk_ws, S, tiles, ws.dflash_topk_vals,
-                                       ws.dflash_topk_ids, s);
+            if (spec_sampled) {
+                k::dflash_topk32_merge(ws.dflash_topk_ws, S, tiles, wide_vals, wide_ids, s);
             } else {
-                // One 128-column tile cannot hold 32 candidates; use the exact legacy width.
-                wide_support = false;
                 k::dflash_topk16_merge(ws.dflash_topk_ws, S, tiles, ws.dflash_topk_vals,
                                        ws.dflash_topk_ids, s);
             }
@@ -1057,10 +1059,9 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
     }
     if (!fused_head) {
         lm_head(ws.dflash_n, S, ws.logits, s);
-        if (wide_support) {
-            k::dflash_topk32(ws.logits, S, dims::kVocab, nullptr, ws.dflash_topk_ws,
-                             ws.dflash_topk_vals, ws.dflash_topk_ids,
-                             k::kDflashDraftSupportMax, s);
+        if (spec_sampled) {
+            k::dflash_topk32(ws.logits, S, dims::kVocab, nullptr, ws.dflash_topk_ws, wide_vals,
+                             wide_ids, k::kDflashDraftSupportMax, s);
         } else {
             k::dflash_topk16(ws.logits, S, dims::kVocab, nullptr, ws.dflash_topk_ws,
                              ws.dflash_topk_vals, ws.dflash_topk_ids, s);
@@ -1071,14 +1072,12 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
         return std::chrono::steady_clock::now();
     }();
     k::dflash_gemv(df.selector().hidden_projection, ws.dflash_n, S, ws.dflash_g, s);
-    if (wide_support) {
-        // Layout-compatible with DraftDistribution (static_assert above); the wide walk exports
-        // exactly the q it drew each draft from, sorted by descending probability.
-        k::dflash_select_candidates_topk(
-            ws.dflash_topk_vals, ws.dflash_topk_ids, support, ws.dflash_g,
-            df.selector().predecessor_codebook, df.selector().successor_codebook, anchor_dev,
-            ws.dflash_frontier, seq_dev, sampling_cfg, S, drafts_out,
-            reinterpret_cast<k::DFlashDraftProposal*>(dists_out), s);
+    if (spec_sampled) {
+        k::dflash_select_candidates_topk(wide_vals, wide_ids, k::kDflashDraftSupportMax,
+                                         ws.dflash_g, df.selector().predecessor_codebook,
+                                         df.selector().successor_codebook, anchor_dev,
+                                         ws.dflash_frontier, seq_dev, sampling_cfg, S, drafts_out,
+                                         dists_out, s);
     } else {
         k::dflash_select_candidates(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                     df.selector().predecessor_codebook,
