@@ -40,6 +40,8 @@ public:
 
     [[nodiscard]] bool mtp() const noexcept { return mtp_; }
     [[nodiscard]] bool dflash() const noexcept { return dflash_; }
+    // Number of MTP drafts produced per round (QWR_MTP_K, clamped to [1, kMtpDrafts]).
+    [[nodiscard]] std::int32_t mtp_k() const noexcept { return mtp_k_; }
 
     void set_sampling(const kernels::SamplingConfig& config);
     StepResult first_token(std::int32_t length);
@@ -52,7 +54,8 @@ private:
     void enqueue_step(std::int32_t T, hipStream_t s, bool draft);
     void enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s, bool transition_done);
     void draft_and_advance(const std::int32_t* position, std::int32_t slot,
-                           kernels::DraftDistribution* dist, hipStream_t s);
+                           kernels::DraftDistribution* dist, hipStream_t s,
+                           const float* src_hidden = nullptr, float* dst_hidden = nullptr);
     StepResult finish(double seconds, bool draft);
 
     ModelRuntime& rt_;
@@ -62,6 +65,7 @@ private:
     bool logit_diagnostics_;
     bool raw_greedy_ = true;
     bool head_fuse_  = true;  // QWR_HEAD_FUSE=0 disables the fused raw-greedy head/verify tail
+    std::int32_t mtp_k_ = 1;  // QWR_MTP_K drafts per round (greedy path); sampled stays at 1
     int32_t bg_fold_ctas_ = 128;
     DeviceBuffer dev_;
     MappedHostBuffer host_;

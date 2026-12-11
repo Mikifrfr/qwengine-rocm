@@ -38,8 +38,6 @@ DevLayout dev_layout() {
     return l;
 }
 constexpr int32_t kDraftPositionOffset = 2;
-// Fast-proof build: one MTP draft per round, exactly verified by the existing greedy verifier.
-constexpr int32_t kMtpOfferedDrafts = 1;
 }  // namespace
 
 StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics,
@@ -54,6 +52,13 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     }
     if (dflash_ && !rt_.has_dflash()) {
         throw std::invalid_argument("StepRunner: DFlash2 requires runtime DFlash2");
+    }
+    if (mtp_) {
+        // QWR_MTP_K extends the greedy MTP producer to a k-draft chain. Default 1 keeps the
+        // T3 single-draft path byte-identical; the sampled path stays single-draft.
+        const char* k_env = std::getenv("QWR_MTP_K");
+        std::int32_t k    = k_env != nullptr ? std::atoi(k_env) : 1;
+        mtp_k_            = std::clamp(k, 1, kMtpDrafts);
     }
     const DevLayout l = dev_layout();
     dev_ = DeviceBuffer(l.total);
@@ -147,6 +152,11 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     Workspace& ws           = rt_.ws();
     const Exl3MtpWeights& m = rt_.exl3_weights().mtp();
     if (!transition_done) step_mtp_transition(in_dev_, out_dev_, T, scratch_, s);
+    // Greedy chain: draft i is the argmax of the MTP layer state at bridge_pos+i. The layer at
+    // bridge_pos consumes the accepted target hidden + next-token embedding; each following
+    // layer consumes the previous MTP hidden (x_ar) + the previous draft token's embedding and
+    // appends its KV/indexer row at ar_positions[i-1]. Verification then runs T = k+1.
+    const std::int32_t offered = raw_greedy_ ? mtp_k_ : 1;
     StepIo bio;
     bio.T         = T;
     bio.tokens    = scratch_->alignment_ids;
@@ -156,31 +166,44 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         // T=1 target step: one full MTP layer at bridge_pos, then argmax over the target head.
         fwd.mtp_layer(m, x_src, bio, s);
         fwd.mtp_final_mixer(m, ws.X_mtp, 1, ws.mix_bf16, s);
+        draft_and_advance(&scratch_->bridge_pos, 0, &dists_->next[0], s,
+                          offered > 1 ? ws.X_mtp : nullptr, offered > 1 ? x_ar_ : nullptr);
+    } else {
+        // Verify round: append the MTP layer's KV/indexer state for the candidate batch, move the
+        // accepted row to row 0, then finish only that row and emit one draft.
+        fwd.mtp_layer_kv_prep(m, x_src, bio, s);
+        step_select_mtp_qsa(ws.q, ws.qkv, ws.q_idx, ws.inj, ws.X_mtp, out_dev_, x_ar_, s);
+        StepIo single;
+        single.T         = 1;
+        single.positions = &scratch_->bridge_pos;
+        single.pass      = Pass::Decode;
+        fwd.mtp_layer_finish_single(m, x_ar_, single, s);
+        fwd.mtp_final_mixer(m, x_ar_, 1, ws.mix_bf16, s);
         draft_and_advance(&scratch_->bridge_pos, 0, &dists_->next[0], s);
-        return;
     }
-    // Verify round: append the MTP layer's KV/indexer state for the candidate batch, move the
-    // accepted row to row 0, then finish only that row and emit one draft.
-    fwd.mtp_layer_kv_prep(m, x_src, bio, s);
-    step_select_mtp_qsa(ws.q, ws.qkv, ws.q_idx, ws.inj, ws.X_mtp, out_dev_, x_ar_, s);
-    StepIo single;
-    single.T         = 1;
-    single.positions = &scratch_->bridge_pos;
-    single.pass      = Pass::Decode;
-    fwd.mtp_layer_finish_single(m, x_ar_, single, s);
-    fwd.mtp_final_mixer(m, x_ar_, 1, ws.mix_bf16, s);
-    draft_and_advance(&scratch_->bridge_pos, 0, &dists_->next[0], s);
+    for (std::int32_t slot = 1; slot < offered; ++slot) {
+        StepIo next;
+        next.T         = 1;
+        next.tokens    = &scratch_->ar_token[slot - 1];
+        next.positions = &scratch_->ar_positions[slot - 1];
+        next.pass      = Pass::Decode;
+        fwd.mtp_layer(m, x_ar_, next, s);
+        fwd.mtp_final_mixer(m, ws.X_mtp, 1, ws.mix_bf16, s);
+        draft_and_advance(&scratch_->ar_positions[slot - 1], slot, &dists_->next[slot], s,
+                          ws.X_mtp, x_ar_);
+    }
 }
 
 void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t slot,
-                                   k::DraftDistribution* dist, hipStream_t s) {
+                                   k::DraftDistribution* dist, hipStream_t s,
+                                   const float* src_hidden, float* dst_hidden) {
     Forward& fwd  = rt_.forward();
     Workspace& ws = rt_.ws();
     const ModelWeights& w = rt_.weights();
     if (raw_greedy_) {
         fwd.lm_head(ws.mix_bf16, 1, ws.logits, s);
-        step_greedy_draft_advance(ws.logits, dims::kVocab, nullptr, nullptr, nullptr, out_dev_,
-                                  scratch_, dist, slot, s);
+        step_greedy_draft_advance(ws.logits, dims::kVocab, nullptr, src_hidden, dst_hidden,
+                                  out_dev_, scratch_, dist, slot, s);
         return;
     }
     fwd.lm_head(ws.mix_bf16, 1, ws.logits, s);
@@ -290,7 +313,8 @@ StepResult StepRunner::finish(double seconds, bool draft) {
         throw std::runtime_error("step produced an invalid token count");
     }
     std::memcpy(r.licensed, out_host_->licensed, sizeof(std::int32_t) * std::size_t(r.count));
-    const std::int32_t max_d = dflash_ ? k::kDflashDraftSlots : kMtpOfferedDrafts;
+    const std::int32_t offered = raw_greedy_ ? mtp_k_ : 1;
+    const std::int32_t max_d = dflash_ ? k::kDflashDraftSlots : offered;
     r.mtp_count              = draft ? max_d : 0;
     if (draft) std::memcpy(r.mtp_drafts, out_host_->mtp_drafts, sizeof(std::int32_t) * std::size_t(max_d));
     if (logit_diagnostics_)
@@ -323,7 +347,7 @@ StepResult StepRunner::first_token(std::int32_t length) {
                 &out_dev_->licensed[0], s);
     step_finish_single(in_dev_, out_dev_, s);
     const bool draft_mtp =
-        mtp_ && raw_greedy_ && rt_.options().max_context - rt_.position() >= kMtpOfferedDrafts;
+        mtp_ && raw_greedy_ && rt_.options().max_context - rt_.position() >= mtp_k_;
     const bool draft_dflash = dflash_ && rt_.options().max_context - rt_.position() >= 1;
     const bool draft        = draft_mtp || draft_dflash;
     if (draft_mtp) {
@@ -351,7 +375,7 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
         throw std::length_error("step exceeds the context capacity");
     }
     const bool draft =
-        (mtp_ && raw_greedy_ && rt_.options().max_context - p0 - T >= kMtpOfferedDrafts) ||
+        (mtp_ && raw_greedy_ && rt_.options().max_context - p0 - T >= mtp_k_) ||
         (dflash_ && rt_.options().max_context - p0 - T >= 1 && raw_greedy_);
     const bool graph = use_graphs_ && ((!mtp_ && !dflash_) || draft);
     hipStream_t s    = rt_.stream();

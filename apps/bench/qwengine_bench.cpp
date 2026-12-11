@@ -13,6 +13,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -437,6 +438,9 @@ int main(int argc, char** argv) {
         std::int32_t done           = 1;
         std::int32_t rounds         = 0;
         std::int32_t accepted_total = 0;
+        std::int32_t drafted_total  = 0;
+        std::array<std::int32_t, qwr::model::kMtpDrafts> slot_offered{};
+        std::array<std::int32_t, qwr::model::kMtpDrafts> slot_accepted{};
         const double t1             = now_s();
         while (done < gen_tokens) {
             std::span<const std::int32_t> drafts;
@@ -448,7 +452,15 @@ int main(int argc, char** argv) {
                 const int k = std::min<int>(step.mtp_count, gen_tokens - done);
                 if (k > 0) drafts = std::span<const std::int32_t>(step.mtp_drafts, std::size_t(k));
             }
+            if (!drafts.empty() && force_drafts == 0) {
+                drafted_total += int(drafts.size());
+            }
+            const int round_offered = force_drafts == 0 ? int(drafts.size()) : 0;
             step = runner.step(anchor, drafts, !drafts.empty() && force_drafts == 0);
+            for (int j = 0; j < round_offered && j < int(slot_offered.size()); ++j) {
+                ++slot_offered[std::size_t(j)];
+                if (step.accepted > j) ++slot_accepted[std::size_t(j)];
+            }
             for (int j = 0; j < step.count; ++j) generated.push_back(step.licensed[j]);
             anchor = step.licensed[step.count - 1];
             done += step.count;
@@ -463,6 +475,15 @@ int main(int argc, char** argv) {
         std::printf("prefill %.3f s (%.1f tok/s), decode %.3f s (%.1f tok/s), accepted %d\n",
                     t_prefill, double(prompt_tokens) / t_prefill, t_decode,
                     double(done) / std::max(1e-9, t_decode), accepted_total);
+        if (mtp && drafted_total > 0) {
+            std::printf("mtp drafted %d, accepted %d (%.1f%%),", drafted_total, accepted_total,
+                        100.0 * double(accepted_total) / double(drafted_total));
+            for (std::size_t j = 0; j < slot_offered.size(); ++j) {
+                if (slot_offered[j] == 0) continue;
+                std::printf(" slot%zu %d/%d", j + 1, slot_accepted[j], slot_offered[j]);
+            }
+            std::printf("\n");
+        }
         if (print_tokens) {
             std::printf("tokens:");
             for (std::int32_t id : generated) std::printf(" %d", id);

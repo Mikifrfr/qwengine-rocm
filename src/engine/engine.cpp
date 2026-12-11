@@ -299,7 +299,7 @@ void Engine::Impl::start_runtime() {
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_hip_graph, mtp,
                                                   /*logit_diagnostics=*/false, dflash);
     runner_->warmup_graphs();
-    const int source_cap = mtp ? 1
+    const int source_cap = mtp ? runner_->mtp_k()
                                : dflash ? engine::SpeculationController::kMaxDflashDrafts
                                         : engine::SpeculationController::kMaxMtpDrafts;
     const int max_mtp = options.speculative.max_mtp_drafts == 0
