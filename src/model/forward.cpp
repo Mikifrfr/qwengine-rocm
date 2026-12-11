@@ -700,32 +700,60 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     linear(f32_weight(w.router, dims::kExperts, dims::kHidden), ws.mix_bf16, T,
            k::linear_store_f32(ws.router), s);
     mark(1);
-    k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
-    mark(2);
-    exl3_linear(w.shared_gate_w, ws.mix_bf16, T, k::linear_store_bf16(ws.shared_h), s);
-    mark(3);
-    exl3_linear(w.shared_up_w, ws.mix_bf16, T, k::linear_store_bf16(ws.shared_up), s);
-    mark(4);
-    debug_rms("exl3.shGateN", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
-              dims::kSharedInter, true, s);
-    {
-        static bool dumped = false;
-        if (!dumped) {
-            dumped = true;
-            debug_dump("exl3_shgate", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
-                       std::size_t(dims::kSharedInter) * 2, s);
-            debug_dump("exl3_mix", ws.mix_bf16 + std::size_t(T - 1) * dims::kHidden,
-                       std::size_t(dims::kHidden) * 2, s);
+    // QWR_SHEXP_BW (default off): one decode row fans the shared-expert gate/up/down GEMVs out
+    // over 32/32/8 k slices (the routed T=1 split-K recipe) so the 2.36 MB 6-bit weight stream is
+    // covered by ~1k warps instead of a few hundred, with all slice loads issued before the first
+    // fdot2. The SwiGLU/down-rotate epilogue runs in the last-arriving gate/up slice and the down
+    // out_had is folded into the combine call below. Only the fp32 partial grouping changes.
+    const char* shexp_bw_env = std::getenv("QWR_SHEXP_BW");
+    const bool shexp_bw =
+        shexp_bw_env != nullptr && std::atoi(shexp_bw_env) != 0 && io.pass == Pass::Decode &&
+        T == 1 && ws.exl3_shared_t1.ctr != nullptr &&
+        w.shared_gate_w.k_bits == w.shared_up_w.k_bits && w.shared_gate_w.k == dims::kHidden &&
+        w.shared_gate_w.n == dims::kSharedInter && w.shared_up_w.k == dims::kHidden &&
+        w.shared_up_w.n == dims::kSharedInter && w.shared_down_w.k == dims::kSharedInter &&
+        w.shared_down_w.n == dims::kHidden;
+    std::int32_t shared_t1_dn_slices = 0;
+    if (shexp_bw) {
+        mark(2);
+        shared_t1_dn_slices = k::exl3_shared_t1_pre(
+            reinterpret_cast<const Bf16*>(ws.mix_bf16), w.shared_gate.data,
+            exl3_view(w.shared_gate_w), exl3_view(w.shared_up_w), exl3_view(w.shared_down_w),
+            reinterpret_cast<std::uint16_t*>(ws.shared_h), ws.exl3_shared_t1, ws.shexp_gate, s);
+        // The three launches are not separable from here; keep every marker recorded so the
+        // profiler reads valid timestamps (sg = whole fused block, su/swig/sd = 0).
+        mark(3);
+        mark(4);
+        mark(5);
+        mark(6);
+    } else {
+        k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
+        mark(2);
+        exl3_linear(w.shared_gate_w, ws.mix_bf16, T, k::linear_store_bf16(ws.shared_h), s);
+        mark(3);
+        exl3_linear(w.shared_up_w, ws.mix_bf16, T, k::linear_store_bf16(ws.shared_up), s);
+        mark(4);
+        debug_rms("exl3.shGateN", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
+                  dims::kSharedInter, true, s);
+        {
+            static bool dumped = false;
+            if (!dumped) {
+                dumped = true;
+                debug_dump("exl3_shgate", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
+                           std::size_t(dims::kSharedInter) * 2, s);
+                debug_dump("exl3_mix", ws.mix_bf16 + std::size_t(T - 1) * dims::kHidden,
+                           std::size_t(dims::kHidden) * 2, s);
+            }
         }
+        debug_rms("exl3.shUpN", ws.shared_up + std::size_t(T - 1) * dims::kSharedInter,
+                  dims::kSharedInter, true, s);
+        k::dflash_swiglu(ws.shared_h, ws.shared_up, T, dims::kSharedInter, ws.shared_h, s);
+        mark(5);
+        exl3_linear(w.shared_down_w, ws.shared_h, T, k::linear_store_f32(ws.y_shared), s);
+        mark(6);
     }
-    debug_rms("exl3.shUpN", ws.shared_up + std::size_t(T - 1) * dims::kSharedInter,
-              dims::kSharedInter, true, s);
-    k::dflash_swiglu(ws.shared_h, ws.shared_up, T, dims::kSharedInter, ws.shared_h, s);
-    mark(5);
     debug_rms("exl3.shHidN", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
               dims::kSharedInter, true, s);
-    exl3_linear(w.shared_down_w, ws.shared_h, T, k::linear_store_f32(ws.y_shared), s);
-    mark(6);
 
     static const bool route_direct = [] {
         const char* v = std::getenv("QWR_MOE_ROUTE_DIRECT");
@@ -749,7 +777,9 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
         k::exl3_moe_prefill(xq, T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s);
     } else {
         k::exl3_moe_up_decode(xq, T, ex, ws.exl3_moe, s);
-        k::exl3_moe_down_combine_decode(T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s);
+        k::exl3_moe_down_combine_decode(
+            T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s,
+            shexp_bw ? ws.exl3_shared_t1.part_down : nullptr, shared_t1_dn_slices);
     }
     mark(8);
     if (prof_on) {

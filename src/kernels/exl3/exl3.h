@@ -35,6 +35,7 @@
 // declares: trellis, suh, svh, k_bits, n, k.
 #pragma once
 
+#include "core/model_dims.h"
 #include "kernels/common/gpu_types.h"
 #include "kernels/linear/linear.h"
 
@@ -264,6 +265,47 @@ void exl3_dense_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Wei
 void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight& w,
                         const LinearEpilogueParams& epilogue, hipStream_t stream);
 
+// ------------------------------------------------- shared-expert T=1 fusion (QWR_SHEXP_BW)
+// At T=1 the three dense shared-expert projections are one 2.36 MB stream of 6-bit trellis per
+// layer, but the dense GEMV geometry only puts a few hundred warps on it (~55 GB/s measured). This
+// scratch backs a bandwidth-first form: the same three stages with a deep split-K fan-out, all of
+// a warp's trellis words loaded before the first dot, and the SwiGLU/down epilogue fused into the
+// last-arriving slice (gate/up) and the routed combine (down):
+
+//   exl3_shared_t1_pre()   (1) rotate x by gate.suh / up.suh and run the shared-expert gate dot
+//                          (2) 32-slice gate+up GEMV; the last-arriving slice folds the slice
+//                              planes, runs H128/svh, BF16-rounds SwiGLU and rotates the result
+//                              by down.suh, keeping it out of global memory
+//                          (3) 8-slice down GEMV into part_down
+//   combine (exl3_moe.cu)  (4) down out_had folded into the routed-expert combine
+//
+// The dot products, H128, BF16 round trip and SwiGLU expressions are the default path's; only the
+// fp32 partial grouping changes (32 / 8 k slices instead of 8 / 2), exactly like the routed
+// QWR_MOE_TK_SPLIT recipe. The counters are zero on entry (the model workspace is zero-filled at
+// load) and atomicInc wraps them back to zero after each pass.
+struct Exl3SharedT1Workspace {
+    std::uint16_t* xr_gate  = nullptr;  // [kHidden]        fp16 H128(x * gate.suh)
+    std::uint16_t* xr_up    = nullptr;  // [kHidden]        fp16 H128(x * up.suh)
+    std::uint16_t* xr_down  = nullptr;  // [kSharedInter]   fp16 H128(act * down.suh)
+    float* part_gu          = nullptr;  // [2][32][kSharedInter] gate | up split-K partials
+    float* part_down        = nullptr;  // [8][kHidden]     down split-K partials
+    std::uint32_t* ctr      = nullptr;  // [kSharedInter/128] gate/up last-arrival counters
+};
+
+[[nodiscard]] std::size_t exl3_shared_t1_workspace_bytes();
+Exl3SharedT1Workspace make_exl3_shared_t1_workspace(void* base);
+
+// `x` is the BF16 MoE input of exactly one token. `gate_w` is the F32 [kHidden] shared-expert
+// gate vector. `act_bf16` receives the BF16 SwiGLU activation (the ws.shared_h bits).
+// `gate_logit` receives the raw shared-expert gate dot (gr_gate_f32 semantics: sigmoid is applied
+// by the routing kernel). Returns the down slice count for the combine call, which must be given
+// `ws.part_down`.
+[[nodiscard]] std::int32_t exl3_shared_t1_pre(const Bf16* x, const float* gate_w,
+                                              const Exl3Weight& gate, const Exl3Weight& up,
+                                              const Exl3Weight& down, std::uint16_t* act_bf16,
+                                              const Exl3SharedT1Workspace& ws, float* gate_logit,
+                                              hipStream_t stream);
+
 // -------------------------------------------------------------------------------------------- MoE
 // Slot layout follows kernels/moe/moe.h: slot s = t * top_k + k, experts[idx[s]], weight wts[s].
 struct Exl3MoeWorkspace {
@@ -304,9 +346,15 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& expert
 
 // Decode / verify: H128(act * suh_down) -> down -> H128(y) * svh -> weighted sum + shared expert
 // + 4-stream GR residual write into X (`inj` is FP32 [M][4]).
-void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& experts,
-                                  const float* y_shared, const float* inj, float* X,
-                                  const Exl3MoeWorkspace& ws, hipStream_t stream);
+//
+// QWR_SHEXP_BW: when `dn_part` is non-null the shared-expert down output is not read from
+// `y_shared`; the combine kernel folds the down partials (`dn_part`, the exl3_shared_t1_pre
+// layout) through the same slice sum / H128 / svh arithmetic as out_had_kernel, adds the result
+// with the same fmaf, and writes `y_shared` back for debug parity.
+void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& experts, float* y_shared,
+                                  const float* inj, float* X, const Exl3MoeWorkspace& ws,
+                                  hipStream_t stream, const float* dn_part = nullptr,
+                                  std::int32_t dn_slices = 0);
 
 // Eager prefill (T up to 512): expert-grouped gate/up and down matmuls over the routed slots,
 // then the same combine as the decode path.

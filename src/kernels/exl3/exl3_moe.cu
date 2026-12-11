@@ -1597,6 +1597,65 @@ __global__ void __launch_bounds__(256) combine_kernel(const float* __restrict__ 
     }
 }
 
+// QWR_SHEXP_BW: combine_kernel with the shared-expert down epilogue folded in. `part` is the
+// split-K partial layout [slices][rows][n]; the ascending slice sum, H128 and svh multiply are
+// out_had_kernel's arithmetic, and the result is added to the routed sum with the same fmaf the
+// default path applies to the materialized y_shared row. `y_shared` is still written for debug
+// parity with the unfused path.
+__global__ void __launch_bounds__(256) combine_shared_kernel(
+    const float* __restrict__ yrot, const float* __restrict__ wts, const float* __restrict__ part,
+    std::int32_t slices, const __half* __restrict__ svh, float* __restrict__ y_shared,
+    const float* __restrict__ sh_gate, const float* __restrict__ inj, float* __restrict__ X,
+    std::int32_t n, std::int32_t rows) {
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int row   = static_cast<int>(blockIdx.y) * kWarps + warp;
+    const int chunk = static_cast<int>(blockIdx.x) * 128;
+    if (row >= rows) return;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k = 0; k < kTopK; ++k) {
+        const std::int32_t slot = row * kTopK + k;
+        const float w           = wts[slot];
+        const float* src        = yrot + static_cast<std::size_t>(slot) * n + chunk + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i] = __fmaf_rn(w, src[i], acc[i]);
+    }
+
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* p =
+        part + static_cast<std::size_t>(row) * n + chunk + lane * 4;
+    const std::size_t row_stride = static_cast<std::size_t>(rows) * n;
+#pragma unroll 4
+    for (int s = 0; s < slices; ++s) {
+        const float* q = p + static_cast<std::size_t>(s) * row_stride;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] += q[i];
+    }
+    exl3::had128_wave_scaled(v, lane);
+
+    const float g     = sh_gate != nullptr ? sh_gate[row] : 1.0f;
+    const __half* sv  = svh + chunk;
+    float* sh_out     = y_shared + static_cast<std::size_t>(row) * n + chunk + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float sh = v[i] * __half2float(sv[lane * 4 + i]);
+        sh_out[i]      = sh;
+        acc[i]         = __fmaf_rn(g, sh, acc[i]);
+    }
+
+    float* xb       = X + static_cast<std::size_t>(row) * kStreamH + chunk + lane * 4;
+    const float* ib = inj + static_cast<std::size_t>(row) * kStreams;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const std::size_t at = static_cast<std::size_t>(s) * kHid + c;
+            xb[at]               = __fmaf_rn(ib[s], acc[c], xb[at]);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------- prefill work list
 __global__ void count_kernel(const std::int32_t* __restrict__ idx, std::int32_t nslots,
                              std::int32_t* __restrict__ counts) {
@@ -2795,9 +2854,10 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("exl3_moe_up_decode: launch failed");
 }
 
-void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const float* y_shared,
+void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, float* y_shared,
                                   const float* inj, float* X, const Exl3MoeWorkspace& ws,
-                                  hipStream_t stream) {
+                                  hipStream_t stream, const float* dn_part,
+                                  std::int32_t dn_slices) {
     require(M >= 1 && M <= kMoeMaxTokens, "moe_down_combine_decode: M must be 1..16");
     require(ws.max_tokens >= M, "moe_down_combine_decode: workspace too small for M");
     check_experts(ex, "moe_down_combine_decode");
@@ -2805,6 +2865,8 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
                 ws.uniq_mask != nullptr && ws.uniq_n != nullptr && ws.wts != nullptr &&
                 inj != nullptr && X != nullptr,
             "moe_down_combine_decode: null buffer");
+    require(dn_part == nullptr || (dn_slices >= 1 && dn_slices <= kDnSlicesMax),
+            "moe_down_combine_decode: down partial slice count out of range");
     const std::int32_t nslots = M * kTopK;
     static const bool t1_split = [] {
         const char* v = std::getenv("QWR_MOE_T1_SPLIT");
@@ -2845,8 +2907,14 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
         }
 #undef QWR_EXL3_DNF
         const dim3 cgrid(kHid / 128, static_cast<unsigned>((M + kWarps - 1) / kWarps));
-        combine_kernel<<<cgrid, kThreads, 0, stream>>>(ws.yrot, ws.wts, y_shared, ws.sh_gate, inj,
-                                                       X, kHid, M);
+        if (dn_part != nullptr) {
+            combine_shared_kernel<<<cgrid, kThreads, 0, stream>>>(
+                ws.yrot, ws.wts, dn_part, dn_slices, ex.down.svh, y_shared, ws.sh_gate, inj, X,
+                kHid, M);
+        } else {
+            combine_kernel<<<cgrid, kThreads, 0, stream>>>(ws.yrot, ws.wts, y_shared, ws.sh_gate,
+                                                           inj, X, kHid, M);
+        }
         if (hipGetLastError() != hipSuccess) {
             throw std::runtime_error("exl3_moe_down_combine_decode: fused launch failed");
         }
@@ -2905,8 +2973,14 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
     }
 
     const dim3 cgrid(kHid / 128, static_cast<unsigned>((M + kWarps - 1) / kWarps));
-    combine_kernel<<<cgrid, kThreads, 0, stream>>>(ws.yrot, ws.wts, y_shared, ws.sh_gate, inj, X,
-                                                   kHid, M);
+    if (dn_part != nullptr) {
+        combine_shared_kernel<<<cgrid, kThreads, 0, stream>>>(
+            ws.yrot, ws.wts, dn_part, dn_slices, ex.down.svh, y_shared, ws.sh_gate, inj, X, kHid,
+            M);
+    } else {
+        combine_kernel<<<cgrid, kThreads, 0, stream>>>(ws.yrot, ws.wts, y_shared, ws.sh_gate, inj,
+                                                       X, kHid, M);
+    }
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("exl3_moe_down_combine_decode: launch failed");
     }

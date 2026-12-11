@@ -88,6 +88,7 @@ struct Workspace {
     hip_bfloat16* exl3_lo_bf16 = nullptr;  // [T][256] up-projection input
     float* exl3_inject      = nullptr;  // [T][4] raw inject logits -> 2*sigmoid(z/4)
     kernels::Exl3MoeWorkspace exl3_moe{};
+    kernels::Exl3SharedT1Workspace exl3_shared_t1{};  // QWR_SHEXP_BW scratch
 
     // Head.
     float* logits = nullptr;  // [logit_rows][248320]

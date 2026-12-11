@@ -364,6 +364,261 @@ __global__ void __launch_bounds__(32) out_had_kernel(const float* __restrict__ p
     for (int i = 0; i < 4; ++i) epi_store(ep, n, chunk + lane * 4 + i, row, y[i]);
 }
 
+// ------------------------------------------------------------------ shared-expert T=1 fusion
+// QWR_SHEXP_BW: the dense shared-expert chain of one decode row becomes three launches here plus
+// the combine tail in exl3_moe.cu. The rotate, dot products, H128/SwiGLU/BF16 round trip are the
+// exact expressions of rot_rows_kernel / gemv_kernel / out_had_kernel / dflash_swiglu / the down
+// rot_rows; the k reduction is fanned out (32 gate/up slices, 8 down slices) so the 2.36 MB
+// 6-bit stream is covered by ~1k warps with the whole slice loaded before the first dot.
+//
+// Launch 1 also runs the shared-expert gate dot (gr_gate_f32's kernel) as its extra grid slice.
+__global__ __launch_bounds__(32) void shared_t1_rot_gate_kernel(
+    const Bf16* __restrict__ x, const __half* __restrict__ gate_suh,
+    const __half* __restrict__ up_suh, const float* __restrict__ gate_w,
+    std::uint16_t* __restrict__ xr_gate, std::uint16_t* __restrict__ xr_up,
+    float* __restrict__ gate_logit) {
+    // Only the y == 2, x == 0 block uses this; the staging is what gr_gate_f32_kernel reads.
+    __shared__ hip_bfloat16 sxn[dims::kHidden];
+    const int lane  = static_cast<int>(threadIdx.x);
+    const int chunk = static_cast<int>(blockIdx.x) * 128;
+    if (blockIdx.y == 2) {
+        if (blockIdx.x != 0) return;
+        for (int i = lane; i < dims::kHidden; i += 32) sxn[i] = x[i];
+        __syncthreads();
+        float acc = 0.0f;
+        for (int i = lane; i < dims::kHidden; i += 32) {
+            acc = fmaf(bf16_to_float_d(sxn[i]), gate_w[i], acc);
+        }
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
+        if (lane == 0) gate_logit[0] = acc;
+        return;
+    }
+    const bool gate   = blockIdx.y == 0;
+    std::uint16_t* dst = (gate ? xr_gate : xr_up) + chunk;
+    const Bf16* src    = x + chunk;
+    const __half* su   = (gate ? gate_suh : up_suh) + chunk;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = lane * 4 + i;
+        v[i]          = bf16_to_float_d(src[idx]) * __half2float(su[idx]);
+    }
+    exl3::had128_wave_scaled(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = h_bits(__float2half_rn(v[i]));
+}
+
+// QWR_SHEXP_BW split-K geometry. The shared expert streams 2.36 MB of 6-bit trellis per layer;
+// at T=1 the dense GEMV leaves too few waves to cover that stream (A8: ~55 GB/s). Four 16-k
+// tiles per CTA and a deep k split put ~1k warps on gate+up and ~1k on down, with all of a
+// warp's trellis words issued before the first fdot2 (batched vmcnt / load latency hiding).
+constexpr int kShexpUpSlices = 32;  // 128 k tiles / 4
+constexpr int kShexpUpKt     = 4;
+constexpr int kShexpDnSlices = 8;   // 32 k tiles / 4
+constexpr int kShexpDnKt     = 4;
+static_assert(dims::kHidden / 16 == kShexpUpSlices * kShexpUpKt,
+              "shared gate/up split assumes kHidden = 2048");
+static_assert(dims::kSharedInter / 16 == kShexpDnSlices * kShexpDnKt,
+              "shared down split assumes kSharedInter = 512");
+
+// Launch 2: gate+up split-K GEMV with the last-arriving CTA doing the output transform. Grid
+// (128-column tiles, 32 k slices), 8 warps per CTA, one 16-column tile per warp; the per-warp
+// tile assignment and fdot2 chain are the dense GEMV's, only the k grouping changes (32 slices of
+// 4 k tiles instead of 8 slices of 16). The winner pre-reduces the 32 slice planes with all eight
+// warps, then warp 0 runs H128 / svh / the BF16 SwiGLU round trip / the down-input rotate.
+template <int bits>
+__global__ __launch_bounds__(256) void shared_t1_gate_up_kernel(
+    const std::uint16_t* __restrict__ xr_gate, const std::uint16_t* __restrict__ xr_up,
+    const Exl3Weight gate, const Exl3Weight up, float* __restrict__ part,
+    std::uint32_t* __restrict__ ctr, std::uint16_t* __restrict__ act,
+    const __half* __restrict__ down_suh, std::uint16_t* __restrict__ xr_down) {
+    __shared__ std::int32_t sWin;
+    __shared__ float sRed[2][8][128];
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int chunk = static_cast<int>(blockIdx.x) * 128;
+    const int ntile = (chunk >> 4) + warp;
+    const int g     = lane >> 2;
+    const int a     = lane & 3;
+    const int n     = gate.n;
+    const int ntiles = n >> 4;
+    const int slice  = static_cast<int>(blockIdx.y);
+    const int kt_begin = slice * kShexpUpKt;
+
+    float acc_g[2] = {0.0f, 0.0f};
+    float acc_u[2] = {0.0f, 0.0f};
+
+    const u32* tg = reinterpret_cast<const u32*>(gate.trellis);
+    const u32* tu = reinterpret_cast<const u32*>(up.trellis);
+    auto tile_at = [&](const u32* base, int kt) {
+        return base + (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
+    };
+    const __half* xg = reinterpret_cast<const __half*>(xr_gate);
+    const __half* xu = reinterpret_cast<const __half*>(xr_up);
+
+    // All 8 tile windows (4 k steps x gate/up) are loaded before the first dot so the trellis
+    // stream has the whole slice in flight; the accumulation order is still kt ascending.
+    u32 wg[kShexpUpKt][4], wu[kShexpUpKt][4];
+#pragma unroll
+    for (int j = 0; j < kShexpUpKt; ++j) {
+        exl3::lane_words<bits>(tile_at(tg, kt_begin + j), lane, wg[j]);
+        exl3::lane_words<bits>(tile_at(tu, kt_begin + j), lane, wu[j]);
+    }
+    auto accum = [&](int kt, const u32 (&wg_)[4], const u32 (&wu_)[4]) {
+        __half2 fg[4], fu[4];
+        exl3::lane_frags_from_words<bits>(wg_, lane, fg);
+        exl3::lane_frags_from_words<bits>(wu_, lane, fu);
+        const int kbase  = kt * 16 + 2 * a;
+        const __half2 ga = *reinterpret_cast<const __half2*>(xg + kbase);
+        const __half2 gb = *reinterpret_cast<const __half2*>(xg + kbase + 8);
+        const __half2 ua = *reinterpret_cast<const __half2*>(xu + kbase);
+        const __half2 ub = *reinterpret_cast<const __half2*>(xu + kbase + 8);
+        acc_g[0]         = __builtin_amdgcn_fdot2(fg[0], ga, acc_g[0], false);
+        acc_g[0]         = __builtin_amdgcn_fdot2(fg[1], gb, acc_g[0], false);
+        acc_g[1]         = __builtin_amdgcn_fdot2(fg[2], ga, acc_g[1], false);
+        acc_g[1]         = __builtin_amdgcn_fdot2(fg[3], gb, acc_g[1], false);
+        acc_u[0]         = __builtin_amdgcn_fdot2(fu[0], ua, acc_u[0], false);
+        acc_u[0]         = __builtin_amdgcn_fdot2(fu[1], ub, acc_u[0], false);
+        acc_u[1]         = __builtin_amdgcn_fdot2(fu[2], ua, acc_u[1], false);
+        acc_u[1]         = __builtin_amdgcn_fdot2(fu[3], ub, acc_u[1], false);
+    };
+#pragma unroll
+    for (int j = 0; j < kShexpUpKt; ++j) accum(kt_begin + j, wg[j], wu[j]);
+
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        acc_g[i] += __shfl_xor(acc_g[i], 1);
+        acc_g[i] += __shfl_xor(acc_g[i], 2);
+        acc_u[i] += __shfl_xor(acc_u[i], 1);
+        acc_u[i] += __shfl_xor(acc_u[i], 2);
+    }
+    if (a == 0) {
+        const std::size_t plane = static_cast<std::size_t>(kShexpUpSlices) * n;
+        float* pg = part + static_cast<std::size_t>(slice) * n + ntile * 16 + g;
+        pg[0]     = acc_g[0];
+        pg[8]     = acc_g[1];
+        float* pu = pg + plane;
+        pu[0]     = acc_u[0];
+        pu[8]     = acc_u[1];
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        constexpr unsigned kLast = static_cast<unsigned>(kShexpUpSlices) - 1u;
+        sWin = atomicInc(ctr + blockIdx.x, kLast) == kLast ? 1 : 0;
+    }
+    __threadfence();
+    __syncthreads();
+    if (!sWin) return;
+
+    // Slice-plane pre-reduce with all eight warps (four planes each, ascending), then warp 0
+    // folds the eight group sums and runs out_had + swiglu + rot_rows(down).
+    float vg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float vu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const std::size_t plane = static_cast<std::size_t>(kShexpUpSlices) * n;
+#pragma unroll
+    for (int j = 0; j < kShexpUpSlices / 8; ++j) {
+        const std::size_t s = static_cast<std::size_t>(warp + j * 8);
+        const float* pg     = part + s * n + chunk + lane * 4;
+        const float* pu     = pg + plane;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vg[i] += pg[i];
+            vu[i] += pu[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        sRed[0][warp][lane * 4 + i] = vg[i];
+        sRed[1][warp][lane * 4 + i] = vu[i];
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    vg[0] = vg[1] = vg[2] = vg[3] = 0.0f;
+    vu[0] = vu[1] = vu[2] = vu[3] = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vg[i] += sRed[0][w][lane * 4 + i];
+            vu[i] += sRed[1][w][lane * 4 + i];
+        }
+    }
+    exl3::had128_wave_scaled(vg, lane);
+    exl3::had128_wave_scaled(vu, lane);
+    const __half* svg = gate.svh + chunk;
+    const __half* svu = up.svh + chunk;
+    const __half* sud = down_suh + chunk;
+    float vr[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c    = lane * 4 + i;
+        const float gv = vg[i] * __half2float(svg[c]);
+        const float uv = vu[i] * __half2float(svu[c]);
+        // out_had(StoreBf16) stores bf16(gv)/bf16(uv); swiglu_kernel then reads them back.
+        const float gb = bf16_to_float_d(bf16_dev_from_bits(bf16_bits_of(gv)));
+        const float ub = bf16_to_float_d(bf16_dev_from_bits(bf16_bits_of(uv)));
+        const std::uint16_t ab = bf16_bits_of(gb / (1.0f + __expf(-gb)) * ub);
+        act[chunk + c]         = ab;
+        vr[i] = bf16_to_float_d(bf16_dev_from_bits(ab)) * __half2float(sud[c]);
+    }
+    exl3::had128_wave_scaled(vr, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) xr_down[chunk + lane * 4 + i] = h_bits(__float2half_rn(vr[i]));
+}
+
+// Launch 3: down GEMV. Grid (16 128-column tiles, 8 k slices), the same 4-k-tile split and
+// batched trellis loads. The combine kernel consumes the [slices][n] FP32 partials.
+template <int bits>
+__global__ __launch_bounds__(256) void shared_t1_down_kernel(
+    const std::uint16_t* __restrict__ xr, const Exl3Weight down, float* __restrict__ part) {
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int chunk = static_cast<int>(blockIdx.x) * 128;
+    const int ntile = (chunk >> 4) + warp;
+    const int g     = lane >> 2;
+    const int a     = lane & 3;
+    const int n     = down.n;
+    const int ntiles = n >> 4;
+    const int slice  = static_cast<int>(blockIdx.y);
+    const int kt_begin = slice * kShexpDnKt;
+
+    float acc[2] = {0.0f, 0.0f};
+    const u32* td = reinterpret_cast<const u32*>(down.trellis);
+    const __half* xd = reinterpret_cast<const __half*>(xr);
+    u32 w[kShexpDnKt][4];
+#pragma unroll
+    for (int j = 0; j < kShexpDnKt; ++j) {
+        const u32* tile =
+            td + (static_cast<std::size_t>(kt_begin + j) * ntiles + ntile) * (8 * bits);
+        exl3::lane_words<bits>(tile, lane, w[j]);
+    }
+    auto accum = [&](int kt, const u32 (&w_)[4]) {
+        __half2 f[4];
+        exl3::lane_frags_from_words<bits>(w_, lane, f);
+        const int kbase  = kt * 16 + 2 * a;
+        const __half2 xa = *reinterpret_cast<const __half2*>(xd + kbase);
+        const __half2 xb = *reinterpret_cast<const __half2*>(xd + kbase + 8);
+        acc[0] = __builtin_amdgcn_fdot2(f[0], xa, acc[0], false);
+        acc[0] = __builtin_amdgcn_fdot2(f[1], xb, acc[0], false);
+        acc[1] = __builtin_amdgcn_fdot2(f[2], xa, acc[1], false);
+        acc[1] = __builtin_amdgcn_fdot2(f[3], xb, acc[1], false);
+    };
+#pragma unroll
+    for (int j = 0; j < kShexpDnKt; ++j) accum(kt_begin + j, w[j]);
+
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        acc[i] += __shfl_xor(acc[i], 1);
+        acc[i] += __shfl_xor(acc[i], 2);
+    }
+    if (a == 0) {
+        float* dst = part + static_cast<std::size_t>(slice) * n + ntile * 16 + g;
+        dst[0]     = acc[0];
+        dst[8]     = acc[1];
+    }
+}
+
 // ------------------------------------------------------------------------------------ WMMA prefill
 // One block: 16 tokens x 128 output columns. Each wave owns one 16x16 tile, decodes it into a
 // private LDS tile (the tensor-core B fragment wants [k][n] rows), and accumulates over all k.
@@ -1092,6 +1347,116 @@ void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("exl3_dense_out_had: launch failed");
     }
+}
+
+// ------------------------------------------------------------------- shared-expert T=1 fusion
+// Fixed layout: every offset below is already a multiple of 256, so the workspace carve can hand
+// this block out whole and make_exl3_shared_t1_workspace only adds the base pointer.
+namespace {
+constexpr std::size_t kSt1XrBytes   = std::size_t(dims::kHidden) * sizeof(std::uint16_t);
+constexpr std::size_t kSt1DnBytes   = std::size_t(dims::kSharedInter) * sizeof(std::uint16_t);
+constexpr std::size_t kSt1GuPlane   = 32 * std::size_t(dims::kSharedInter) * sizeof(float);
+constexpr std::size_t kSt1DnPlane   = 8 * std::size_t(dims::kHidden) * sizeof(float);
+constexpr std::size_t kSt1XrGateOff = 0;
+constexpr std::size_t kSt1XrUpOff   = kSt1XrGateOff + kSt1XrBytes;
+constexpr std::size_t kSt1XrDownOff = kSt1XrUpOff + kSt1XrBytes;
+constexpr std::size_t kSt1PartGuOff = kSt1XrDownOff + kSt1DnBytes;
+constexpr std::size_t kSt1PartDnOff = kSt1PartGuOff + 2 * kSt1GuPlane;
+constexpr std::size_t kSt1CtrOff    = kSt1PartDnOff + kSt1DnPlane;
+constexpr std::size_t kSt1Bytes     = kSt1CtrOff + 256;
+static_assert((kSt1XrUpOff % 256) == 0 && (kSt1XrDownOff % 256) == 0 &&
+                  (kSt1PartGuOff % 256) == 0 && (kSt1PartDnOff % 256) == 0 &&
+                  (kSt1CtrOff % 256) == 0,
+              "shared T=1 workspace offsets must stay 256-byte aligned");
+}  // namespace
+
+std::size_t exl3_shared_t1_workspace_bytes() { return kSt1Bytes; }
+
+Exl3SharedT1Workspace make_exl3_shared_t1_workspace(void* base) {
+    auto* p = static_cast<std::uint8_t*>(base);
+    Exl3SharedT1Workspace w;
+    w.xr_gate  = reinterpret_cast<std::uint16_t*>(p + kSt1XrGateOff);
+    w.xr_up    = reinterpret_cast<std::uint16_t*>(p + kSt1XrUpOff);
+    w.xr_down  = reinterpret_cast<std::uint16_t*>(p + kSt1XrDownOff);
+    w.part_gu  = reinterpret_cast<float*>(p + kSt1PartGuOff);
+    w.part_down = reinterpret_cast<float*>(p + kSt1PartDnOff);
+    w.ctr      = reinterpret_cast<std::uint32_t*>(p + kSt1CtrOff);
+    return w;
+}
+
+std::int32_t exl3_shared_t1_pre(const Bf16* x, const float* gate_w, const Exl3Weight& gate,
+                                const Exl3Weight& up, const Exl3Weight& down,
+                                std::uint16_t* act_bf16, const Exl3SharedT1Workspace& ws,
+                                float* gate_logit, hipStream_t stream) {
+    constexpr const char* kOp = "exl3_shared_t1_pre";
+    if (x == nullptr || gate_w == nullptr || act_bf16 == nullptr || gate_logit == nullptr ||
+        ws.xr_gate == nullptr || ws.xr_up == nullptr || ws.xr_down == nullptr ||
+        ws.part_gu == nullptr || ws.part_down == nullptr || ws.ctr == nullptr) {
+        throw std::invalid_argument(std::string(kOp) + ": null buffer");
+    }
+    check_weight(gate, kOp);
+    check_weight(up, kOp);
+    check_weight(down, kOp);
+    if (gate.k != dims::kHidden || gate.n != dims::kSharedInter ||
+        up.k != dims::kHidden || up.n != dims::kSharedInter ||
+        down.k != dims::kSharedInter || down.n != dims::kHidden) {
+        throw std::invalid_argument(std::string(kOp) + ": shared-expert shape mismatch");
+    }
+    if (gate.k_bits != up.k_bits) {
+        throw std::invalid_argument(std::string(kOp) + ": gate/up bitrates differ");
+    }
+    // The fused split geometry is fixed by the model dims (static_asserts above).
+    const int dn_slices = kShexpDnSlices;
+
+    // (1) rotate both GEMV inputs and run the shared-expert gate dot.
+    const dim3 rgrid(static_cast<unsigned>(dims::kHidden / 128), 3u);
+    shared_t1_rot_gate_kernel<<<rgrid, 32, 0, stream>>>(x, gate.suh, up.suh, gate_w,
+                                                        ws.xr_gate, ws.xr_up, gate_logit);
+    if (hipGetLastError() != hipSuccess) {
+        throw std::runtime_error(std::string(kOp) + ": rotate launch failed");
+    }
+
+    // (2) 32-slice gate+up GEMV with the fused reduce/SwiGLU/down-rotate epilogue.
+    const dim3 ggrid(static_cast<unsigned>(dims::kSharedInter / 128),
+                     static_cast<unsigned>(kShexpUpSlices));
+#define QWR_EXL3_SHARED_GU(B)                                                              \
+    shared_t1_gate_up_kernel<B><<<ggrid, 256, 0, stream>>>(                                \
+        ws.xr_gate, ws.xr_up, gate, up, ws.part_gu, ws.ctr, act_bf16, down.suh, ws.xr_down)
+    switch (gate.k_bits) {
+    case 1: QWR_EXL3_SHARED_GU(1); break;
+    case 2: QWR_EXL3_SHARED_GU(2); break;
+    case 3: QWR_EXL3_SHARED_GU(3); break;
+    case 4: QWR_EXL3_SHARED_GU(4); break;
+    case 5: QWR_EXL3_SHARED_GU(5); break;
+    case 6: QWR_EXL3_SHARED_GU(6); break;
+    case 7: QWR_EXL3_SHARED_GU(7); break;
+    default: QWR_EXL3_SHARED_GU(8); break;
+    }
+#undef QWR_EXL3_SHARED_GU
+    if (hipGetLastError() != hipSuccess) {
+        throw std::runtime_error(std::string(kOp) + ": gate/up launch failed");
+    }
+
+    // (3) 8-slice down GEMV into ws.part_down.
+    const dim3 dgrid(static_cast<unsigned>(dims::kHidden / 128),
+                     static_cast<unsigned>(kShexpDnSlices));
+#define QWR_EXL3_SHARED_DN(B) \
+    shared_t1_down_kernel<B><<<dgrid, 256, 0, stream>>>(ws.xr_down, down, ws.part_down)
+    switch (down.k_bits) {
+    case 1: QWR_EXL3_SHARED_DN(1); break;
+    case 2: QWR_EXL3_SHARED_DN(2); break;
+    case 3: QWR_EXL3_SHARED_DN(3); break;
+    case 4: QWR_EXL3_SHARED_DN(4); break;
+    case 5: QWR_EXL3_SHARED_DN(5); break;
+    case 6: QWR_EXL3_SHARED_DN(6); break;
+    case 7: QWR_EXL3_SHARED_DN(7); break;
+    default: QWR_EXL3_SHARED_DN(8); break;
+    }
+#undef QWR_EXL3_SHARED_DN
+    if (hipGetLastError() != hipSuccess) {
+        throw std::runtime_error(std::string(kOp) + ": down launch failed");
+    }
+    return dn_slices;
 }
 
 }  // namespace qwr::kernels
