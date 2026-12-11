@@ -40,9 +40,11 @@ const char* to_string(SpecSource s) {
     return "?";
 }
 
-SpeculationController::SpeculationController(SpeculationMode mode, int max_mtp, int max_lookup)
+SpeculationController::SpeculationController(SpeculationMode mode, int max_mtp, int max_lookup,
+                                             DraftPolicyConfig draft_policy)
     : mode_(mode), max_mtp_(std::clamp(max_mtp, 0, kMaxModelDrafts)),
-      max_lookup_(std::clamp(max_lookup, 0, kMaxLookupDrafts)) {
+      max_lookup_(std::clamp(max_lookup, 0, kMaxLookupDrafts)),
+      draft_policy_(draft_policy) {
     if (mode_ == SpeculationMode::DFlash || max_mtp_ > kMaxMtpDrafts) mtp_accept_ = kDflashAcceptance;
 }
 
@@ -84,6 +86,14 @@ double SpeculationController::expected_value(SpecSource source, int k,
 
 SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_drafts_available,
                                            float lookup_token_prob, int lookup_window) {
+    return decide_impl(mtp_drafts_available, lookup_drafts_available, lookup_token_prob,
+                       lookup_window, true);
+}
+
+SpecDecision SpeculationController::decide_impl(int mtp_drafts_available,
+                                                int lookup_drafts_available,
+                                                float lookup_token_prob, int lookup_window,
+                                                bool record_stats) {
     const bool use_mtp = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Mtp ||
                          mode_ == SpeculationMode::DFlash;
     const bool use_lookup = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Lookup;
@@ -96,7 +106,7 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
     if (mode_ == SpeculationMode::DFlash) {
         SpecDecision d{kmtp > 0 ? SpecSource::Mtp : SpecSource::None, kmtp,
                        kmtp > 0 ? value(SpecSource::Mtp, kmtp) : 1.0 / step_latency(1)};
-        ++stats_[std::size_t(d.source)].decisions;
+        if (record_stats) ++stats_[std::size_t(d.source)].decisions;
         return d;
     }
     SpecDecision best{SpecSource::None, 0, 1.0 / step_latency(1)};
@@ -133,8 +143,109 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
             }
         }
     }
-    ++stats_[std::size_t(best.source)].decisions;
+    if (record_stats) ++stats_[std::size_t(best.source)].decisions;
     return best;
+}
+
+SampledDecision SpeculationController::decide_sampled(int mtp_drafts_available,
+                                                      const DraftPositionStats* positions,
+                                                      int position_count, int max_verify_width,
+                                                      int context_drafts) {
+    SampledDecision out;
+    const int mtp_avail = std::clamp(mtp_drafts_available, 0, max_mtp_);
+    out.spec = decide_impl(mtp_drafts_available, 0, 0.0f, 0, false);
+
+    const auto fill_plain = [&](DraftAbortReason reason) {
+        out.policy.active                    = draft_policy_.enabled && draft_policy_.has_min_prob;
+        out.policy.reason                    = reason;
+        out.policy.k                         = 0;
+        out.policy.aborted_at                = -1;
+        out.policy.max_drafts                = 0;
+        out.policy.prefix_prob               = 1.0;
+        out.policy.expected_accept           = 0.0;
+        out.policy.expected_tokens           = 1.0;
+        out.policy.latency_seconds           = step_latency(1);
+        out.policy.expected_tokens_per_round = 1.0 / out.policy.latency_seconds;
+    };
+
+    if (!draft_policy_.enabled || !draft_policy_.has_min_prob || !draft_policy_.valid()) {
+        // Master path: hand back the ordinary controller proposal untouched. The sampled policy
+        // is inert unless both QWR_SPEC_SAMPLED and QWR_DRAFT_MIN_PROB opted in.
+        fill_plain(DraftAbortReason::Unset);
+        out.policy.active = false;
+        ++stats_[std::size_t(out.spec.source)].decisions;
+        return out;
+    }
+
+    if (out.spec.source != SpecSource::Mtp || mtp_avail <= 0) {
+        out.spec = {SpecSource::None, 0, 1.0 / step_latency(1), false};
+        fill_plain(DraftAbortReason::NoProposal);
+        ++draft_stats_.decisions;
+        ++draft_stats_.plain_rounds;
+        ++draft_stats_.aborted_reasons[std::size_t(DraftAbortReason::NoProposal)];
+        ++stats_[std::size_t(SpecSource::None)].decisions;
+        return out;
+    }
+
+    if (positions == nullptr || position_count <= 0) {
+        out.spec = {SpecSource::None, 0, 1.0 / step_latency(1), false};
+        fill_plain(DraftAbortReason::MissingStats);
+        ++draft_stats_.decisions;
+        ++draft_stats_.plain_rounds;
+        ++draft_stats_.aborted_reasons[std::size_t(DraftAbortReason::MissingStats)];
+        ++stats_[std::size_t(SpecSource::None)].decisions;
+        return out;
+    }
+
+    const int q_count = std::min({mtp_avail, position_count, kDraftPolicyMaxDrafts});
+
+    // Blend observed per-position acceptance into positions the caller left unscored. The q
+    // statistics themselves still drive the hard prefix threshold; telemetry only refines the
+    // expected tok/rd (and the rate gate).
+    std::array<DraftPositionStats, kDraftPolicyMaxDrafts> adjusted{};
+    const DraftPositionStats* q = positions;
+    bool overridden = false;
+    for (int i = 0; i < q_count; ++i) {
+        adjusted[std::size_t(i)] = positions[i];
+        if (adjusted[std::size_t(i)].acceptance < 0.0f ||
+            !std::isfinite(adjusted[std::size_t(i)].acceptance)) {
+            if (draft_stats_.offered_per_position[std::size_t(i)] > 0) {
+                adjusted[std::size_t(i)].acceptance = float(draft_stats_.acceptance(i));
+                overridden                          = true;
+            }
+        }
+    }
+    if (overridden) q = adjusted.data();
+
+    out.policy = plan_draft(draft_policy_, q, q_count, max_verify_width, context_drafts,
+                            base_seconds(), token_share(), cpu_delay(), cpu_token_seconds());
+
+    if (out.policy.k > 0) {
+        out.spec = {SpecSource::Mtp, out.policy.k, out.policy.expected_tokens_per_round, false};
+        ++draft_stats_.drafted_rounds;
+        draft_stats_.proposed_drafts += std::uint64_t(out.policy.k);
+    } else {
+        out.spec = {SpecSource::None, 0, out.policy.expected_tokens_per_round, false};
+        ++draft_stats_.plain_rounds;
+    }
+    ++draft_stats_.decisions;
+    if (out.policy.reason != DraftAbortReason::Unset)
+        ++draft_stats_.aborted_reasons[std::size_t(out.policy.reason)];
+    ++stats_[std::size_t(out.spec.source)].decisions;
+    return out;
+}
+
+void SpeculationController::record_sampled_outcome(int offered, int accepted) {
+    offered = std::clamp(offered, 0, kDraftPolicyMaxDrafts);
+    if (offered <= 0) return;
+    accepted = std::clamp(accepted, 0, offered);
+    ++draft_stats_.rounds;
+    draft_stats_.drafts_offered += std::uint64_t(offered);
+    draft_stats_.drafts_accepted += std::uint64_t(accepted);
+    for (int i = 0; i < offered; ++i) {
+        ++draft_stats_.offered_per_position[std::size_t(i)];
+        if (i < accepted) ++draft_stats_.accepted_per_position[std::size_t(i)];
+    }
 }
 
 void SpeculationController::record_step(int T, double seconds, double cpu_seconds) {
