@@ -138,6 +138,10 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
         // 16-wide extraction writes the same leading elements.
         w.dflash_topk_vals = c.take<float>(S * kernels::kDflashDraftSupportMax);
         w.dflash_topk_ids  = c.take<std::int32_t>(S * kernels::kDflashDraftSupportMax);
+        // The wide selector's list is row-strided by kDflashDraftSupportMax; keep it disjoint from
+        // the 16-wide legacy extractor output above.
+        w.dflash_wide_vals = c.take<float>(S * kernels::kDflashDraftSupportMax);
+        w.dflash_wide_ids  = c.take<std::int32_t>(S * kernels::kDflashDraftSupportMax);
         w.dflash_g         = c.take<float>(S * kernels::kDflashSelectorRank);
         w.dflash_frontier  = c.take<std::int32_t>(4);
         w.dflash_supp_ids  = c.take<std::int32_t>(kernels::kDflashMaxSupplement);

@@ -263,7 +263,7 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         if (draft) {
             fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->positions[0],
                                    &out_dev_->licensed_count, &in_dev_->seq, config_dev_,
-                                   out_dev_->mtp_drafts, dists_->next, s);
+                                   out_dev_->mtp_drafts, dists_->next, s, sampled_dflash_);
             if (sampled_dflash_) {
                 // Draft-side policy signal (q of the first new slot) and the q snapshot the next
                 // step's verify consumes. `next` is overwritten by every draft block, so `bridge`
@@ -333,7 +333,7 @@ StepResult StepRunner::first_token(std::int32_t length) {
     if (draft) {
         rt_.sync_dflash_supplement(s);
         fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->length, nullptr, &in_dev_->seq,
-                               config_dev_, out_dev_->mtp_drafts, dists_->next, s);
+                               config_dev_, out_dev_->mtp_drafts, dists_->next, s, sampled_dflash_);
         if (sampled_dflash_) {
             step_draft_confidence(dists_->next, k::kDflashDraftSlots, draft_conf_host_,
                                   draft_entropy_host_, s);

@@ -117,6 +117,11 @@ struct Workspace {
     unsigned long long* dflash_topk_ws = nullptr;
     float* dflash_topk_vals         = nullptr;
     std::int32_t* dflash_topk_ids   = nullptr;
+    // Wide (top-32) candidate list of the calibrated sampled selector. Dedicated scratch: the
+    // legacy top-16 extractor writes 16-wide rows even though the allocation above is 32 wide, so
+    // the two shapes must never share storage.
+    float* dflash_wide_vals         = nullptr;
+    std::int32_t* dflash_wide_ids   = nullptr;
     float* dflash_g                 = nullptr;
     std::int32_t* dflash_frontier   = nullptr;
     std::int32_t* dflash_supp_ids   = nullptr;

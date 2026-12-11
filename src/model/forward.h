@@ -91,10 +91,16 @@ public:
     void dflash_context_materialize(std::int32_t T, const std::int32_t* pos0_dev,
                                     const std::int32_t* valid_count_dev, std::int32_t pos0_host,
                                     hipStream_t s);
+    // `sampling_cfg` is DEVICE memory (read by the selector kernels) and must never be dereferenced
+    // on the host. `sampled_wide` is the host-side decision to keep the native top-32 candidate
+    // list: the caller passes true only when the config's temperature is > 0 and
+    // QWR_SPEC_SAMPLED is enabled (the forward code re-checks the gate). Default false keeps the
+    // legacy top-16 extraction.
     void dflash_draft_block(const std::int32_t* anchor_dev, const std::int32_t* pos0_dev,
                             const std::int32_t* add_count_dev, const std::uint32_t* seq_dev,
                             const kernels::SamplingConfig* sampling_cfg, std::int32_t* drafts_out,
-                            kernels::DraftDistribution* dists_out, hipStream_t s);
+                            kernels::DraftDistribution* dists_out, hipStream_t s,
+                            bool sampled_wide = false);
 
     hipStream_t fork_background(hipStream_t s);
     void join_background(hipStream_t s);

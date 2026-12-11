@@ -85,6 +85,8 @@ inline constexpr std::int32_t kDflashDraftSupportLegacy = kDflashSelectorTopK;  
 inline constexpr std::int32_t kDflashDraftQCap = 20;
 static_assert(kDraftSupport >= kDflashDraftQCap,
               "DraftDistribution must hold the plain sampler's top-20 q");
+static_assert(kDraftSupport >= kDflashDraftSupportMax,
+              "DraftDistribution must hold the selector's native top-32 candidates");
 
 // QWR_SPEC_SAMPLED: 1 => sampled DFlash drafting scores the top-32 candidates, exports the
 // calibrated top-20 q above, and draws the draft from it. Unset/0 => legacy top-16 selection

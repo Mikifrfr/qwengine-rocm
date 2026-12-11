@@ -954,7 +954,7 @@ void Forward::dflash_context_materialize(std::int32_t T, const std::int32_t* pos
 void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int32_t* pos0_dev,
                                  const std::int32_t* add_count_dev, const std::uint32_t* seq_dev,
                                  const k::SamplingConfig* sampling_cfg, std::int32_t* drafts_out,
-                                 k::DraftDistribution* dists_out, hipStream_t s) {
+                                 k::DraftDistribution* dists_out, hipStream_t s, bool sampled_wide) {
     if (!ctx_.dflash || !ctx_.dflash->loaded()) {
         throw std::logic_error("dflash_draft_block: DFlash2 is not loaded");
     }
@@ -1019,19 +1019,14 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
     // QWR_SPEC_SAMPLED=1 and temperature > 0 select the calibrated sampled path: keep the native
     // top-32 candidates and let the wide selector emit the plain sampler's top-20 q. Greedy
     // (temperature <= 0) and the default gate-off path stay on the legacy top-16 exact route.
-    const bool spec_sampled = sampling_cfg != nullptr && sampling_cfg->temperature > 0.0f &&
-                              k::dflash_spec_sampled_enabled();
-    // Wide candidate scratch: ws.logits is unused here on the fused-head path and is already
-    // consumed by the time stage 2 writes on the dense path (same stream, stage 1 completes
-    // first), so S*32 floats + S*32 int32 fit inside it without a new workspace field.
-    float* wide_vals = ws.logits;
-    std::int32_t* wide_ids =
-        ws.logits != nullptr
-            ? reinterpret_cast<std::int32_t*>(ws.logits +
-                                              std::size_t(S) * k::kDflashDraftSupportMax)
-            : nullptr;
-    if (spec_sampled && wide_ids == nullptr) {
-        throw std::runtime_error("dflash_draft_block: no logits scratch for the wide draft list");
+    // `sampling_cfg` points at DEVICE memory (the selector kernels consume it), so the host
+    // decision comes in as `sampled_wide`; dereferencing the config here would fault on the host.
+    const bool spec_sampled =
+        sampled_wide && sampling_cfg != nullptr && k::dflash_spec_sampled_enabled();
+    float* wide_vals             = ws.dflash_wide_vals;
+    std::int32_t* wide_ids       = ws.dflash_wide_ids;
+    if (spec_sampled && (wide_vals == nullptr || wide_ids == nullptr)) {
+        throw std::runtime_error("dflash_draft_block: missing wide draft-list scratch");
     }
     // Fuse the 166k-vocabulary head with the exact top-16: the head writes one sorted top-16 per
     // 128-column chunk and the merge produces the same ids/values the dense logits did.
