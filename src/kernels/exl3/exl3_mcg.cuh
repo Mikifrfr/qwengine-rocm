@@ -285,6 +285,80 @@ __device__ __forceinline__ void lane_frags_window(const u32* __restrict__ tile, 
     f[3] = mcg_2_perm(s[6], s[7]);
 }
 
+// ------------------------------------------------ two-word field reader (strip layout, bits <= 4)
+// The load-time strip layout (kernels/exl3/exl3.h) keeps every 16x16 tile at a 16-byte boundary,
+// so a lane's eight states -- one contiguous field of 7*bits + 16 <= 44 bits -- are always inside
+// two adjacent words of the tile. The two word indices (with the cyclic wrap folded in) and the
+// funnel shift depend only on the lane id and the bitrate, so a kernel hoists them once and the k
+// loop is two loads plus one variable shift and eight constant extracts per tile. This is the same
+// math as lane_states_window (values bit-identical, pinned by exl3_moe_repack_selftest), with the
+// per-state 64-bit shifts replaced by 32-bit extracts and the loads reduced to one word pair.
+template <int bits>
+struct trellis_field {
+    static_assert(bits >= 1 && bits <= 4, "two-word field: 7*bits + 16 <= 44 bits");
+    static constexpr std::int32_t words      = 8 * bits;
+    static constexpr std::int32_t field_bits = 7 * bits + 16;
+};
+
+// Word indices of the lane's field inside its tile (wrap folded into [0, words)) and the
+// right-aligning funnel shift, all loop-invariant for a given lane.
+template <int bits>
+__device__ __forceinline__ void lane_field_geom(std::int32_t lane, std::int32_t& i0,
+                                                std::int32_t& i1, std::int32_t& sh) {
+    constexpr std::int32_t kWords = trellis_field<bits>::words;
+    constexpr std::int32_t kField = trellis_field<bits>::field_bits;
+    const std::int32_t at = lane * 8 * bits + bits - 16;  // first bit of state j = 7
+    std::int32_t a        = at >> 5;                       // may be -1: wraps into the last word
+    sh                    = 64 - (at & 31) - kField;        // >= 0 for bits <= 4
+    i0                    = a < 0 ? a + kWords : a;
+    i1                    = a + 1 >= kWords ? a + 1 - kWords : a + 1;
+}
+
+// State j of one lane from the right-aligned field: `lo` holds field bits 0..31, `hi` the rest
+// (bits > 32 only for bits 3 and 4). One v_bfe_u32 per state that fits in a word, one
+// v_alignbit_b32 + mask for the at most three that straddle a word boundary.
+template <int bits, int j>
+__device__ __forceinline__ u32 field_state(u32 lo, u32 hi) {
+    constexpr std::int32_t off = (7 - j) * bits;
+    if constexpr (off + 16 <= 32) {
+        return (lo >> off) & 0xffffu;
+    } else if constexpr (off >= 32) {
+        return (hi >> (off - 32)) & 0xffffu;
+    } else {
+        return u32(((u64(hi) << 32) | u64(lo)) >> off) & 0xffffu;
+    }
+}
+
+// The eight states of one lane from the two words that hold its field.
+template <int bits>
+__device__ __forceinline__ void lane_states_pair(u32 w0, u32 w1, std::int32_t sh, u32 (&s)[8]) {
+    const u64 pair = (u64(w0) << 32) | u64(w1);
+    const u32 lo   = u32(pair >> sh);
+    u32 hi         = 0;
+    if constexpr (trellis_field<bits>::field_bits > 32) hi = w0 >> sh;
+    s[0] = field_state<bits, 0>(lo, hi);
+    s[1] = field_state<bits, 1>(lo, hi);
+    s[2] = field_state<bits, 2>(lo, hi);
+    s[3] = field_state<bits, 3>(lo, hi);
+    s[4] = field_state<bits, 4>(lo, hi);
+    s[5] = field_state<bits, 5>(lo, hi);
+    s[6] = field_state<bits, 6>(lo, hi);
+    s[7] = field_state<bits, 7>(lo, hi);
+}
+
+// lane_frags over the two-word field form, one v_perm_b32 pair per half2 (bit-identical to mcg_2).
+template <int bits>
+__device__ __forceinline__ void lane_frags_pair(u32 w0, u32 w1, std::int32_t sh,
+                                                __half2 (&f)[4]) {
+    u32 s[8];
+    lane_states_pair<bits>(w0, w1, sh, s);
+    f[0] = mcg_2_perm(s[0], s[1]);
+    f[1] = mcg_2_perm(s[2], s[3]);
+    f[2] = mcg_2_perm(s[4], s[5]);
+    f[3] = mcg_2_perm(s[6], s[7]);
+}
+
+
 // The (r, c) of state j for lane `lane` inside a 16x16 tile (for scatter paths).
 __device__ __forceinline__ int tile_row(int lane, int j) {
     return 2 * (lane & 3) + (j & 1) + 8 * ((j >> 1) & 1);

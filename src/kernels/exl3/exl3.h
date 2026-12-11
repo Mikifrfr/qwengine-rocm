@@ -43,6 +43,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace qwr::kernels {
 
@@ -67,6 +68,102 @@ struct Exl3Weight {
     return static_cast<std::size_t>(w.k / 16) * static_cast<std::size_t>(w.n / 16) * 16u *
            static_cast<std::size_t>(w.k_bits);
 }
+
+// ------------------------------------------------------- routed-expert trellis repack (strip-v1)
+// QWR_TRELLIS_REPACK=1 moves every routed-expert trellis at load time from the canonical
+// `[k/16][n/16]` tile order into one 128-column wave strip per (expert, projection):
+//
+//   strip-v1:  [colblock][k-tile][warp-tile][8*k_bits u32 words]
+//              colblock = (n/16) / 8   (one CTA's 8 warp tiles, 128 output columns)
+//
+// i.e. the eight 16-column tiles a decode CTA's eight waves read at one k step are contiguous,
+// so a CTA's whole k loop walks one dwordx4-aligned strip sequentially instead of striding by
+// `n/16 * 32*k_bits` bytes per step. Tile order is a pure permutation: the layout is **size
+// neutral (1.000x)**, every 16x16 tile keeps its 32*k_bits-byte span and its 16-byte boundary
+// (all legal bitrates 32..256 B are multiples of 16), and decoding is bit-identical because the
+// same words are read, only at a different address.
+//
+// The old layout stays the default and the fallback: with the flag off the loader uploads the
+// canonical bytes unchanged and every kernel uses the legacy index below (bit-identical to
+// 544e45d). `Exl3LoadStats::trellis_layout_version` records what the loader actually did and
+// `exl3_trellis_layout()` publishes it to the kernels (model/exl3_weights.cpp audits every
+// expert tensor first; any contract violation keeps the whole expert set on the legacy layout).
+inline constexpr std::uint32_t kExl3TrellisLayoutUnknown = 0xffffffffu;
+inline constexpr std::uint32_t kExl3TrellisLayoutLegacy  = 0;
+inline constexpr std::uint32_t kExl3TrellisLayoutStrip   = 1;
+inline constexpr std::int32_t kExl3TrellisStripTiles     = 8;   // warp tiles per strip = 128 columns
+inline constexpr std::size_t kExl3TrellisTileAlign       = 16;  // bytes; every tile start
+
+[[nodiscard]] inline std::size_t exl3_trellis_tile_words(std::int32_t k_bits) noexcept {
+    return 8u * static_cast<std::size_t>(k_bits < 1 ? 0 : k_bits);
+}
+
+[[nodiscard]] inline std::size_t exl3_trellis_tile_bytes(std::int32_t k_bits) noexcept {
+    return 32u * static_cast<std::size_t>(k_bits < 1 ? 0 : k_bits);
+}
+
+// Canonical `[k/16][n/16]` word index of tile (kt, nt).
+[[nodiscard]] inline std::size_t exl3_trellis_legacy_tile_index(std::int32_t kt, std::int32_t nt,
+                                                                std::int32_t nt_total,
+                                                                std::int32_t k_bits) noexcept {
+    return (static_cast<std::size_t>(kt) * static_cast<std::size_t>(nt_total) + nt) *
+           exl3_trellis_tile_words(k_bits);
+}
+
+// strip-v1 word index of tile (kt, nt).
+[[nodiscard]] inline std::size_t exl3_trellis_strip_tile_index(std::int32_t kt, std::int32_t nt,
+                                                               std::int32_t kt_total,
+                                                               std::int32_t k_bits) noexcept {
+    const std::int32_t cb = nt / kExl3TrellisStripTiles;
+    const std::int32_t w8 = nt % kExl3TrellisStripTiles;
+    return ((static_cast<std::size_t>(cb) * static_cast<std::size_t>(kt_total) + kt) *
+                kExl3TrellisStripTiles +
+            w8) *
+           exl3_trellis_tile_words(k_bits);
+}
+
+// Shape half of the strip contract. n must be a whole number of 128-column blocks and k a whole
+// number of 16-row tiles; k_bits 1..8 makes the tile a 16-byte multiple.
+[[nodiscard]] inline bool exl3_trellis_strip_shape_ok(std::int32_t k, std::int32_t n,
+                                                      std::int32_t k_bits) noexcept {
+    return k > 0 && n > 0 && k_bits >= 1 && k_bits <= 8 && (k % 16) == 0 && (n % 128) == 0;
+}
+
+// Pointer half: aligned base and 16-byte tile stride.
+[[nodiscard]] inline bool exl3_trellis_strip_ptr_ok(const void* base) noexcept {
+    return base != nullptr &&
+           (reinterpret_cast<std::uintptr_t>(base) % kExl3TrellisTileAlign) == 0;
+}
+
+// Pure host permutation: src is one canonical trellis tensor ([kt][nt] tiles, k*n*k_bits/8 bytes),
+// dst receives the same bytes reordered strip-v1. Tile copies only: bit-identical by construction.
+inline void exl3_trellis_strip_permute(void* dst, const void* src, std::int32_t k, std::int32_t n,
+                                       std::int32_t k_bits) noexcept {
+    const std::size_t tile = exl3_trellis_tile_bytes(k_bits);
+    const auto* in         = static_cast<const std::uint8_t*>(src);
+    auto* out              = static_cast<std::uint8_t*>(dst);
+    const std::int32_t kt_total = k / 16;
+    const std::int32_t nt_total = n / 16;
+    for (std::int32_t kt = 0; kt < kt_total; ++kt) {
+        for (std::int32_t nt = 0; nt < nt_total; ++nt) {
+            const std::size_t si = exl3_trellis_legacy_tile_index(kt, nt, nt_total, k_bits) * 4;
+            const std::size_t di = exl3_trellis_strip_tile_index(kt, nt, kt_total, k_bits) * 4;
+            std::memcpy(out + di, in + si, tile);
+        }
+    }
+}
+
+// Which layout the routed-expert weights in this process carry (kExl3TrellisLayoutLegacy when
+// QWR_TRELLIS_REPACK is unset). The model loader overrides it after its per-weight audit with
+// exl3_trellis_set_layout(); kernels read it per launch and must not assume a value.
+[[nodiscard]] std::uint32_t exl3_trellis_layout();
+void exl3_trellis_set_layout(std::uint32_t layout);
+
+// Device self-test of the strip reader against the legacy reader, all bitrates 1..8, every lane,
+// three projections with different bitrates and a padded per-expert slab stride. Returns the
+// number of differing values (0 = pass) and prints one line. Called by tests/test_exl3.cpp.
+[[nodiscard]] int exl3_moe_repack_selftest();
+
 
 // One expert-batched projection set. `gate` / `up` / `down` are the expert-0 views and each view's
 // `suh` / `svh` already point at that projection's region of the expert-0 slot; the per-expert

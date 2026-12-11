@@ -3,6 +3,7 @@
 #include "model/exl3_weights.h"
 
 #include "core/device.h"
+#include "kernels/exl3/exl3.h"
 
 #include <nlohmann/json.hpp>
 
@@ -32,6 +33,17 @@ namespace {
 constexpr std::size_t kAlign      = 32;
 constexpr std::size_t kStagingMiB = 32;
 constexpr std::uint32_t kMcgBits  = 0xCBAC1FEDu;
+
+// QWR_TRELLIS_REPACK load-time expert-trellis repack (kernels/exl3/exl3.h "strip-v1"):
+// `g_expert_repack` is final *before* binding (a metadata pre-scan of every expert tensor),
+// because the transforms baked into the upload list must agree with the layout the kernels read;
+// a checkpoint that fails the contract keeps the legacy bytes everywhere.
+bool g_expert_repack = false;
+
+bool expert_repack_requested() {
+    const char* v = std::getenv("QWR_TRELLIS_REPACK");
+    return v != nullptr && std::atoi(v) != 0;
+}
 
 [[noreturn]] void fail(const std::string& what) {
     throw std::runtime_error("exl3_weights: " + what);
@@ -263,6 +275,22 @@ Transform make_trellis_permute(const io::StTensorInfo* info, std::int32_t kb, st
     };
 }
 
+// Load-time strip-v1 repack of one routed-expert trellis tensor: a pure tile permutation (see
+// kernels/exl3/exl3.h), so the decoded weights are bit-identical and the byte size is unchanged.
+Transform make_trellis_strip(const io::StTensorInfo* info, std::int32_t kb, std::int32_t nb,
+                             std::int32_t bits) {
+    return [info, kb, nb, bits](const io::SafetensorsSet& set, std::uint8_t* dst) {
+        if (!kernels::exl3_trellis_strip_shape_ok(kb * 16, nb * 16, bits)) {
+            fail("'" + info->name + "' violates the strip-v1 trellis contract");
+        }
+        std::vector<std::uint16_t> src(static_cast<std::size_t>(kb) *
+                                       static_cast<std::size_t>(nb) *
+                                       static_cast<std::size_t>(16 * bits));
+        set.read_tensor(*info, src.data());
+        kernels::exl3_trellis_strip_permute(dst, src.data(), kb * 16, nb * 16, bits);
+    };
+}
+
 // ---------------------------------------------------------------------------------------------
 // Binding plan: one aligned arena, raw reads for most tensors, host rewrites for the rest.
 // ---------------------------------------------------------------------------------------------
@@ -340,6 +368,13 @@ public:
 
     void raw_at(const io::StTensorInfo& info, std::uint64_t dst, bool cold = false) {
         record(info, dst, info.bytes, cold, {});
+    }
+
+    // Host transform into an already-reserved destination (the expert slab copies tiles in, one
+    // tensor at a time; the repack transform rewrites those tiles in place in the same span).
+    void transformed_at(const io::StTensorInfo& info, std::uint64_t dst, Transform fn,
+                        bool cold = false) {
+        record(info, dst, info.bytes, cold, std::move(fn));
     }
 
     // Strong validation helpers.
@@ -562,6 +597,18 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
         shape[2].kb * 16 != dims::kExpertInter || shape[2].nb * 16 != dims::kHidden) {
         fail(prefix + "expert dimensions are not the expected 2048->512 / 512->2048");
     }
+    // QWR_TRELLIS_REPACK per-weight audit (metadata half): every expert tensor must have a whole
+    // number of 128-column strips and 16-byte tiles. The decision is made once for the whole model
+    // before binding, so a rejection here is a programming error, not a fallback path.
+    const bool strip = g_expert_repack;
+    if (strip) {
+        for (int i = 0; i < 3; ++i) {
+            if (!kernels::exl3_trellis_strip_shape_ok(shape[i].kb * 16, shape[i].nb * 16,
+                                                      shape[i].bits)) {
+                fail("'" + prefix + "' expert trellis tensors do not meet the strip-v1 contract");
+            }
+        }
+    }
 
     const std::uint32_t codebook_gate = b.mcg_codebook(prefix + "mlp.experts.0.gate_proj.mcg");
     const std::uint32_t codebook_up   = b.mcg_codebook(prefix + "mlp.experts.0.up_proj.mcg");
@@ -617,7 +664,13 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
                                        (i == 0 ? 0 : i == 1 ? up_suh_off : down_suh_off);
             const std::uint64_t voff = svh_base + static_cast<std::uint64_t>(e) * svh_stride +
                                        (i == 0 ? 0 : i == 1 ? up_svh_off : down_svh_off);
-            b.raw_at(trellis, toff, true);
+            if (strip) {
+                b.transformed_at(trellis, toff,
+                                 make_trellis_strip(&trellis, shape[i].kb, shape[i].nb, shape[i].bits),
+                                 true);
+            } else {
+                b.raw_at(trellis, toff, true);
+            }
             b.raw_at(suh, soff, true);
             b.raw_at(svh, voff, true);
         }
@@ -821,6 +874,99 @@ void bind_all(const io::SafetensorsSet& set, Binder& b, const Exl3ModelMeta& met
         bind_mixer(b, "mtp.hyper_connection_mixer.", mtp.mixer);
         bind_layer(b, "mtp.layers.0.", true, mtp.layer);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// QWR_TRELLIS_REPACK: decide the expert layout before any upload is recorded.
+// ---------------------------------------------------------------------------------------------
+bool expert_repack_supported(const io::SafetensorsSet& set, const Exl3ModelMeta& meta,
+                             const Exl3WeightsOptions& options) {
+    (void)meta;  // the binding pass covers every engine layer; a missing tensor fails there
+    const char* projs[3] = {"gate_proj", "up_proj", "down_proj"};
+    auto layer_ok = [&](const std::string& prefix) {
+        for (int i = 0; i < 3; ++i) {
+            const io::StTensorInfo* t = set.find(prefix + "mlp.experts.0." + projs[i] + ".trellis");
+            if (t == nullptr || t->dtype != io::StDtype::I16 || t->ndim != 3 ||
+                t->shape[2] % 16 != 0) {
+                return false;
+            }
+            const std::int32_t k    = static_cast<std::int32_t>(t->shape[0] * 16);
+            const std::int32_t n    = static_cast<std::int32_t>(t->shape[1] * 16);
+            const std::int32_t bits = static_cast<std::int32_t>(t->shape[2] / 16);
+            if (!kernels::exl3_trellis_strip_shape_ok(k, n, bits)) return false;
+        }
+        return true;
+    };
+    for (int i = 0; i < dims::kLayers; ++i) {
+        if (!layer_ok("model.language_model.layers." + std::to_string(i) + ".")) return false;
+    }
+    if (options.include_mtp && !layer_ok("mtp.layers.0.")) return false;
+    return true;
+}
+
+// Called once before binding: final `g_expert_repack` + the layout the kernels must read. With
+// QWR_TRELLIS_REPACK unset this publishes Legacy and every byte of the checkpoint stays canonical.
+void init_expert_repack(const io::SafetensorsSet& set, const Exl3ModelMeta& meta,
+                        const Exl3WeightsOptions& options) {
+    const bool requested = expert_repack_requested();
+    g_expert_repack      = requested && expert_repack_supported(set, meta, options);
+    kernels::exl3_trellis_set_layout(g_expert_repack ? kernels::kExl3TrellisLayoutStrip
+                                                     : kernels::kExl3TrellisLayoutLegacy);
+    if (requested && !g_expert_repack) {
+        std::printf("[exl3 trellis] QWR_TRELLIS_REPACK requested but the expert tensors do not "
+                    "meet the strip-v1 contract; keeping the legacy layout\n");
+    }
+}
+
+// Post-bind per-weight audit: every bound expert trellis (all layers, all 256 experts, all three
+// projections, optional MTP) must satisfy the strip contract when the repack is active. Also the
+// source of the layout line's counters; the byte count is the logical tensor size, which the
+// repack does not change (1.000x).
+void audit_expert_repack(Exl3Weights& w, bool include_mtp) {
+    std::uint32_t tensors = 0;
+    std::uint64_t tiles   = 0;
+    std::uint64_t bytes   = 0;
+    auto one = [&](const Exl3Experts& ex, int layer) {
+        if (g_expert_repack) {
+            if ((ex.trellis_expert_stride() % kernels::kExl3TrellisTileAlign) != 0 ||
+                (ex.trellis_up_offset() % kernels::kExl3TrellisTileAlign) != 0 ||
+                (ex.trellis_down_offset() % kernels::kExl3TrellisTileAlign) != 0) {
+                fail("expert slab stride breaks the strip-v1 16-byte tile contract at layer " +
+                     std::to_string(layer));
+            }
+        }
+        const Exl3Weight* views[3] = {&ex.gate, &ex.up, &ex.down};
+        for (const Exl3Weight* v : views) {
+            if (g_expert_repack &&
+                (!kernels::exl3_trellis_strip_shape_ok(v->k, v->n, v->k_bits) ||
+                 !kernels::exl3_trellis_strip_ptr_ok(v->trellis))) {
+                fail("expert trellis violates the strip-v1 contract after binding at layer " +
+                     std::to_string(layer));
+            }
+            ++tensors;
+            tiles += static_cast<std::uint64_t>(v->k / 16) * static_cast<std::uint64_t>(v->n / 16);
+            bytes += v->trellis_bytes();
+        }
+    };
+    for (int i = 0; i < dims::kLayers; ++i) one(w.layer(i).moe.experts, i);
+    if (include_mtp && w.mtp().present) one(w.mtp().layer.moe.experts, -1);
+    Exl3LoadStats& s        = w.stats();
+    s.trellis_layout_version =
+        g_expert_repack ? kernels::kExl3TrellisLayoutStrip : kernels::kExl3TrellisLayoutLegacy;
+    s.trellis_tensors = tensors;
+    s.trellis_tiles   = tiles;
+    s.trellis_bytes   = bytes;
+    if (g_expert_repack) {
+        std::printf("[exl3 trellis] layout=strip-v1(tensors=%u, tiles=%llu, %.3f GiB, "
+                    "tile=32*k_bits B, size=1.000x)\n",
+                    tensors, static_cast<unsigned long long>(tiles),
+                    static_cast<double>(bytes) / double(1ull << 30));
+    } else if (expert_repack_requested()) {
+        std::printf("[exl3 trellis] layout=legacy(tensors=%u, tiles=%llu, %.3f GiB)\n", tensors,
+                    static_cast<unsigned long long>(tiles),
+                    static_cast<double>(bytes) / double(1ull << 30));
+    }
+    std::fflush(stdout);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1228,6 +1374,7 @@ Exl3Weights Exl3Weights::load(const std::filesystem::path& model_dir, hipStream_
     set.require_complete({"ngram_embedding", "model.visual."});
 
     Exl3ModelMeta meta = resolve_meta(set, model_dir);
+    init_expert_repack(set, meta, options);
 
     Exl3Weights plan;
     std::uint64_t dense_bytes = 0;
@@ -1275,6 +1422,7 @@ Exl3Weights Exl3Weights::load(const std::filesystem::path& model_dir, hipStream_
                                 ? w.stats_.arena_bytes - w.stats_.expert_bytes
                                 : 0;
     w.stats_.exl3_tensors = count_exl3(w, options.include_mtp);
+    audit_expert_repack(w, options.include_mtp);
     return w;
 }
 
@@ -1287,6 +1435,10 @@ Exl3Plan Exl3Weights::plan(const std::filesystem::path& model_dir,
     Exl3Plan out;
     out.meta = resolve_meta(set, model_dir);
     out.tensors_in_set = static_cast<std::uint32_t>(set.tensor_count());
+
+    // Planning only needs the decision (upload sizes are identical in both layouts); the public
+    // plan() does not publish a kernel layout because it does not bind any bytes.
+    g_expert_repack = expert_repack_requested() && expert_repack_supported(set, out.meta, options);
 
     Exl3Weights temp;
     Binder binder(set, nullptr);

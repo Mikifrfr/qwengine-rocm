@@ -289,6 +289,14 @@ struct Exl3LoadStats {
     std::uint32_t tensors_bound = 0;
     std::uint32_t expert_tensors = 0;
     std::uint32_t exl3_tensors = 0;
+    // Routed-expert trellis audit (kernels/exl3/exl3.h): kExl3TrellisLayoutStrip when
+    // QWR_TRELLIS_REPACK physically reordered every expert trellis into strip-v1, legacy (0)
+    // otherwise. The byte count is unchanged by the repack (1.000x); there are
+    // k/16 * n/16 tiles per expert tensor.
+    std::uint32_t trellis_layout_version = 0;
+    std::uint32_t trellis_tensors        = 0;
+    std::uint64_t trellis_tiles          = 0;
+    std::uint64_t trellis_bytes          = 0;
 };
 
 // Result of the read-only planning pass: validates the whole checkpoint and reports the exact
@@ -326,6 +334,7 @@ public:
     EmbeddingTable& embedding() noexcept { return embedding_; }
     [[nodiscard]] const Exl3ModelMeta& meta() const noexcept { return meta_; }
     [[nodiscard]] const Exl3LoadStats& stats() const noexcept { return stats_; }
+    [[nodiscard]] Exl3LoadStats& stats() noexcept { return stats_; }
     [[nodiscard]] std::uint64_t arena_bytes() const noexcept {
         return arena_.bytes + cold_arena_.bytes;
     }

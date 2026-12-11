@@ -626,6 +626,9 @@ void pack_slab(std::vector<std::uint16_t>& dst, std::vector<std::uint16_t>& suh_
 
 void test_moe() {
     std::printf("[4] exl3_moe (T = 1, 8, 16)\n");
+    // This section builds canonical (legacy) trellis bytes itself, so it must read them with the
+    // legacy layout even if the process environment requests the load-time repack.
+    exl3_trellis_set_layout(kExl3TrellisLayoutLegacy);
     const int kHid = kMoeHidden, kInt = kMoeInter, kE = 16, topk = kMoeTopK;
     std::mt19937 rng(0xbeef);
 
@@ -1080,6 +1083,221 @@ void test_moe() {
     ws.hot_min = 64;
 }
 
+// ------------------------------------------------------------------------ 5. load-time repack
+// QWR_TRELLIS_REPACK moves the routed-expert trellis bytes to strip-v1 at load. The only
+// acceptable outcome is *bit-identical* decode, so this test:
+//   a) checks the host permutation for every bitrate (size neutral, every tile's bytes preserved,
+//      16-byte tile starts, a pure permutation of the words);
+//   b) runs the device reader A/B (all bits 1..8, every lane, padded expert slabs);
+//   c) runs the real up / down+combine / prefill path twice, once on the canonical bytes with the
+//      legacy layout and once on the repacked bytes with the strip layout, and memcmps act / yrot
+//      / X. A third run (repacked bytes, legacy layout) must differ, otherwise the layout switch
+//      would be untested.
+void test_moe_repack() {
+    std::printf("[5] trellis repack (strip-v1 load layout)\n");
+    std::mt19937 rng(0x5eed);
+
+    // ---- a) host permutation contract, every bitrate.
+    for (int bits = 1; bits <= 8; ++bits) {
+        const int kb = 4, nb = 16;  // 4 k tiles, 2 strips of 8 n tiles
+        const int k = kb * 16, n = nb * 16;
+        const std::size_t tile_words = 8 * static_cast<std::size_t>(bits);  // u32 per tile
+        // A trellis tile is 16*k_bits uint16 elements (twice its u32 word count); the buffer must
+        // hold the full tensor or the permutation below writes past its end.
+        std::vector<std::uint16_t> src(static_cast<std::size_t>(kb) * nb * 16 * bits);
+        std::uniform_int_distribution<int> rnd(0, 65535);
+        for (auto& v : src) v = static_cast<std::uint16_t>(rnd(rng));
+        std::vector<std::uint16_t> dst(src.size(), 0);
+        exl3_trellis_strip_permute(dst.data(), src.data(), k, n, bits);
+        CHECK(exl3_trellis_strip_shape_ok(k, n, bits));
+        CHECK(exl3_trellis_tile_bytes(bits) == 32u * static_cast<std::size_t>(bits));
+        int bad_tiles = 0;
+        for (int kt = 0; kt < kb; ++kt) {
+            for (int nt = 0; nt < nb; ++nt) {
+                const std::size_t li = exl3_trellis_legacy_tile_index(kt, nt, nb, bits);
+                const std::size_t si = exl3_trellis_strip_tile_index(kt, nt, kb, bits);
+                CHECK((si * 4) % 16 == 0);  // every tile is dwordx4 aligned
+                CHECK((li + tile_words) * 4 <= src.size() * 2);
+                if (std::memcmp(src.data() + li * 2, dst.data() + si * 2, tile_words * 4) != 0) {
+                    ++bad_tiles;
+                }
+            }
+        }
+        auto sorted_src = src;
+        auto sorted_dst = dst;
+        std::sort(sorted_src.begin(), sorted_src.end());
+        std::sort(sorted_dst.begin(), sorted_dst.end());
+        if (bad_tiles != 0 || sorted_src != sorted_dst) {
+            std::printf("    bits=%d permutation %s (%d bad tiles)\n", bits,
+                        sorted_src == sorted_dst ? "bijective" : "NOT bijective", bad_tiles);
+        }
+        CHECK(bad_tiles == 0);
+        CHECK(sorted_src == sorted_dst);
+    }
+
+    // ---- b) device reader A/B over every bitrate / lane / padded expert slab.
+    const int reader_bad = exl3_moe_repack_selftest();
+    CHECK(reader_bad == 0);
+
+    // ---- c) real decode path, canonical bytes vs repacked bytes.
+    // 8 experts so a token's 8 routed slots are 8 *distinct* experts (the top-k contract). Every
+    // expert then carries exactly M slots at M tokens, which is also the widest case the fused
+    // T=1..4 epilogue serves (one slot per token), so fused+strip can be compared bit-for-bit.
+    const int kHid = kMoeHidden, kInt = kMoeInter, kE = 8, topk = kMoeTopK;
+    std::vector<CpuExpert> exps(kE);
+    for (int e = 0; e < kE; ++e) {
+        build_matrix(exps[e].gate, kHid, kInt, 2, rng, 4000 + e);  // the checkpoint's 2-bit layers
+        build_matrix(exps[e].up, kHid, kInt, 2, rng, 5000 + e);
+        build_matrix(exps[e].down, kInt, kHid, 3, rng, 6000 + e);  // and 3-bit down
+    }
+    std::vector<const CpuMatrix*> g, up, dn;
+    for (int e = 0; e < kE; ++e) {
+        g.push_back(&exps[e].gate);
+        up.push_back(&exps[e].up);
+        dn.push_back(&exps[e].down);
+    }
+    std::vector<std::uint16_t> gtr, gsu, gsv, utr, usu, usv, dtr, dsu, dsv;
+    pack_slab(gtr, gsu, gsv, g);
+    pack_slab(utr, usu, usv, up);
+    pack_slab(dtr, dsu, dsv, dn);
+    std::vector<std::uint16_t> gtr_s, utr_s, dtr_s;
+    auto strip_pack = [](std::vector<std::uint16_t>& dst, const std::vector<const CpuMatrix*>& src,
+                         int k, int n) {
+        const std::size_t per = src[0]->trellis.size();
+        dst.assign(per * src.size(), 0);
+        for (std::size_t e = 0; e < src.size(); ++e) {
+            exl3_trellis_strip_permute(dst.data() + e * per, src[e]->trellis.data(), k, n,
+                                       src[e]->bits);
+        }
+    };
+    strip_pack(gtr_s, g, kHid, kInt);
+    strip_pack(utr_s, up, kHid, kInt);
+    strip_pack(dtr_s, dn, kInt, kHid);
+
+    auto view = [](const DevBuf& tr, const DevBuf& su, const DevBuf& sv, int bits, int kk, int nn) {
+        return Exl3Weight{tr.as<std::uint16_t>(),
+                          reinterpret_cast<const __half*>(su.as<std::uint16_t>()),
+                          reinterpret_cast<const __half*>(sv.as<std::uint16_t>()), bits, nn, kk};
+    };
+    auto make_dev = [&](std::vector<std::uint16_t>& tr, std::vector<std::uint16_t>& su,
+                        std::vector<std::uint16_t>& sv, int bits, int kk, int nn, DevBuf& dtr,
+                        DevBuf& dsu, DevBuf& dsv, int e) {
+        dtr.upload(tr.data(), tr.size() * 2);
+        dsu.upload(su.data(), su.size() * 2);
+        dsv.upload(sv.data(), sv.size() * 2);
+        (void)e;
+        return view(dtr, dsu, dsv, bits, kk, nn);
+    };
+    DevBuf lgtr, lgsu, lgsv, lutr, lusu, lusv, ldtr, ldsu, ldsv;
+    DevBuf sgtr, sgsu, sgsv, sutr, susu, susv, sdtr, sdsu, sdsv;
+    const Exl3Experts dev_legacy = exl3_experts_separate(
+        make_dev(gtr, gsu, gsv, 2, kHid, kInt, lgtr, lgsu, lgsv, 0),
+        make_dev(utr, usu, usv, 2, kHid, kInt, lutr, lusu, lusv, 0),
+        make_dev(dtr, dsu, dsv, 3, kInt, kHid, ldtr, ldsu, ldsv, 0), kE);
+    const Exl3Experts dev_strip = exl3_experts_separate(
+        make_dev(gtr_s, gsu, gsv, 2, kHid, kInt, sgtr, sgsu, sgsv, 0),
+        make_dev(utr_s, usu, usv, 2, kHid, kInt, sutr, susu, susv, 0),
+        make_dev(dtr_s, dsu, dsv, 3, kInt, kHid, sdtr, sdsu, sdsv, 0), kE);
+
+    const int max_tokens = 16;
+    DevBuf dws;
+    dws.alloc(exl3_moe_workspace_bytes(max_tokens));
+    Exl3MoeWorkspace ws = make_exl3_moe_workspace(dws.p, max_tokens);
+
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    std::vector<float> inj(max_tokens * 4), sh_gate(max_tokens),
+        y_shared(static_cast<std::size_t>(max_tokens) * kHid);
+    for (auto& v : inj) v = u(rng);
+    for (auto& v : sh_gate) v = 0.5f + 0.1f * u(rng);
+    for (auto& v : y_shared) v = u(rng);
+    std::vector<Bf16> x(static_cast<std::size_t>(max_tokens) * kHid);
+    for (auto& v : x) v = float_to_bf16(u(rng));
+    DevBuf dx, dinj, dsh, dys;
+    dx.upload(x.data(), x.size() * 2);
+    dinj.upload(inj.data(), inj.size() * 4);
+    dsh.upload(sh_gate.data(), sh_gate.size() * 4);
+    dys.upload(y_shared.data(), y_shared.size() * 4);
+
+    for (int M : {1, 8, 16}) {
+        const int slots = M * topk;
+        std::vector<std::int32_t> idx(slots);
+        std::vector<float> wts(slots, 1.0f / topk);
+        // Every token routes all kE experts once: valid top-k (distinct within a token) and each
+        // expert carries exactly M slots, the shape the fused epilogue supports.
+        for (int s = 0; s < slots; ++s) idx[s] = s % kE;
+        std::vector<float> X0(static_cast<std::size_t>(M) * 4 * kHid);
+        for (auto& v : X0) v = u(rng);
+        hipMemcpy(ws.idx, idx.data(), sizeof(std::int32_t) * slots, hipMemcpyHostToDevice);
+        hipMemcpy(ws.wts, wts.data(), sizeof(float) * slots, hipMemcpyHostToDevice);
+        hipMemcpy(ws.sh_gate, sh_gate.data(), sizeof(float) * M, hipMemcpyHostToDevice);
+
+        struct Run {
+            std::vector<std::uint16_t> act;
+            std::vector<float> yrot, X;
+        };
+        auto run = [&](const Exl3Experts& dev, std::uint32_t layout, bool prefill) {
+            exl3_trellis_set_layout(layout);
+            Run r;
+            DevBuf dX;
+            dX.upload(X0.data(), X0.size() * 4);
+            if (prefill) {
+                exl3_moe_prefill(dx.as<Bf16>(), M, dev, dys.as<float>(), dinj.as<float>(),
+                                 dX.as<float>(), ws, nullptr);
+            } else {
+                exl3_moe_up_decode(dx.as<Bf16>(), M, dev, ws, nullptr);
+                exl3_moe_down_combine_decode(M, dev, dys.as<float>(), dinj.as<float>(),
+                                             dX.as<float>(), ws, nullptr);
+            }
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+            r.act.resize(static_cast<std::size_t>(slots) * kInt);
+            r.yrot.resize(static_cast<std::size_t>(slots) * kHid);
+            r.X.resize(X0.size());
+            hipMemcpy(r.act.data(), ws.act, r.act.size() * 2, hipMemcpyDeviceToHost);
+            hipMemcpy(r.yrot.data(), ws.yrot, r.yrot.size() * 4, hipMemcpyDeviceToHost);
+            dX.download(r.X.data(), r.X.size() * 4);
+            return r;
+        };
+        for (bool prefill : {false, true}) {
+            const Run a = run(dev_legacy, kExl3TrellisLayoutLegacy, prefill);
+            const Run b = run(dev_strip, kExl3TrellisLayoutStrip, prefill);
+            const Run c = run(dev_strip, kExl3TrellisLayoutLegacy, prefill);
+            const bool ab = std::memcmp(a.act.data(), b.act.data(), a.act.size() * 2) == 0 &&
+                            std::memcmp(a.yrot.data(), b.yrot.data(), a.yrot.size() * 4) == 0 &&
+                            std::memcmp(a.X.data(), b.X.data(), a.X.size() * 4) == 0;
+            const bool ac = std::memcmp(a.act.data(), c.act.data(), a.act.size() * 2) == 0 &&
+                            std::memcmp(a.X.data(), c.X.data(), a.X.size() * 4) == 0;
+            // w4-moefuse-b x strip-v1: the fused T=1..4 pass must understand the strip layout and
+            // stay bit-identical to the split legacy block, so both flags can be enabled together.
+            auto set_env = [](const char* name, const char* value) {
+#ifdef _WIN32
+                (void)_putenv_s(name, value);
+#else
+                if (value[0] != '\0')
+                    (void)setenv(name, value, 1);
+                else
+                    (void)unsetenv(name);
+#endif
+            };
+            bool ad = true;
+            if (!prefill && M <= 4) {
+                set_env("QWR_MOE_FUSE_T1", "1");
+                const Run d = run(dev_strip, kExl3TrellisLayoutStrip, false);
+                set_env("QWR_MOE_FUSE_T1", "");
+                ad = std::memcmp(a.act.data(), d.act.data(), a.act.size() * 2) == 0 &&
+                     std::memcmp(a.yrot.data(), d.yrot.data(), a.yrot.size() * 4) == 0 &&
+                     std::memcmp(a.X.data(), d.X.data(), a.X.size() * 4) == 0;
+            }
+            std::printf("    T=%2d %-7s legacy-vs-strip %s, layout sensitivity %s, fused+strip %s\n",
+                        M, prefill ? "prefill" : "decode", ab ? "bit-identical" : "DIFF",
+                        ac ? "NOT SENSITIVE" : "ok", ad ? "bit-identical" : "DIFF");
+            CHECK(ab);
+            CHECK(!ac);
+            CHECK(ad);
+        }
+    }
+    exl3_trellis_set_layout(kExl3TrellisLayoutLegacy);
+}
+
 }  // namespace
 
 int main() {
@@ -1098,6 +1316,7 @@ int main() {
         test_linear();
         test_gr_shapes();
         test_moe();
+        test_moe_repack();
     } catch (const std::exception& e) {
         std::printf("FAIL: exception: %s\n", e.what());
         ++g_failures;

@@ -35,12 +35,16 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace qwr::kernels {
 namespace {
 
 using exl3::h_bits;
 using exl3::u32;
+
+// Routed-expert trellis layout published by the loader (see exl3_trellis_layout in exl3.h).
+std::uint32_t g_trellis_layout = kExl3TrellisLayoutUnknown;
 
 constexpr int kHid     = kMoeHidden;   // 2048
 constexpr int kInt     = kMoeInter;    // 512
@@ -137,6 +141,253 @@ __device__ __forceinline__ void decode_frags(const u32* __restrict__ tile, std::
         exl3::lane_frags<bits>(tile, lane, f);
     }
 }
+
+// One k step of the gate+up dot, shared by the strip pipeline. The legacy loop below keeps its own
+// copy so the default (flag-off) instruction stream is unchanged.
+template <int Tokens>
+__device__ __forceinline__ void moe_dot_up_step(const __half2 (&fg)[4], const __half2 (&fu)[4],
+                                                const __half* __restrict__ xg,
+                                                const __half* __restrict__ xu,
+                                                const std::int32_t (&slots)[Tokens], int ns, int k,
+                                                int kbase, int a,
+                                                float (&acc_g)[Tokens][2],
+                                                float (&acc_u)[Tokens][2]) {
+    for (int s = 0; s < ns; ++s) {
+        const std::size_t at = static_cast<std::size_t>(slots[s]) * k + kbase + 2 * a;
+        const __half2 ga     = *reinterpret_cast<const __half2*>(xg + at);
+        const __half2 gb     = *reinterpret_cast<const __half2*>(xg + at + 8);
+        const __half2 ua     = *reinterpret_cast<const __half2*>(xu + at);
+        const __half2 ub     = *reinterpret_cast<const __half2*>(xu + at + 8);
+        acc_g[s][0] = __builtin_amdgcn_fdot2(fg[0], ga, acc_g[s][0], false);
+        acc_g[s][0] = __builtin_amdgcn_fdot2(fg[1], gb, acc_g[s][0], false);
+        acc_g[s][1] = __builtin_amdgcn_fdot2(fg[2], ga, acc_g[s][1], false);
+        acc_g[s][1] = __builtin_amdgcn_fdot2(fg[3], gb, acc_g[s][1], false);
+        acc_u[s][0] = __builtin_amdgcn_fdot2(fu[0], ua, acc_u[s][0], false);
+        acc_u[s][0] = __builtin_amdgcn_fdot2(fu[1], ub, acc_u[s][0], false);
+        acc_u[s][1] = __builtin_amdgcn_fdot2(fu[2], ua, acc_u[s][1], false);
+        acc_u[s][1] = __builtin_amdgcn_fdot2(fu[3], ub, acc_u[s][1], false);
+    }
+}
+
+// ------------------------------------------------------- strip reader (QWR_TRELLIS_REPACK=1)
+// `pg` / `pu` point at the (col-block, kt_begin, warp) tiles of the gate/up strip. One strip step
+// is exactly one 128-column k step, so the next tile is a constant `S`-word pointer bump: no
+// kt*ntiles multiply, no per-iteration wrap select, and a CTA's whole k loop walks one contiguous
+// dwordx4-aligned strip.
+//
+// Software pipeline: the loads of tile kt+D-1 are issued before tile kt is decoded, so a warp has
+// D tiles in flight per projection (D = 4 at T = 1, where there is little work between loads; 2
+// otherwise). bits <= 4 uses the two-word field form, so a tile is two dword loads per lane.
+template <int bits, int Tokens>
+__device__ __forceinline__ void up_strip_loop(const std::uint32_t* __restrict__ pg,
+                                              const std::uint32_t* __restrict__ pu,
+                                              const __half* __restrict__ xg,
+                                              const __half* __restrict__ xu, int k,
+                                              const std::int32_t (&slots)[Tokens], int ns,
+                                              int kt_begin, int kt_end, int lane,
+                                              float (&acc_g)[Tokens][2],
+                                              float (&acc_u)[Tokens][2]) {
+    constexpr int W = 8 * bits;
+    constexpr int S = kExl3TrellisStripTiles * W;
+    const int a     = lane & 3;
+    const int avail = kt_end - kt_begin;
+    if constexpr (bits <= 4) {
+        constexpr int D = Tokens == 1 ? 4 : 2;
+        std::int32_t i0, i1, sh;
+        exl3::lane_field_geom<bits>(lane, i0, i1, sh);
+        const std::uint32_t* p0g = pg + i0;
+        const std::uint32_t* p1g = pg + i1;
+        const std::uint32_t* p0u = pu + i0;
+        const std::uint32_t* p1u = pu + i1;
+        u32 cg0[D], cg1[D], cu0[D], cu1[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const int kd         = d < avail ? d : avail - 1;
+            const std::size_t o  = static_cast<std::size_t>(kd) * S;
+            cg0[d]               = p0g[o];
+            cg1[d]               = p1g[o];
+            cu0[d]               = p0u[o];
+            cu1[d]               = p1u[o];
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;  // >= D-1 inside the main loop
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pd        = (D + d) <= lim ? (D + d) : lim;
+                const std::size_t o = static_cast<std::size_t>(pd) * S;
+                const u32 ng0       = p0g[o];
+                const u32 ng1       = p1g[o];
+                const u32 nu0       = p0u[o];
+                const u32 nu1       = p1u[o];
+                __half2 fg[4], fu[4];
+                exl3::lane_frags_pair<bits>(cg0[d], cg1[d], sh, fg);
+                exl3::lane_frags_pair<bits>(cu0[d], cu1[d], sh, fu);
+                moe_dot_up_step<Tokens>(fg, fu, xg, xu, slots, ns, k, (kt + d) * 16, a, acc_g,
+                                        acc_u);
+                cg0[d] = ng0;
+                cg1[d] = ng1;
+                cu0[d] = nu0;
+                cu1[d] = nu1;
+            }
+            p0g += D * S;
+            p1g += D * S;
+            p0u += D * S;
+            p1u += D * S;
+        }
+        for (; kt < kt_end; ++kt) {
+            __half2 fg[4], fu[4];
+            exl3::lane_frags_pair<bits>(p0g[0], p1g[0], sh, fg);
+            exl3::lane_frags_pair<bits>(p0u[0], p1u[0], sh, fu);
+            moe_dot_up_step<Tokens>(fg, fu, xg, xu, slots, ns, k, kt * 16, a, acc_g, acc_u);
+            p0g += S;
+            p1g += S;
+            p0u += S;
+            p1u += S;
+        }
+    } else {
+        constexpr int D = 2;
+        std::int32_t wi[4], o0;
+        exl3::lane_window<bits>(lane, wi, o0);
+        const std::uint32_t* pgc = pg;
+        const std::uint32_t* puc = pu;
+        uint4 cg[D], cu[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const int kd = d < avail ? d : avail - 1;
+            cg[d]        = exl3::lane_words(pgc + static_cast<std::size_t>(kd) * S, wi);
+            cu[d]        = exl3::lane_words(puc + static_cast<std::size_t>(kd) * S, wi);
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pd = (D + d) <= lim ? (D + d) : lim;
+                const uint4 ng = exl3::lane_words(pgc + static_cast<std::size_t>(pd) * S, wi);
+                const uint4 nu = exl3::lane_words(puc + static_cast<std::size_t>(pd) * S, wi);
+                __half2 fg[4], fu[4];
+                exl3::lane_frags_from4<bits>(cg[d], o0, fg);
+                exl3::lane_frags_from4<bits>(cu[d], o0, fu);
+                moe_dot_up_step<Tokens>(fg, fu, xg, xu, slots, ns, k, (kt + d) * 16, a, acc_g,
+                                        acc_u);
+                cg[d] = ng;
+                cu[d] = nu;
+            }
+            pgc += D * S;
+            puc += D * S;
+        }
+        for (; kt < kt_end; ++kt) {
+            __half2 fg[4], fu[4];
+            exl3::lane_frags_from4<bits>(exl3::lane_words(pgc, wi), o0, fg);
+            exl3::lane_frags_from4<bits>(exl3::lane_words(puc, wi), o0, fu);
+            moe_dot_up_step<Tokens>(fg, fu, xg, xu, slots, ns, k, kt * 16, a, acc_g, acc_u);
+            pgc += S;
+            puc += S;
+        }
+    }
+}
+
+template <int Tokens>
+__device__ __forceinline__ void moe_dot_down_step(const __half2 (&f)[4],
+                                                  const __half* __restrict__ xd,
+                                                  const std::int32_t (&slots)[Tokens], int ns,
+                                                  int k, int kbase, int a,
+                                                  float (&acc)[Tokens][2]) {
+    for (int s = 0; s < ns; ++s) {
+        const std::size_t at = static_cast<std::size_t>(slots[s]) * k + kbase + 2 * a;
+        const __half2 xa     = *reinterpret_cast<const __half2*>(xd + at);
+        const __half2 xb     = *reinterpret_cast<const __half2*>(xd + at + 8);
+        acc[s][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[s][0], false);
+        acc[s][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[s][0], false);
+        acc[s][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[s][1], false);
+        acc[s][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[s][1], false);
+    }
+}
+
+template <int bits, int Tokens>
+__device__ __forceinline__ void down_strip_loop(const std::uint32_t* __restrict__ pd,
+                                                const __half* __restrict__ xd, int k,
+                                                const std::int32_t (&slots)[Tokens], int ns,
+                                                int kt_begin, int kt_end, int lane,
+                                                float (&acc)[Tokens][2]) {
+    constexpr int W = 8 * bits;
+    constexpr int S = kExl3TrellisStripTiles * W;
+    const int a     = lane & 3;
+    const int avail = kt_end - kt_begin;
+    if constexpr (bits <= 4) {
+        constexpr int D = Tokens == 1 ? 4 : 2;
+        std::int32_t i0, i1, sh;
+        exl3::lane_field_geom<bits>(lane, i0, i1, sh);
+        const std::uint32_t* p0 = pd + i0;
+        const std::uint32_t* p1 = pd + i1;
+        u32 c0[D], c1[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const int kd        = d < avail ? d : avail - 1;
+            const std::size_t o = static_cast<std::size_t>(kd) * S;
+            c0[d]               = p0[o];
+            c1[d]               = p1[o];
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pf        = (D + d) <= lim ? (D + d) : lim;
+                const std::size_t o = static_cast<std::size_t>(pf) * S;
+                const u32 n0        = p0[o];
+                const u32 n1        = p1[o];
+                __half2 f[4];
+                exl3::lane_frags_pair<bits>(c0[d], c1[d], sh, f);
+                moe_dot_down_step<Tokens>(f, xd, slots, ns, k, (kt + d) * 16, a, acc);
+                c0[d] = n0;
+                c1[d] = n1;
+            }
+            p0 += D * S;
+            p1 += D * S;
+        }
+        for (; kt < kt_end; ++kt) {
+            __half2 f[4];
+            exl3::lane_frags_pair<bits>(p0[0], p1[0], sh, f);
+            moe_dot_down_step<Tokens>(f, xd, slots, ns, k, kt * 16, a, acc);
+            p0 += S;
+            p1 += S;
+        }
+    } else {
+        constexpr int D = 2;
+        std::int32_t wi[4], o0;
+        exl3::lane_window<bits>(lane, wi, o0);
+        const std::uint32_t* pc = pd;
+        uint4 c[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const int kd = d < avail ? d : avail - 1;
+            c[d]         = exl3::lane_words(pc + static_cast<std::size_t>(kd) * S, wi);
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pf = (D + d) <= lim ? (D + d) : lim;
+                const uint4 n = exl3::lane_words(pc + static_cast<std::size_t>(pf) * S, wi);
+                __half2 f[4];
+                exl3::lane_frags_from4<bits>(c[d], o0, f);
+                moe_dot_down_step<Tokens>(f, xd, slots, ns, k, (kt + d) * 16, a, acc);
+                c[d] = n;
+            }
+            pc += D * S;
+        }
+        for (; kt < kt_end; ++kt) {
+            __half2 f[4];
+            exl3::lane_frags_from4<bits>(exl3::lane_words(pc, wi), o0, f);
+            moe_dot_down_step<Tokens>(f, xd, slots, ns, k, kt * 16, a, acc);
+            pc += S;
+        }
+    }
+}
+
 
 // The masked slots of one unique expert, in token order (top-k never repeats an expert).
 template <int Tokens>
@@ -259,7 +510,7 @@ __global__ void __launch_bounds__(256) rot_down_kernel(const std::uint16_t* __re
 // the slices in order and runs the H128 / svh / SwiGLU epilogue. The k reduction is linear, so
 // summing partials before the in-block transform is the same quantity as the fused form (fp32
 // summation regroup only).
-template <int bits, int Tokens, bool Partial, bool Lean>
+template <int bits, int Tokens, bool Partial, bool Lean, bool Repack>
 __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -306,6 +557,18 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
     const int ns = cnt;
 
     const int ntile = (col0 >> 4) + warp;
+    if constexpr (Repack) {
+        // strip-v1: one 128-column CTA block owns a contiguous [colblock][kt][warp] strip.
+        constexpr int W    = 8 * bits;
+        constexpr int S    = kExl3TrellisStripTiles * W;
+        const int colblk   = col0 >> 7;
+        const std::size_t b =
+            (static_cast<std::size_t>(colblk) * static_cast<std::size_t>(kt_total) + kt_begin) * S +
+            static_cast<std::size_t>(warp) * W;
+        up_strip_loop<bits, Tokens>(reinterpret_cast<const u32*>(tg) + b,
+                                    reinterpret_cast<const u32*>(tu) + b, xg, xu, k, slots, ns,
+                                    kt_begin, kt_end, lane, acc_g, acc_u);
+    } else {
     for (int kt = kt_begin; kt < kt_end; ++kt) {
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
         __half2 fg[4];
@@ -328,6 +591,7 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
             acc_u[s][1] = __builtin_amdgcn_fdot2(fu[2], ua, acc_u[s][1], false);
             acc_u[s][1] = __builtin_amdgcn_fdot2(fu[3], ub, acc_u[s][1], false);
         }
+    }
     }
 
 #pragma unroll
@@ -403,7 +667,7 @@ __global__ __launch_bounds__(kThreads) void up_decode_kernel(
 // `Tokens` / `Partial` mean the same as in up_decode_kernel: the T == 1 form keeps one slot's
 // accumulators in 2+2 floats and 1 KB of sY, and the split-K form writes one k slice's fp32
 // partials for down_reduce_kernel to add in slice order before the H128 / svh epilogue.
-template <int bits, int Tokens, bool Partial, bool Lean>
+template <int bits, int Tokens, bool Partial, bool Lean, bool Repack>
 __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -446,6 +710,16 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
     const int ns = cnt;
 
     const int ntile = (col0 >> 4) + warp;
+    if constexpr (Repack) {
+        constexpr int W  = 8 * bits;
+        constexpr int S  = kExl3TrellisStripTiles * W;
+        const int colblk = col0 >> 7;
+        const std::size_t b =
+            (static_cast<std::size_t>(colblk) * static_cast<std::size_t>(kt_total) + kt_begin) * S +
+            static_cast<std::size_t>(warp) * W;
+        down_strip_loop<bits, Tokens>(reinterpret_cast<const u32*>(td) + b, xd, k, slots, ns,
+                                      kt_begin, kt_end, lane, acc);
+    } else {
     for (int kt = kt_begin; kt < kt_end; ++kt) {
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
         __half2 f[4];
@@ -460,6 +734,7 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
             acc[s][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[s][1], false);
             acc[s][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[s][1], false);
         }
+    }
     }
 #pragma unroll
     for (int s = 0; s < Tokens; ++s) {
@@ -512,7 +787,7 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
 // up_reduce_kernel uses), runs H128 / svh / SwiGLU, writes the bf16 act value the split path
 // writes, then keeps that value in registers for the down-input rotation and writes the fp16
 // rotation xr_dn[slot][col]. No act is read back from global memory.
-template <int bits, int Tokens>
+template <int bits, int Tokens, bool Repack>
 __global__ __launch_bounds__(kThreads) void up_fused_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -560,6 +835,19 @@ __global__ __launch_bounds__(kThreads) void up_fused_decode_kernel(
     const int ns = cnt;
 
     const int ntile = (col0 >> 4) + warp;
+    if constexpr (Repack) {
+        // strip-v1: the same GEMV body as the split-K strip path, so the fused partials and the
+        // winner's epilogue are bit-identical to the legacy-address run (same kt / slot order).
+        constexpr int W  = 8 * bits;
+        constexpr int S  = kExl3TrellisStripTiles * W;
+        const int colblk = col0 >> 7;
+        const std::size_t b =
+            (static_cast<std::size_t>(colblk) * static_cast<std::size_t>(kt_total) + kt_begin) * S +
+            static_cast<std::size_t>(warp) * W;
+        up_strip_loop<bits, Tokens>(reinterpret_cast<const u32*>(tg) + b,
+                                    reinterpret_cast<const u32*>(tu) + b, xg, xu, k, slots, ns,
+                                    kt_begin, kt_end, lane, acc_g, acc_u);
+    } else {
     for (int kt = kt_begin; kt < kt_end; ++kt) {
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
         __half2 fg[4];
@@ -582,6 +870,7 @@ __global__ __launch_bounds__(kThreads) void up_fused_decode_kernel(
             acc_u[s][1] = __builtin_amdgcn_fdot2(fu[2], ua, acc_u[s][1], false);
             acc_u[s][1] = __builtin_amdgcn_fdot2(fu[3], ub, acc_u[s][1], false);
         }
+    }
     }
 
 #pragma unroll
@@ -687,7 +976,7 @@ __global__ __launch_bounds__(kThreads) void up_fused_decode_kernel(
 // down_decode_kernel<..., Partial=true> with the reduce folded into the last k-slice CTA. The
 // winner sums the `slices` planes in ascending order and runs the same H128 / svh epilogue
 // down_reduce_kernel runs, writing yrot[slot][col].
-template <int bits, int Tokens>
+template <int bits, int Tokens, bool Repack>
 __global__ __launch_bounds__(kThreads) void down_fused_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -730,6 +1019,16 @@ __global__ __launch_bounds__(kThreads) void down_fused_decode_kernel(
     const int ns = cnt;
 
     const int ntile = (col0 >> 4) + warp;
+    if constexpr (Repack) {
+        constexpr int W  = 8 * bits;
+        constexpr int S  = kExl3TrellisStripTiles * W;
+        const int colblk = col0 >> 7;
+        const std::size_t b =
+            (static_cast<std::size_t>(colblk) * static_cast<std::size_t>(kt_total) + kt_begin) * S +
+            static_cast<std::size_t>(warp) * W;
+        down_strip_loop<bits, Tokens>(reinterpret_cast<const u32*>(td) + b, xd, k, slots, ns,
+                                      kt_begin, kt_end, lane, acc);
+    } else {
     for (int kt = kt_begin; kt < kt_end; ++kt) {
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
         __half2 f[4];
@@ -744,6 +1043,7 @@ __global__ __launch_bounds__(kThreads) void down_fused_decode_kernel(
             acc[s][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[s][1], false);
             acc[s][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[s][1], false);
         }
+    }
     }
 #pragma unroll
     for (int s = 0; s < Tokens; ++s) {
@@ -906,7 +1206,8 @@ template <int bits>
 __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
-    const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act) {
+    const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act,
+    std::int32_t layout) {
     if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
     // The mask list lives inside the k stage so the union below stays exactly 16 KB (the
     // 4-blocks/CU target); the epilogue hoists the two slot ids it needs before sY overwrites it.
@@ -942,18 +1243,23 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
     const int ntiles     = ex.gate.n >> 4;  // 32 n-tiles per projection
     const int kt_total   = k / 16;        // 128
     const int kb_total   = kt_total / 8;  // 16 blocks of 128 k
-    const int tadv       = ntiles * (8 * bits);  // u32 words between k tiles
     const int ntile      = (col0 >> 4) + warp;
+    // strip-v1 QWR_TRELLIS_REPACK: the eight warp tiles of one k step are contiguous, so the
+    // k-step stride is the strip width and the base carries the col-block/warp offset.
+    const bool strip     = layout == kExl3TrellisLayoutStrip;
+    const int tadv       = (strip ? kExl3TrellisStripTiles : ntiles) * (8 * bits);
+    const int toff       = (strip ? (col0 >> 7) * kt_total * kExl3TrellisStripTiles + warp : ntile) *
+                           (8 * bits);
     const __half* xg     = reinterpret_cast<const __half*>(xr);
     const __half* xu     = xg + static_cast<std::size_t>(nslots + 1) * k;
     const std::uint32_t* tgw =
         reinterpret_cast<const std::uint32_t*>(ex.gate.trellis +
                                                static_cast<std::size_t>(e) * ex.gate_trellis_stride) +
-        static_cast<std::size_t>(ntile) * (8 * bits);
+        static_cast<std::size_t>(toff);
     const std::uint32_t* tuw =
         reinterpret_cast<const std::uint32_t*>(ex.up.trellis +
                                                static_cast<std::size_t>(e) * ex.up_trellis_stride) +
-        static_cast<std::size_t>(ntile) * (8 * bits);
+        static_cast<std::size_t>(toff);
     const int g = lane >> 2;
     const int a = lane & 3;
     std::int32_t wi[4];
@@ -1058,7 +1364,7 @@ template <int bits>
 __global__ __launch_bounds__(kThreads) void down_verify_wmma_kernel(
     const std::uint16_t* __restrict__ xr_rot, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
-    const std::int32_t* __restrict__ uniq_n, float* __restrict__ yrot) {
+    const std::int32_t* __restrict__ uniq_n, float* __restrict__ yrot, std::int32_t layout) {
     if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
     struct KStage {
         __half sA[kVerifyRows][kVerifyPitch];
@@ -1090,13 +1396,16 @@ __global__ __launch_bounds__(kThreads) void down_verify_wmma_kernel(
     const int ntiles   = ex.down.n >> 4;    // 128 n-tiles
     const int kt_total = k / 16;            // 32
     const int kb_total = kt_total / 8;      // 4 blocks of 128 k
-    const int tadv     = ntiles * (8 * bits);
     const int ntile    = (col0 >> 4) + warp;
+    const bool strip   = layout == kExl3TrellisLayoutStrip;
+    const int tadv     = (strip ? kExl3TrellisStripTiles : ntiles) * (8 * bits);
+    const int toff     = (strip ? (col0 >> 7) * kt_total * kExl3TrellisStripTiles + warp : ntile) *
+                         (8 * bits);
     const __half* xd   = reinterpret_cast<const __half*>(xr_rot);
     const std::uint32_t* tdw =
         reinterpret_cast<const std::uint32_t*>(ex.down.trellis +
                                                static_cast<std::size_t>(e) * ex.down_trellis_stride) +
-        static_cast<std::size_t>(ntile) * (8 * bits);
+        static_cast<std::size_t>(toff);
     const int g = lane >> 2;
     const int a = lane & 3;
     std::int32_t wi[4];
@@ -1374,7 +1683,7 @@ template <int bits>
 __global__ __launch_bounds__(kThreads) void up_prefill_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex, const int4* __restrict__ tiles,
     const std::int32_t* __restrict__ tiles_n, const std::int32_t* __restrict__ slot_list,
-    std::int32_t nslots, std::uint16_t* __restrict__ act) {
+    std::int32_t nslots, std::uint16_t* __restrict__ act, std::int32_t layout) {
     if (static_cast<int>(blockIdx.y) >= *tiles_n) return;
     // sA/sB are dead before the output transform, so sY aliases them: 28.7 KB -> 21 KB, which
     // takes the up kernel from 2 to 3 blocks/CU (the 136/24 pitches are bank-conflict padding).
@@ -1400,6 +1709,12 @@ __global__ __launch_bounds__(kThreads) void up_prefill_kernel(
     const int k           = ex.gate.k;
     const int ntiles      = ex.gate.n >> 4;
     const int kblocks     = k / 128;
+    const int kt_total    = k / 16;
+    const bool strip      = layout == kExl3TrellisLayoutStrip;
+    const int tadv        = (strip ? kExl3TrellisStripTiles : ntiles) * (8 * bits);
+    const int toff =
+        (strip ? (col0 >> 7) * kt_total * kExl3TrellisStripTiles + warp : (col0 >> 4) + warp) *
+        (8 * bits);
 
     const std::uint16_t* tg = ex.gate.trellis + static_cast<std::size_t>(e) * ex.gate_trellis_stride;
     const std::uint16_t* tu = ex.up.trellis + static_cast<std::size_t>(e) * ex.up_trellis_stride;
@@ -1427,12 +1742,11 @@ __global__ __launch_bounds__(kThreads) void up_prefill_kernel(
         __syncthreads();
 
         for (int kk = 0; kk < 8; ++kk) {
-            const std::size_t off =
-                (static_cast<std::size_t>(kb * 8 + kk) * ntiles + (col0 >> 4) + warp) * (8 * bits);
+            const std::size_t off = static_cast<std::size_t>(kb * 8 + kk) * tadv;
             __half2 fg[4];
             __half2 fu[4];
-            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tg) + off, lane, fg);
-            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tu) + off, lane, fu);
+            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tg) + toff + off, lane, fg);
+            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tu) + toff + off, lane, fu);
 
             // A = the weight tile as [n][k] (wave32 WMMA A is [n][k] row-major), B = the
             // activation tile [slot][k]; D[c_row = slot][c_col = n].
@@ -1505,7 +1819,8 @@ template <int bits, bool GatePass>
 __global__ __launch_bounds__(kThreads, kHotBlocks) void up_prefill_hot_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex, const int4* __restrict__ tiles,
     const std::int32_t* __restrict__ tiles_n, const std::int32_t* __restrict__ slot_list,
-    std::int32_t nslots, float* __restrict__ gscratch, std::uint16_t* __restrict__ act) {
+    std::int32_t nslots, float* __restrict__ gscratch, std::uint16_t* __restrict__ act,
+    std::int32_t layout) {
     if (static_cast<int>(blockIdx.y) >= *tiles_n) return;
     struct KStage {
         __half sA[kHotTile][kHotK + 8];
@@ -1536,6 +1851,12 @@ __global__ __launch_bounds__(kThreads, kHotBlocks) void up_prefill_hot_kernel(
     const int k                  = w.k;
     const int ntiles             = w.n >> 4;
     const int kblocks            = k / kHotK;
+    const int kt_total           = k / 16;
+    const bool strip             = layout == kExl3TrellisLayoutStrip;
+    const int tadv               = (strip ? kExl3TrellisStripTiles : ntiles) * (8 * bits);
+    const int toff =
+        (strip ? (col0 >> 7) * kt_total * kExl3TrellisStripTiles + warp : (col0 >> 4) + warp) *
+        (8 * bits);
 
     const std::uint16_t* tw = w.trellis + static_cast<std::size_t>(e) * trellis_stride;
     const __half* xw = reinterpret_cast<const __half*>(xr) +
@@ -1562,11 +1883,9 @@ __global__ __launch_bounds__(kThreads, kHotBlocks) void up_prefill_hot_kernel(
         __syncthreads();
 
         for (int kk = 0; kk < kHotK / 16; ++kk) {
-            const std::size_t off =
-                (static_cast<std::size_t>(kb * (kHotK / 16) + kk) * ntiles + (col0 >> 4) + warp) *
-                (8 * bits);
+            const std::size_t off = static_cast<std::size_t>(kb * (kHotK / 16) + kk) * tadv;
             __half2 f[4];
-            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tw) + off, lane, f);
+            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(tw) + toff + off, lane, f);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const __half2 hv = f[j >> 1];
@@ -1626,7 +1945,7 @@ template <int bits>
 __global__ __launch_bounds__(kThreads) void down_prefill_kernel(
     const std::uint16_t* __restrict__ xr_rot, const Exl3Experts ex, const int4* __restrict__ tiles,
     const std::int32_t* __restrict__ tiles_n, const std::int32_t* __restrict__ slot_list,
-    float* __restrict__ yrot) {
+    float* __restrict__ yrot, std::int32_t layout) {
     if (static_cast<int>(blockIdx.y) >= *tiles_n) return;
     struct KStage {
         __half sA[16][136];
@@ -1650,6 +1969,12 @@ __global__ __launch_bounds__(kThreads) void down_prefill_kernel(
     const int k           = ex.down.k;
     const int ntiles      = ex.down.n >> 4;
     const int kblocks     = k / 128;
+    const int kt_total    = k / 16;
+    const bool strip      = layout == kExl3TrellisLayoutStrip;
+    const int tadv        = (strip ? kExl3TrellisStripTiles : ntiles) * (8 * bits);
+    const int toff =
+        (strip ? (col0 >> 7) * kt_total * kExl3TrellisStripTiles + warp : (col0 >> 4) + warp) *
+        (8 * bits);
 
     const std::uint16_t* td = ex.down.trellis + static_cast<std::size_t>(e) * ex.down_trellis_stride;
 
@@ -1669,10 +1994,9 @@ __global__ __launch_bounds__(kThreads) void down_prefill_kernel(
         __syncthreads();
 
         for (int kk = 0; kk < 8; ++kk) {
-            const std::size_t off =
-                (static_cast<std::size_t>(kb * 8 + kk) * ntiles + (col0 >> 4) + warp) * (8 * bits);
+            const std::size_t off = static_cast<std::size_t>(kb * 8 + kk) * tadv;
             __half2 f[4];
-            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(td) + off, lane, f);
+            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(td) + toff + off, lane, f);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const __half2 hv = f[j >> 1];
@@ -1714,7 +2038,7 @@ template <int bits>
 __global__ __launch_bounds__(kThreads, kHotBlocks) void down_prefill_hot_kernel(
     const std::uint16_t* __restrict__ xr_rot, const Exl3Experts ex, const int4* __restrict__ tiles,
     const std::int32_t* __restrict__ tiles_n, const std::int32_t* __restrict__ slot_list,
-    float* __restrict__ yrot) {
+    float* __restrict__ yrot, std::int32_t layout) {
     if (static_cast<int>(blockIdx.y) >= *tiles_n) return;
     struct KStage {
         __half sA[kHotTile][kHotK + 8];
@@ -1738,6 +2062,12 @@ __global__ __launch_bounds__(kThreads, kHotBlocks) void down_prefill_hot_kernel(
     const int k           = ex.down.k;
     const int ntiles      = ex.down.n >> 4;
     const int kblocks     = k / kHotK;
+    const int kt_total    = k / 16;
+    const bool strip      = layout == kExl3TrellisLayoutStrip;
+    const int tadv        = (strip ? kExl3TrellisStripTiles : ntiles) * (8 * bits);
+    const int toff =
+        (strip ? (col0 >> 7) * kt_total * kExl3TrellisStripTiles + warp : (col0 >> 4) + warp) *
+        (8 * bits);
 
     const std::uint16_t* td = ex.down.trellis + static_cast<std::size_t>(e) * ex.down_trellis_stride;
     const __half* xd        = reinterpret_cast<const __half*>(xr_rot);
@@ -1763,11 +2093,9 @@ __global__ __launch_bounds__(kThreads, kHotBlocks) void down_prefill_hot_kernel(
         __syncthreads();
 
         for (int kk = 0; kk < kHotK / 16; ++kk) {
-            const std::size_t off =
-                (static_cast<std::size_t>(kb * (kHotK / 16) + kk) * ntiles + (col0 >> 4) + warp) *
-                (8 * bits);
+            const std::size_t off = static_cast<std::size_t>(kb * (kHotK / 16) + kk) * tadv;
             __half2 f[4];
-            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(td) + off, lane, f);
+            exl3::lane_frags<bits>(reinterpret_cast<const u32*>(td) + toff + off, lane, f);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const __half2 hv = f[j >> 1];
@@ -1882,110 +2210,126 @@ bool wmma_verify_enabled() {
 // T == 1 and prefill forms keep the generic unpack, and QWR_MOE_LEAN=0 pins every bucket back to
 // it. The lean form is bit-identical (see exl3_mcg.cuh), so only the ISA changes.
 template <int bits, int Tokens, bool Partial>
-void launch_up_bucket(const dim3& g, bool lean, const std::uint16_t* xr, const Exl3Experts& ex,
-                      const Exl3MoeWorkspace& ws, std::int32_t nslots, float* part,
-                      std::int32_t kt_per_slice, hipStream_t stream) {
+void launch_up_bucket(const dim3& g, bool lean, bool repack, const std::uint16_t* xr,
+                      const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                      float* part, std::int32_t kt_per_slice, hipStream_t stream) {
+    if (repack) {
+        // strip-v1 reader for the QWR_TRELLIS_REPACK=1 load layout (bits 1..8; bits <= 4 use the
+        // two-word field form and the deeper pipeline inside the kernel).
+        up_decode_kernel<bits, Tokens, Partial, false, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, part, kt_per_slice);
+        return;
+    }
     if constexpr (bits <= 3 && Tokens >= 2 && Tokens <= kPartTokens) {
         if (lean) {
-            up_decode_kernel<bits, Tokens, Partial, true><<<g, kThreads, 0, stream>>>(
+            up_decode_kernel<bits, Tokens, Partial, true, false><<<g, kThreads, 0, stream>>>(
                 xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, part, kt_per_slice);
             return;
         }
     }
-    up_decode_kernel<bits, Tokens, Partial, false><<<g, kThreads, 0, stream>>>(
+    up_decode_kernel<bits, Tokens, Partial, false, false><<<g, kThreads, 0, stream>>>(
         xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, part, kt_per_slice);
 }
 
 template <int bits>
-void launch_up_fused(std::int32_t tokens, bool lean, const std::uint16_t* xr,
+void launch_up_fused(std::int32_t tokens, bool lean, bool repack, const std::uint16_t* xr,
                      const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
                      hipStream_t stream) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots));
     if (tokens <= 1) {
-        launch_up_bucket<bits, 1, false>(g, false, xr, ex, ws, nslots, nullptr, 0, stream);
+        launch_up_bucket<bits, 1, false>(g, false, repack, xr, ex, ws, nslots, nullptr, 0, stream);
     } else if (tokens <= 2) {
-        launch_up_bucket<bits, 2, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
+        launch_up_bucket<bits, 2, false>(g, lean, repack, xr, ex, ws, nslots, nullptr, 0, stream);
     } else if (tokens <= 4) {
-        launch_up_bucket<bits, 4, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
+        launch_up_bucket<bits, 4, false>(g, lean, repack, xr, ex, ws, nslots, nullptr, 0, stream);
     } else if (tokens <= 8) {
-        launch_up_bucket<bits, 8, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
+        launch_up_bucket<bits, 8, false>(g, lean, repack, xr, ex, ws, nslots, nullptr, 0, stream);
     } else {
-        launch_up_bucket<bits, kMoeMaxTokens, false>(g, false, xr, ex, ws, nslots, nullptr, 0,
-                                                     stream);
+        launch_up_bucket<bits, kMoeMaxTokens, false>(g, false, repack, xr, ex, ws, nslots, nullptr,
+                                                     0, stream);
     }
 }
 
 template <int bits>
 void launch_up_partial(std::int32_t tokens, int slices, std::int32_t kt_per_slice, bool lean,
-                       const std::uint16_t* xr, const Exl3Experts& ex,
+                       bool repack, const std::uint16_t* xr, const Exl3Experts& ex,
                        const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
     if (tokens <= 1) {
-        launch_up_bucket<bits, 1, true>(g, false, xr, ex, ws, nslots, ws.up_part, kt_per_slice,
-                                        stream);
+        launch_up_bucket<bits, 1, true>(g, false, repack, xr, ex, ws, nslots, ws.up_part,
+                                        kt_per_slice, stream);
     } else if (tokens <= 2) {
-        launch_up_bucket<bits, 2, true>(g, lean, xr, ex, ws, nslots, ws.up_part, kt_per_slice,
-                                        stream);
+        launch_up_bucket<bits, 2, true>(g, lean, repack, xr, ex, ws, nslots, ws.up_part,
+                                        kt_per_slice, stream);
     } else if (tokens <= 4) {
-        launch_up_bucket<bits, 4, true>(g, lean, xr, ex, ws, nslots, ws.up_part, kt_per_slice,
-                                        stream);
+        launch_up_bucket<bits, 4, true>(g, lean, repack, xr, ex, ws, nslots, ws.up_part,
+                                        kt_per_slice, stream);
     } else {
-        launch_up_bucket<bits, 8, true>(g, lean, xr, ex, ws, nslots, ws.up_part, kt_per_slice,
-                                        stream);
+        launch_up_bucket<bits, 8, true>(g, lean, repack, xr, ex, ws, nslots, ws.up_part,
+                                        kt_per_slice, stream);
     }
 }
 
 template <int bits, int Tokens, bool Partial>
-void launch_down_bucket(const dim3& g, bool lean, const std::uint16_t* xr, const Exl3Experts& ex,
-                        const Exl3MoeWorkspace& ws, std::int32_t nslots, float* part,
-                        std::int32_t kt_per_slice, hipStream_t stream) {
+void launch_down_bucket(const dim3& g, bool lean, bool repack, const std::uint16_t* xr,
+                        const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                        float* part, std::int32_t kt_per_slice, hipStream_t stream) {
+    if (repack) {
+        down_decode_kernel<bits, Tokens, Partial, false, true><<<g, kThreads, 0, stream>>>(
+            xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, part, kt_per_slice);
+        return;
+    }
     if constexpr (bits <= 3 && Tokens >= 2 && Tokens <= kPartTokens) {
         if (lean) {
-            down_decode_kernel<bits, Tokens, Partial, true><<<g, kThreads, 0, stream>>>(
+            down_decode_kernel<bits, Tokens, Partial, true, false><<<g, kThreads, 0, stream>>>(
                 xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, part, kt_per_slice);
             return;
         }
     }
-    down_decode_kernel<bits, Tokens, Partial, false><<<g, kThreads, 0, stream>>>(
+    down_decode_kernel<bits, Tokens, Partial, false, false><<<g, kThreads, 0, stream>>>(
         xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, part, kt_per_slice);
 }
 
 template <int bits>
-void launch_down_fused(std::int32_t tokens, bool lean, const std::uint16_t* xr,
+void launch_down_fused(std::int32_t tokens, bool lean, bool repack, const std::uint16_t* xr,
                        const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
                        hipStream_t stream) {
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots));
     if (tokens <= 1) {
-        launch_down_bucket<bits, 1, false>(g, false, xr, ex, ws, nslots, nullptr, 0, stream);
+        launch_down_bucket<bits, 1, false>(g, false, repack, xr, ex, ws, nslots, nullptr, 0,
+                                           stream);
     } else if (tokens <= 2) {
-        launch_down_bucket<bits, 2, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
+        launch_down_bucket<bits, 2, false>(g, lean, repack, xr, ex, ws, nslots, nullptr, 0,
+                                           stream);
     } else if (tokens <= 4) {
-        launch_down_bucket<bits, 4, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
+        launch_down_bucket<bits, 4, false>(g, lean, repack, xr, ex, ws, nslots, nullptr, 0,
+                                           stream);
     } else if (tokens <= 8) {
-        launch_down_bucket<bits, 8, false>(g, lean, xr, ex, ws, nslots, nullptr, 0, stream);
+        launch_down_bucket<bits, 8, false>(g, lean, repack, xr, ex, ws, nslots, nullptr, 0,
+                                           stream);
     } else {
-        launch_down_bucket<bits, kMoeMaxTokens, false>(g, false, xr, ex, ws, nslots, nullptr, 0,
-                                                       stream);
+        launch_down_bucket<bits, kMoeMaxTokens, false>(g, false, repack, xr, ex, ws, nslots,
+                                                       nullptr, 0, stream);
     }
 }
 
 template <int bits>
 void launch_down_partial(std::int32_t tokens, int slices, std::int32_t kt_per_slice, bool lean,
-                         const std::uint16_t* xr, const Exl3Experts& ex,
+                         bool repack, const std::uint16_t* xr, const Exl3Experts& ex,
                          const Exl3MoeWorkspace& ws, std::int32_t nslots, hipStream_t stream) {
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
     if (tokens <= 1) {
-        launch_down_bucket<bits, 1, true>(g, false, xr, ex, ws, nslots, ws.down_part, kt_per_slice,
-                                          stream);
+        launch_down_bucket<bits, 1, true>(g, false, repack, xr, ex, ws, nslots, ws.down_part,
+                                          kt_per_slice, stream);
     } else if (tokens <= 2) {
-        launch_down_bucket<bits, 2, true>(g, lean, xr, ex, ws, nslots, ws.down_part, kt_per_slice,
-                                          stream);
+        launch_down_bucket<bits, 2, true>(g, lean, repack, xr, ex, ws, nslots, ws.down_part,
+                                          kt_per_slice, stream);
     } else if (tokens <= 4) {
-        launch_down_bucket<bits, 4, true>(g, lean, xr, ex, ws, nslots, ws.down_part, kt_per_slice,
-                                          stream);
+        launch_down_bucket<bits, 4, true>(g, lean, repack, xr, ex, ws, nslots, ws.down_part,
+                                          kt_per_slice, stream);
     } else {
-        launch_down_bucket<bits, 8, true>(g, lean, xr, ex, ws, nslots, ws.down_part, kt_per_slice,
-                                          stream);
+        launch_down_bucket<bits, 8, true>(g, lean, repack, xr, ex, ws, nslots, ws.down_part,
+                                          kt_per_slice, stream);
     }
 }
 
@@ -1993,47 +2337,61 @@ void launch_down_partial(std::int32_t tokens, int slices, std::int32_t kt_per_sl
 // occupancy and slice cover are unchanged; only the reduce/epilogue moved into the kernel.
 template <int bits, int Tokens>
 void launch_up_fused_small(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
-                     std::int32_t slices, std::int32_t kt_per_slice, hipStream_t stream) {
+                           std::int32_t slices, std::int32_t kt_per_slice, bool repack,
+                           hipStream_t stream) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
-    up_fused_decode_kernel<bits, Tokens><<<g, kThreads, 0, stream>>>(
+    if (repack) {
+        up_fused_decode_kernel<bits, Tokens, true><<<g, kThreads, 0, stream>>>(
+            ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice,
+            ws.fuse_ctr, ws.xr_dn, slices);
+        return;
+    }
+    up_fused_decode_kernel<bits, Tokens, false><<<g, kThreads, 0, stream>>>(
         ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice,
         ws.fuse_ctr, ws.xr_dn, slices);
 }
 
 template <int bits>
 void launch_up_fused_dispatch(std::int32_t tokens, std::int32_t slices,
-                              std::int32_t kt_per_slice, const Exl3Experts& ex,
+                              std::int32_t kt_per_slice, bool repack, const Exl3Experts& ex,
                               const Exl3MoeWorkspace& ws, std::int32_t nslots,
                               hipStream_t stream) {
     if (tokens <= 1) {
-        launch_up_fused_small<bits, 1>(ex, ws, nslots, slices, kt_per_slice, stream);
+        launch_up_fused_small<bits, 1>(ex, ws, nslots, slices, kt_per_slice, repack, stream);
     } else if (tokens <= 2) {
-        launch_up_fused_small<bits, 2>(ex, ws, nslots, slices, kt_per_slice, stream);
+        launch_up_fused_small<bits, 2>(ex, ws, nslots, slices, kt_per_slice, repack, stream);
     } else {
-        launch_up_fused_small<bits, 4>(ex, ws, nslots, slices, kt_per_slice, stream);
+        launch_up_fused_small<bits, 4>(ex, ws, nslots, slices, kt_per_slice, repack, stream);
     }
 }
 
 template <int bits, int Tokens>
-void launch_down_fused_small(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
-                       std::int32_t slices, std::int32_t kt_per_slice, hipStream_t stream) {
+void launch_down_fused_small(const Exl3Experts& ex, const Exl3MoeWorkspace& ws,
+                             std::int32_t nslots, std::int32_t slices, std::int32_t kt_per_slice,
+                             bool repack, hipStream_t stream) {
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
-    down_fused_decode_kernel<bits, Tokens><<<g, kThreads, 0, stream>>>(
+    if (repack) {
+        down_fused_decode_kernel<bits, Tokens, true><<<g, kThreads, 0, stream>>>(
+            ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot, ws.down_part, kt_per_slice,
+            ws.fuse_ctr + kFuseUpCtr, slices);
+        return;
+    }
+    down_fused_decode_kernel<bits, Tokens, false><<<g, kThreads, 0, stream>>>(
         ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot, ws.down_part, kt_per_slice,
         ws.fuse_ctr + kFuseUpCtr, slices);
 }
 
 template <int bits>
 void launch_down_fused_dispatch(std::int32_t tokens, std::int32_t slices,
-                                std::int32_t kt_per_slice, const Exl3Experts& ex,
+                                std::int32_t kt_per_slice, bool repack, const Exl3Experts& ex,
                                 const Exl3MoeWorkspace& ws, std::int32_t nslots,
                                 hipStream_t stream) {
     if (tokens <= 1) {
-        launch_down_fused_small<bits, 1>(ex, ws, nslots, slices, kt_per_slice, stream);
+        launch_down_fused_small<bits, 1>(ex, ws, nslots, slices, kt_per_slice, repack, stream);
     } else if (tokens <= 2) {
-        launch_down_fused_small<bits, 2>(ex, ws, nslots, slices, kt_per_slice, stream);
+        launch_down_fused_small<bits, 2>(ex, ws, nslots, slices, kt_per_slice, repack, stream);
     } else {
-        launch_down_fused_small<bits, 4>(ex, ws, nslots, slices, kt_per_slice, stream);
+        launch_down_fused_small<bits, 4>(ex, ws, nslots, slices, kt_per_slice, repack, stream);
     }
 }
 
@@ -2041,18 +2399,18 @@ void launch_down_fused_dispatch(std::int32_t tokens, std::int32_t slices,
 // only thing an A/B changes is the kernel body. Both need `uniq`/`uniq_mask` from dedup_kernel.
 template <int bits>
 void launch_up_verify_wmma(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
-                           hipStream_t stream) {
+                           std::int32_t layout, hipStream_t stream) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots));
     up_verify_wmma_kernel<bits><<<g, kThreads, 0, stream>>>(ws.xr, ex, ws.uniq, ws.uniq_mask,
-                                                            ws.uniq_n, nslots, ws.act);
+                                                            ws.uniq_n, nslots, ws.act, layout);
 }
 
 template <int bits>
 void launch_down_verify_wmma(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
-                             hipStream_t stream) {
+                             std::int32_t layout, hipStream_t stream) {
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots));
     down_verify_wmma_kernel<bits><<<g, kThreads, 0, stream>>>(ws.xr, ex, ws.uniq, ws.uniq_mask,
-                                                              ws.uniq_n, ws.yrot);
+                                                              ws.uniq_n, ws.yrot, layout);
 }
 
 void require(bool ok, const char* what) {
@@ -2079,7 +2437,156 @@ void check_experts(const Exl3Experts& ex, const char* what) {
     require(ex.down_svh_stride >= static_cast<std::size_t>(ex.down.n), "down svh stride");
 }
 
+// ------------------------------------------------------------- strip-v1 reader self-test kernel
+// One block per (expert, k tile, n tile); lane = wave lane. Writes the legacy reader's eight
+// states and four fragments next to the strip reader's, so the host can bit-compare them.
+__global__ void repack_selftest_kernel(const std::uint32_t* __restrict__ legacy,
+                                       const std::uint32_t* __restrict__ strip,
+                                       std::int32_t stride_words, std::int32_t kt_total,
+                                       std::int32_t nt_total, std::int32_t bits,
+                                       std::uint32_t* __restrict__ out) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int nt   = static_cast<int>(blockIdx.x);
+    const int kt   = static_cast<int>(blockIdx.y);
+    const int e    = static_cast<int>(blockIdx.z);
+    const std::uint32_t* lt = legacy + static_cast<std::size_t>(e) * stride_words +
+                              (static_cast<std::size_t>(kt) * nt_total + nt) * (8u * bits);
+    // strip-v1 index (kept inline: exl3.h's helper is a host-only inline function)
+    const std::size_t si =
+        ((static_cast<std::size_t>(nt / kExl3TrellisStripTiles) * kt_total + kt) *
+             kExl3TrellisStripTiles +
+         (nt % kExl3TrellisStripTiles)) *
+        (8u * bits);
+    const std::uint32_t* st = strip + static_cast<std::size_t>(e) * stride_words + si;
+    std::uint32_t* o = out + (((static_cast<std::size_t>(e) * kt_total + kt) * nt_total + nt) * 32 +
+                              lane) *
+                                24;
+
+    u32 sl[8], ss[8];
+    __half2 fl[4], fs[4];
+#define QWR_REPACK_SELFTEST_BODY(B)                                                              \
+    exl3::lane_states<B>(lt, lane, sl);                                                          \
+    exl3::lane_frags<B>(lt, lane, fl);                                                           \
+    if constexpr ((B) <= 4) {                                                                    \
+        std::int32_t i0, i1, sh;                                                                 \
+        exl3::lane_field_geom<B>(lane, i0, i1, sh);                                              \
+        exl3::lane_states_pair<B>(st[i0], st[i1], sh, ss);                                       \
+        exl3::lane_frags_pair<B>(st[i0], st[i1], sh, fs);                                        \
+    } else {                                                                                     \
+        std::int32_t wi[4], o0;                                                                  \
+        exl3::lane_window<B>(lane, wi, o0);                                                      \
+        const uint4 w = exl3::lane_words(st, wi);                                                \
+        const u32 ww[4] = {w.x, w.y, w.z, w.w};                                                  \
+        exl3::lane_states_words<B>(ww, lane, ss);                                                \
+        exl3::lane_frags_from4<B>(w, o0, fs);                                                    \
+    }
+    switch (bits) {
+    case 1: QWR_REPACK_SELFTEST_BODY(1); break;
+    case 2: QWR_REPACK_SELFTEST_BODY(2); break;
+    case 3: QWR_REPACK_SELFTEST_BODY(3); break;
+    case 4: QWR_REPACK_SELFTEST_BODY(4); break;
+    case 5: QWR_REPACK_SELFTEST_BODY(5); break;
+    case 6: QWR_REPACK_SELFTEST_BODY(6); break;
+    case 7: QWR_REPACK_SELFTEST_BODY(7); break;
+    default: QWR_REPACK_SELFTEST_BODY(8); break;
+    }
+#undef QWR_REPACK_SELFTEST_BODY
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        o[j]      = sl[j];
+        o[8 + j]  = ss[j];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        o[16 + j] = exl3::h2_bits(fl[j]);
+        o[20 + j] = exl3::h2_bits(fs[j]);
+    }
+}
+
 }  // namespace
+
+// ------------------------------------------------------------------------ trellis layout state
+// Published by the model loader (model/exl3_weights.cpp) after its per-weight audit; lazily
+// initialised from QWR_TRELLIS_REPACK so a test or tool that never loads a checkpoint sees a
+// deterministic default (legacy when the variable is unset).
+std::uint32_t exl3_trellis_layout() {
+    if (g_trellis_layout == kExl3TrellisLayoutUnknown) {
+        const char* v = std::getenv("QWR_TRELLIS_REPACK");
+        g_trellis_layout = (v != nullptr && std::atoi(v) != 0) ? kExl3TrellisLayoutStrip
+                                                               : kExl3TrellisLayoutLegacy;
+    }
+    return g_trellis_layout;
+}
+
+void exl3_trellis_set_layout(std::uint32_t layout) { g_trellis_layout = layout; }
+
+int exl3_moe_repack_selftest() {
+    // Every bitrate 1..8, 4x16 tiles (two strips, so the strip index really permutes), three
+    // experts on a padded slab stride; the per-expert pad exercises the stride arithmetic the
+    // loader's [expert][gate|up|down] slab relies on.
+    constexpr std::int32_t kKb   = 4;   // k tiles (k = 64)
+    constexpr std::int32_t kNb   = 16;  // n tiles (n = 256, two 8-tile strips)
+    constexpr std::int32_t kExp  = 3;
+    constexpr std::int32_t kPad  = 32;  // u32 words per expert
+    constexpr std::int32_t kLanes = 32;
+    int failures = 0;
+    int compared = 0;
+    for (std::int32_t bits = 1; bits <= 8; ++bits) {
+        const std::int32_t tile_words = 8 * bits;
+        const std::int32_t stride     = kKb * kNb * tile_words + kPad;
+        const std::size_t slab        = static_cast<std::size_t>(kExp) * stride;
+        std::vector<std::uint32_t> legacy(slab, 0), strip(slab, 0), out(static_cast<std::size_t>(
+                                                                           kExp) * kKb * kNb * kLanes * 24, 0);
+        std::uint32_t seed = 0x12345678u + static_cast<std::uint32_t>(bits);
+        for (std::int32_t e = 0; e < kExp; ++e) {
+            std::uint32_t* lt = legacy.data() + static_cast<std::size_t>(e) * stride;
+            for (std::int32_t i = 0; i < kKb * kNb * tile_words; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                lt[i] = seed;
+            }
+            auto* stb = reinterpret_cast<std::uint8_t*>(strip.data() +
+                                                        static_cast<std::size_t>(e) * stride);
+            exl3_trellis_strip_permute(stb, lt, kKb * 16, kNb * 16, bits);
+        }
+        std::uint32_t* dleg = nullptr;
+        std::uint32_t* dst  = nullptr;
+        std::uint32_t* dout = nullptr;
+        const std::size_t bytes = slab * sizeof(std::uint32_t);
+        if (hipMalloc(reinterpret_cast<void**>(&dleg), bytes) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&dst), bytes) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&dout), out.size() * 4) != hipSuccess) {
+            std::printf("[exl3 repack selftest] hipMalloc failed at bits %d\n", bits);
+            if (dleg != nullptr) (void)hipFree(dleg);
+            if (dst != nullptr) (void)hipFree(dst);
+            if (dout != nullptr) (void)hipFree(dout);
+            return -1;
+        }
+        (void)hipMemcpy(dleg, legacy.data(), bytes, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dst, strip.data(), bytes, hipMemcpyHostToDevice);
+        const dim3 grid(static_cast<unsigned>(kNb), static_cast<unsigned>(kKb),
+                        static_cast<unsigned>(kExp));
+        repack_selftest_kernel<<<grid, kLanes>>>(dleg, dst, stride, kKb, kNb, bits, dout);
+        (void)hipDeviceSynchronize();
+        (void)hipMemcpy(out.data(), dout, out.size() * 4, hipMemcpyDeviceToHost);
+        (void)hipFree(dleg);
+        (void)hipFree(dst);
+        (void)hipFree(dout);
+        for (std::size_t i = 0; i < out.size(); i += 24) {
+            for (int j = 0; j < 8; ++j) {
+                ++compared;
+                if (out[i + j] != out[i + 8 + j]) ++failures;
+            }
+            for (int j = 0; j < 4; ++j) {
+                ++compared;
+                if (out[i + 16 + j] != out[i + 20 + j]) ++failures;
+            }
+        }
+    }
+    std::printf("[exl3 repack selftest] strip-v1 vs legacy: %d/%d differing values (bits 1..8, "
+                "experts %d, tiles %dx%d, lanes %d)\n",
+                failures, compared, kExp, kKb, kNb, kLanes);
+    return failures;
+}
 
 // -------------------------------------------------------------------------------------- workspace
 std::size_t exl3_moe_workspace_bytes(std::int32_t max_tokens) {
@@ -2180,6 +2687,11 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
         return v == nullptr || std::atoi(v) != 0;
     }();
     const bool lean = lean_env && M >= 2 && M <= kPartTokens;
+    // QWR_TRELLIS_REPACK load layout: the expert trellis bytes are strip-v1, so every expert
+    // reader takes the strip address form. The loader sets this only after auditing every
+    // expert tensor; with the flag off it is Legacy and the code below is the 544e45d path.
+    const std::int32_t layout = static_cast<std::int32_t>(exl3_trellis_layout());
+    const bool repack         = layout == static_cast<std::int32_t>(kExl3TrellisLayoutStrip);
 
     const dim3 rot_grid(static_cast<unsigned>(kHid / 128),
                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
@@ -2206,7 +2718,7 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
                 "moe_up_decode: fused path workspace missing");
         const std::int32_t kt_per_slice = up_kt / up_s;
 #define QWR_EXL3_UPF(B)                                                                         \
-    launch_up_fused_dispatch<B>(M, up_s, kt_per_slice, ex, ws, nslots, stream)
+    launch_up_fused_dispatch<B>(M, up_s, kt_per_slice, repack, ex, ws, nslots, stream)
         switch (ex.gate.k_bits) {
         case 1: QWR_EXL3_UPF(1); break;
         case 2: QWR_EXL3_UPF(2); break;
@@ -2226,7 +2738,7 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
     // instead of the split-K partial pass plus up_reduce. M = 1 keeps the T = 1 split-K GEMV,
     // which is the right shape for a single row.
     if (wmma_verify_enabled() && M >= 2) {
-#define QWR_EXL3_UPW(B) launch_up_verify_wmma<B>(ex, ws, nslots, stream)
+#define QWR_EXL3_UPW(B) launch_up_verify_wmma<B>(ex, ws, nslots, layout, stream)
         switch (ex.gate.k_bits) {
         case 1: QWR_EXL3_UPW(1); break;
         case 2: QWR_EXL3_UPW(2); break;
@@ -2249,7 +2761,7 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
         const dim3 rgrid(kUpTiles, static_cast<unsigned>(nslots));
         const std::int32_t kt_per_slice = up_kt / up_s;
 #define QWR_EXL3_UP1(B)                                                                         \
-    launch_up_partial<B>(M, up_s, kt_per_slice, lean, ws.xr, ex, ws, nslots, stream)
+    launch_up_partial<B>(M, up_s, kt_per_slice, lean, repack, ws.xr, ex, ws, nslots, stream)
         switch (ex.gate.k_bits) {
         case 1: QWR_EXL3_UP1(1); break;
         case 2: QWR_EXL3_UP1(2); break;
@@ -2268,7 +2780,7 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
         return;
     }
 
-#define QWR_EXL3_UP(B) launch_up_fused<B>(M, lean, ws.xr, ex, ws, nslots, stream)
+#define QWR_EXL3_UP(B) launch_up_fused<B>(M, lean, repack, ws.xr, ex, ws, nslots, stream)
     switch (ex.gate.k_bits) {
     case 1: QWR_EXL3_UP(1); break;
     case 2: QWR_EXL3_UP(2); break;
@@ -2303,6 +2815,8 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
         return v == nullptr || std::atoi(v) != 0;
     }();
     const bool lean = lean_env && M >= 2 && M <= kPartTokens;
+    const std::int32_t layout = static_cast<std::int32_t>(exl3_trellis_layout());
+    const bool repack         = layout == static_cast<std::int32_t>(kExl3TrellisLayoutStrip);
 
     // Same split-K as the gate/up pass, extended to every verify width: 16 x nslots x S partial
     // blocks, then down_reduce_kernel adds the slices in order per slot. QWR_MOE_DN_SLICES tunes S
@@ -2322,7 +2836,7 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
                 "moe_down_combine_decode: fused path workspace missing");
         const std::int32_t kt_per_slice = dn_kt / dn_s;
 #define QWR_EXL3_DNF(B)                                                                         \
-    launch_down_fused_dispatch<B>(M, dn_s, kt_per_slice, ex, ws, nslots, stream)
+    launch_down_fused_dispatch<B>(M, dn_s, kt_per_slice, repack, ex, ws, nslots, stream)
         switch (ex.down.k_bits) {
         case 1: QWR_EXL3_DNF(1); break;
         case 2: QWR_EXL3_DNF(2); break;
@@ -2345,7 +2859,7 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
 
     if (wmma_verify_enabled() && M >= 2) {
         // A3: verify-width WMMA down tile, fused H128/svh epilogue (no down_part / down_reduce).
-#define QWR_EXL3_DNW(B) launch_down_verify_wmma<B>(ex, ws, nslots, stream)
+#define QWR_EXL3_DNW(B) launch_down_verify_wmma<B>(ex, ws, nslots, layout, stream)
         switch (ex.down.k_bits) {
         case 1: QWR_EXL3_DNW(1); break;
         case 2: QWR_EXL3_DNW(2); break;
@@ -2362,7 +2876,7 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
         const dim3 rgrid(kDnTiles, static_cast<unsigned>(nslots));
         const std::int32_t kt_per_slice = dn_kt / dn_s;
 #define QWR_EXL3_DN1(B)                                                                         \
-    launch_down_partial<B>(M, dn_s, kt_per_slice, lean, ws.xr, ex, ws, nslots, stream)
+    launch_down_partial<B>(M, dn_s, kt_per_slice, lean, repack, ws.xr, ex, ws, nslots, stream)
         switch (ex.down.k_bits) {
         case 1: QWR_EXL3_DN1(1); break;
         case 2: QWR_EXL3_DN1(2); break;
@@ -2376,7 +2890,7 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, const f
 #undef QWR_EXL3_DN1
         down_reduce_kernel<<<rgrid, 32, 0, stream>>>(ws.down_part, ex, ws.idx, ws.yrot, dn_s);
     } else {
-#define QWR_EXL3_DN(B) launch_down_fused<B>(M, lean, ws.xr, ex, ws, nslots, stream)
+#define QWR_EXL3_DN(B) launch_down_fused<B>(M, lean, repack, ws.xr, ex, ws, nslots, stream)
         switch (ex.down.k_bits) {
         case 1: QWR_EXL3_DN(1); break;
         case 2: QWR_EXL3_DN(2); break;
@@ -2420,6 +2934,7 @@ void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& ex, cons
     mark(0);
     const std::int32_t nslots = T * kTopK;
     const std::int32_t max_tiles = prefill_max_tiles(T);
+    const std::int32_t layout = static_cast<std::int32_t>(exl3_trellis_layout());
 
     if (hipMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kMoeExperts, stream) != hipSuccess ||
         hipMemsetAsync(ws.fill, 0, sizeof(std::int32_t) * kMoeExperts, stream) != hipSuccess) {
@@ -2440,12 +2955,14 @@ void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& ex, cons
     const dim3 uhot_grid(kUpTiles, static_cast<unsigned>(prefill_max_hot_tiles(T)));
 #define QWR_EXL3_PUP(B)                                                                        \
     up_prefill_kernel<B><<<ugrid, kThreads, 0, stream>>>(ws.xr, ex, ws.tiles, ws.tiles_n,       \
-                                                         ws.slot_list, nslots, ws.act)
+                                                         ws.slot_list, nslots, ws.act, layout)
 #define QWR_EXL3_PUPH(B)                                                                       \
     up_prefill_hot_kernel<B, true><<<uhot_grid, kThreads, 0, stream>>>(                         \
-        ws.xr, ex, ws.hot_tiles, ws.hot_tiles_n, ws.slot_list, nslots, ws.gscratch, ws.act);    \
+        ws.xr, ex, ws.hot_tiles, ws.hot_tiles_n, ws.slot_list, nslots, ws.gscratch, ws.act,     \
+        layout);                                                                                \
     up_prefill_hot_kernel<B, false><<<uhot_grid, kThreads, 0, stream>>>(                        \
-        ws.xr, ex, ws.hot_tiles, ws.hot_tiles_n, ws.slot_list, nslots, ws.gscratch, ws.act)
+        ws.xr, ex, ws.hot_tiles, ws.hot_tiles_n, ws.slot_list, nslots, ws.gscratch, ws.act,     \
+        layout)
     switch (ex.gate.k_bits) {
     case 1: QWR_EXL3_PUP(1); QWR_EXL3_PUPH(1); break;
     case 2: QWR_EXL3_PUP(2); QWR_EXL3_PUPH(2); break;
@@ -2470,10 +2987,11 @@ void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& ex, cons
     const dim3 dhot_grid(kDnTiles, static_cast<unsigned>(prefill_max_hot_tiles(T)));
 #define QWR_EXL3_PDN(B)                                                                        \
     down_prefill_kernel<B><<<dgrid, kThreads, 0, stream>>>(ws.xr, ex, ws.tiles,                  \
-                                                           ws.tiles_n, ws.slot_list, ws.yrot)
+                                                           ws.tiles_n, ws.slot_list, ws.yrot,    \
+                                                           layout)
 #define QWR_EXL3_PDNH(B)                                                                       \
     down_prefill_hot_kernel<B><<<dhot_grid, kThreads, 0, stream>>>(                             \
-        ws.xr, ex, ws.hot_tiles, ws.hot_tiles_n, ws.slot_list, ws.yrot)
+        ws.xr, ex, ws.hot_tiles, ws.hot_tiles_n, ws.slot_list, ws.yrot, layout)
     switch (ex.down.k_bits) {
     case 1: QWR_EXL3_PDN(1); QWR_EXL3_PDNH(1); break;
     case 2: QWR_EXL3_PDN(2); QWR_EXL3_PDNH(2); break;
