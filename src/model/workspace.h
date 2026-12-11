@@ -26,6 +26,7 @@ struct WorkspaceOptions {
     std::int32_t max_blocks = 32768;
     bool has_dflash         = false;
     bool has_exl3           = false;
+    bool has_mtp            = false;
 };
 
 struct Workspace {
@@ -47,6 +48,13 @@ struct Workspace {
     hip_bfloat16* emb     = nullptr;  // [T][2048]
     float* gr_down        = nullptr;  // [T][260] prefill down_inject result
     float* gr_up          = nullptr;  // [T][8192] prefill up result
+
+    // Optional MTP drafter (only allocated when has_mtp).
+    hip_bfloat16* emb_n   = nullptr;  // [T][2048] embedding norm -> fc_embedding
+    hip_bfloat16* mtp_e   = nullptr;  // [T][2048] fc_embedding output
+    hip_bfloat16* hid_n   = nullptr;  // [T][8192] hidden norm -> fc_hidden (T*4 rows)
+    hip_bfloat16* mtp_h   = nullptr;  // [T][8192] fc_hidden output
+    float* X_mtp          = nullptr;  // [T][8192] fused MTP residual streams
 
     // GDN scratch (aliases the QSA scratch).
     hip_bfloat16* qkvz     = nullptr;  // [T][12288]

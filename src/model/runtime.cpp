@@ -63,6 +63,12 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     QWR_HIP_CHECK(hipStreamCreate(&aux_stream_));
 
     const bool exl3_mode = !options_.exl3_path.empty();
+    if (options_.mtp && !exl3_mode) {
+        throw std::invalid_argument("MTP drafting requires an EXL3 checkpoint with mtp.* tensors");
+    }
+    if (options_.mtp && !options_.dflash_path.empty()) {
+        throw std::invalid_argument("MTP and DFlash2 drafters are mutually exclusive");
+    }
     // Allocate every small device buffer BEFORE the 10.8/12.9 GiB weight arena. On this WDDM
     // driver an allocation made after the huge one can land in shared system memory even though
     // hipMemGetInfo still reports free VRAM (measured on the workspace: 8.8 vs 505 GB/s).
@@ -81,6 +87,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     wsopt.max_blocks = (options_.max_context + 3) / 4;
     wsopt.has_dflash = has_dflash();
     wsopt.has_exl3   = exl3_mode;
+    wsopt.has_mtp    = options_.mtp && exl3_mode;
     const std::size_t ws_bytes = WorkspaceBuffer::device_bytes(wsopt);
 
     StateOptions sopt;
@@ -90,6 +97,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     sopt.cold_kv         = options_.cold_kv;
     sopt.hadamard        = options_.kv_hadamard;
     sopt.has_dflash      = has_dflash();
+    sopt.has_mtp         = options_.mtp && exl3_mode;
     sopt.weights_bytes   = 0;
     sopt.dflash_bytes    = 0;
     sopt.workspace_bytes = ws_bytes;
@@ -129,9 +137,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     } else {
         Exl3WeightsOptions eo;
         eo.read_threads = options_.read_threads;
-        eo.include_mtp  = false;
+        eo.include_mtp  = options_.mtp;
         exl3_weights_   = std::make_unique<Exl3Weights>(
             Exl3Weights::load(options_.exl3_path, stream_, eo));
+        mtp_loaded_ = exl3_weights_->mtp().present;
+        if (options_.mtp && !mtp_loaded_) {
+            throw StartupError("MTP requested but the EXL3 checkpoint has no mtp.* tensors");
+        }
         const Exl3ModelMeta& m = exl3_weights_->meta();
         if (m.layers != dims::kLayers || m.hidden != dims::kHidden ||
             m.experts != dims::kExperts || m.top_k != dims::kTopK || m.vocab != dims::kVocab) {
@@ -408,6 +420,19 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
                 hooks->on_logits(p0 + r0, rows, w.logits);
             }
         }
+        if (has_mtp()) {
+            // Fill the MTP layer's own QSA KV/indexer state for the prompt. The last chunk only has
+            // T-1 usable columns unless the next token is known: the state at position p uses the
+            // hidden of p and the embedding of p+1.
+            const std::int32_t cols = has_next ? T : T - 1;
+            if (cols > 0) {
+                StepIo mio       = io;
+                mio.T            = cols;
+                mio.tokens       = w.tokens + 1;
+                mio.last_position = p0 + cols - 1;
+                forward_->mtp_layer_prefill(exl3_weights_->mtp(), w.X, mio, stream_);
+            }
+        }
         if (has_dflash()) {
             forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
         }
@@ -481,6 +506,7 @@ std::string ModelRuntime::summary() const {
           : state_->kv_format() == KvFormat::K8V8 ? "k8v8"
                                                   : "bf16");
     if (has_dflash()) o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    if (has_mtp()) o << ", mtp";
     return o.str();
 }
 

@@ -16,7 +16,10 @@
 
 namespace qwr::model {
 
-inline constexpr int32_t kQsaCaches = dims::kQsaLayers;  // 10
+inline constexpr int32_t kQsaCaches = dims::kQsaLayers;  // 10 target caches
+// QSA cache index: target layers 0..9, MTP layer = 10. The MTP cache is only allocated when the
+// optional drafter is loaded, so the default runtime keeps the exact 10-cache layout.
+inline constexpr int32_t kMtpCache = kQsaCaches;
 
 struct StateOptions {
     std::int32_t max_context       = 131072;
@@ -25,6 +28,7 @@ struct StateOptions {
     std::int32_t cold_kv           = -1;  // -1 auto, 0 off, 1 forced
     bool hadamard                  = false;
     bool has_dflash                = false;
+    bool has_mtp                   = false;
     std::uint64_t weights_bytes    = 0;
     std::uint64_t dflash_bytes     = 0;
     std::uint64_t workspace_bytes  = 0;

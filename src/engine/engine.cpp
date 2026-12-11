@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -259,16 +260,28 @@ void Engine::Impl::start_runtime() {
 
     const bool want_dflash = options.speculative.backend == SpeculativeBackend::Auto ||
                              options.speculative.backend == SpeculativeBackend::DFlash;
-    if (options.speculative.backend == SpeculativeBackend::Mtp) {
-        throw StartupError("MTP drafting is not enabled in this build; use --spec auto or dflash");
+    static const bool mtp_env = [] {
+        const char* v = std::getenv("QWR_MTP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (options.speculative.backend == SpeculativeBackend::Mtp && !mtp_env) {
+        throw StartupError("MTP drafting is not enabled in this build; set QWR_MTP=1");
     }
-    const bool dflash = want_dflash && !options.dflash_path.empty();
+    if (mtp_env && options.speculative.backend == SpeculativeBackend::DFlash) {
+        throw StartupError("QWR_MTP=1 conflicts with --spec dflash");
+    }
+    const bool mtp = mtp_env && options.speculative.backend != SpeculativeBackend::Lookup;
+    if (mtp && options.exl3_path.empty()) {
+        throw StartupError("QWR_MTP=1 requires an EXL3 checkpoint (--exl3) with mtp.* tensors");
+    }
+    const bool dflash = !mtp && want_dflash && !options.dflash_path.empty();
 
     model::RuntimeOptions ro;
     ro.gguf_path     = options.gguf_path.empty() ? options.model_dir : options.gguf_path;
     ro.ple_path      = options.ple_path;
     ro.dflash_path   = dflash ? options.dflash_path : std::filesystem::path{};
     ro.exl3_path     = options.exl3_path;
+    ro.mtp           = mtp;
     ro.max_context   = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk = static_cast<std::int32_t>(options.prefill_chunk);
     ro.logit_rows    = 16;
@@ -283,11 +296,12 @@ void Engine::Impl::start_runtime() {
     ro.cold_kv       = options.cold_kv;
 
     rt_     = std::make_unique<model::ModelRuntime>(ro);
-    runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_hip_graph, /*mtp=*/false,
+    runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_hip_graph, mtp,
                                                   /*logit_diagnostics=*/false, dflash);
     runner_->warmup_graphs();
-    const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
-                                  : engine::SpeculationController::kMaxMtpDrafts;
+    const int source_cap = mtp ? 1
+                               : dflash ? engine::SpeculationController::kMaxDflashDrafts
+                                        : engine::SpeculationController::kMaxMtpDrafts;
     const int max_mtp = options.speculative.max_mtp_drafts == 0
                             ? source_cap
                             : static_cast<int>(std::min<std::uint32_t>(
@@ -298,8 +312,9 @@ void Engine::Impl::start_runtime() {
                                    options.speculative.max_lookup_drafts,
                                    engine::SpeculationController::kMaxLookupDrafts));
     controller_ = std::make_unique<engine::SpeculationController>(
-        dflash ? engine::SpeculationMode::DFlash : to_mode(options.speculative.backend), max_mtp,
-        max_look);
+        mtp ? engine::SpeculationMode::Mtp
+            : (dflash ? engine::SpeculationMode::DFlash : to_mode(options.speculative.backend)),
+        max_mtp, max_look);
     sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
 
     const auto& ws = rt_->weights().stats();

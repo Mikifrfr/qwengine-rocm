@@ -50,6 +50,7 @@ public:
 
 private:
     void enqueue_step(std::int32_t T, hipStream_t s, bool draft);
+    void enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s, bool transition_done);
     void draft_and_advance(const std::int32_t* position, std::int32_t slot,
                            kernels::DraftDistribution* dist, hipStream_t s);
     StepResult finish(double seconds, bool draft);
