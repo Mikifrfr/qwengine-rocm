@@ -29,7 +29,8 @@ Reference results on an **RX 7800 XT 16 GB (`gfx1101`)** are listed in
 
 ## Third-party sources
 
-This repository does not vendor the third-party payload. The build needs:
+The audited third-party payload is vendored under `third_party/` (about 5.2 MB). A separate tree
+can be used instead by setting `QWR_THIRD_PARTY`. The build uses:
 
 | library | used by |
 |---|---|
@@ -39,8 +40,8 @@ This repository does not vendor the third-party payload. The build needs:
 | `spdlog` | logging |
 | `utf8proc` | tokenizer / unicode |
 
-Point `QWR_THIRD_PARTY` at a directory that contains those trees, or place them under
-`third_party/`. The CMake configure fails with an explicit message if neither is present.
+Override with `QWR_THIRD_PARTY` only if you keep a separate copy. The configure fails with an
+explicit message if no tree is found.
 
 ## Build
 
@@ -50,7 +51,6 @@ Run these commands from an **x64 Native Tools Command Prompt for VS 2022**, or c
 
 ```bat
 set QWR_ROCM_SDK=C:\path\to\_rocm_sdk_devel
-set QWR_THIRD_PARTY=C:\path\to\qwengine\third_party
 cmake --preset sdk
 cmake --build --preset sdk -j 6
 ctest --preset sdk
@@ -64,8 +64,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQWR_BUILD_TESTS=ON ^
   -DCMAKE_C_COMPILER="%QWR_ROCM_SDK%\lib\llvm\bin\clang.exe" ^
   -DCMAKE_CXX_COMPILER="%QWR_ROCM_SDK%\lib\llvm\bin\clang++.exe" ^
   -DCMAKE_HIP_COMPILER="%QWR_ROCM_SDK%\lib\llvm\bin\clang++.exe" ^
-  -DCMAKE_HIP_ARCHITECTURES=gfx1101 ^
-  -DQWR_THIRD_PARTY="%QWR_THIRD_PARTY%"
+  -DCMAKE_HIP_ARCHITECTURES=gfx1101
 cmake --build build -j 6
 ctest --test-dir build --output-on-failure
 ```
