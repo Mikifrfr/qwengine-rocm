@@ -191,6 +191,10 @@ struct Exl3MoeWorkspace {
     std::int32_t* slot_list  = nullptr;  // [slots]  slots bucketed by expert (prefill)
     std::int32_t hot_min     = 64;       // expert count that earns 64-slot tiles (0 disables)
     std::int32_t max_tokens  = 0;        // what the workspace was sized for (T / M bound)
+    // w4-moefuse-b: fused small-MoE path (QWR_MOE_FUSE_T1, M = 1..4). Appended after the frozen
+    // legacy layout; every field above keeps its offset and meaning.
+    std::uint16_t* xr_dn    = nullptr;   // [kFuseMaxTokens*8][kMoeInter] down-input rotation (fp16)
+    std::uint32_t* fuse_ctr = nullptr;   // [(kUpTiles + kDnTiles) * kMoeSlots] arrival counters
 };
 
 [[nodiscard]] std::size_t exl3_moe_workspace_bytes(std::int32_t max_tokens);

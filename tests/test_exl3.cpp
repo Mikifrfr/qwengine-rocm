@@ -881,6 +881,95 @@ void test_moe() {
         }
     }
 
+    // [4b] w4-moefuse-b: the fused small-MoE path (QWR_MOE_FUSE_T1) must be bit-identical to the
+    // split block at M = 1..4. Both run the same GEMV body and the same slice geometry; the fused
+    // epilogue sums the k-slice partials in the same fixed order and keeps the SwiGLU activation in
+    // registers for the down-input rotation. The gate is read per call (no cached static), so the
+    // test can toggle it between the two runs of the same input.
+    {
+        const char* a3 = std::getenv("QWR_MOE_WMMA_VERIFY");
+        if (a3 != nullptr && std::atoi(a3) != 0) {
+            // A3 replaces the M >= 2 split-K reference with a different fp32 accumulation order,
+            // so a bit-exact fused-vs-split comparison is only meaningful with A3 off.
+            std::printf("    [4b] skipped: QWR_MOE_WMMA_VERIFY=1 is not bit-exact\n");
+        } else {
+            auto set_env = [](const char* name, const char* value) {
+#ifdef _WIN32
+                (void)_putenv_s(name, value);
+#else
+                if (value[0] != '\0')
+                    (void)setenv(name, value, 1);
+                else
+                    (void)unsetenv(name);
+#endif
+            };
+            std::printf("    [4b] fused T=1..4 vs split block (bit-exact)\n");
+            for (int M = 1; M <= 4; ++M) {
+                Routing routing = recirc(M);
+                // M > 1: repeat token 0's 8 experts for every token so each unique expert carries M
+                // slots. That is the duplicate-slot case the mask/dedup path exists for, and it
+                // exercises the winner's multi-slot epilogue at Tokens = 2 and 4.
+                if (M > 1) {
+                    for (int t = 1; t < M; ++t)
+                        for (int k = 0; k < topk; ++k)
+                            routing.idx[static_cast<std::size_t>(t * topk + k)] = routing.idx[k];
+                }
+                const int slots       = M * topk;
+                std::vector<float> wts(slots, 1.0f / topk), sh_gate(M, 0.5f), inj(std::size_t(M) * 4,
+                                                                                0.25f),
+                    y_shared(std::size_t(M) * kHid, 0.125f);
+                std::vector<Bf16> x(std::size_t(M) * kHid);
+                for (auto& v : x) v = float_to_bf16(u(rng));
+                std::vector<float> X0(std::size_t(M) * 4 * kHid);
+                for (auto& v : X0) v = u(rng);
+
+                hipMemcpy(ws.idx, routing.idx.data(), sizeof(std::int32_t) * slots,
+                          hipMemcpyHostToDevice);
+                hipMemcpy(ws.wts, wts.data(), sizeof(float) * slots, hipMemcpyHostToDevice);
+                hipMemcpy(ws.sh_gate, sh_gate.data(), sizeof(float) * M, hipMemcpyHostToDevice);
+
+                auto run = [&](std::vector<std::uint16_t>& act, std::vector<float>& yrot,
+                               std::vector<float>& X) {
+                    DevBuf dx, dinj, dsh, dys, dX;
+                    dx.upload(x.data(), x.size() * 2);
+                    dinj.upload(inj.data(), inj.size() * 4);
+                    dsh.upload(sh_gate.data(), sh_gate.size() * 4);
+                    dys.upload(y_shared.data(), y_shared.size() * 4);
+                    dX.upload(X0.data(), X0.size() * 4);
+                    exl3_moe_up_decode(dx.as<Bf16>(), M, dev, ws, nullptr);
+                    CHECK(hipDeviceSynchronize() == hipSuccess);
+                    act.resize(std::size_t(slots) * kInt);
+                    hipMemcpy(act.data(), ws.act, act.size() * 2, hipMemcpyDeviceToHost);
+                    exl3_moe_down_combine_decode(M, dev, dys.as<float>(), dinj.as<float>(),
+                                                 dX.as<float>(), ws, nullptr);
+                    CHECK(hipDeviceSynchronize() == hipSuccess);
+                    yrot.resize(std::size_t(slots) * kHid);
+                    hipMemcpy(yrot.data(), ws.yrot, yrot.size() * 4, hipMemcpyDeviceToHost);
+                    X.resize(X0.size());
+                    dX.download(X.data(), X.size() * 4);
+                };
+
+                set_env("QWR_MOE_FUSE_T1", "0");
+                std::vector<std::uint16_t> act0;
+                std::vector<float> yrot0, Xa;
+                run(act0, yrot0, Xa);
+                set_env("QWR_MOE_FUSE_T1", "1");
+                std::vector<std::uint16_t> act1;
+                std::vector<float> yrot1, Xb;
+                run(act1, yrot1, Xb);
+                set_env("QWR_MOE_FUSE_T1", "");
+
+                CHECK(act1.size() == act0.size() &&
+                      std::memcmp(act0.data(), act1.data(), act0.size() * 2) == 0);
+                CHECK(yrot1.size() == yrot0.size() &&
+                      std::memcmp(yrot0.data(), yrot1.data(), yrot0.size() * 4) == 0);
+                CHECK(Xa.size() == Xb.size() &&
+                      std::memcmp(Xa.data(), Xb.data(), Xa.size() * 4) == 0);
+                std::printf("    T=%d fused == split (act/yrot/X bit-exact)\n", M);
+            }
+        }
+    }
+
     // Prefill (expert-grouped WMMA) must agree with the decode path on the same tokens, including
     // with more slots per expert than the 16-wide prefill tile (T = 32 -> 256 slots).
     for (int T : {8, 32, 96}) {
