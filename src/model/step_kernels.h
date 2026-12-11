@@ -485,6 +485,7 @@ void step_logit_gaps(const float* logits, std::int32_t rows, StepOutDev* out, hi
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, hipStream_t s);
 void step_mtp_transition(const StepInDev* in, const StepOutDev* out, std::int32_t T,
                          StepScratch* scratch, hipStream_t s);
+void step_draft_dist_reset(kernels::DraftDistribution* dist, hipStream_t s);
 void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hipStream_t s);
 // Select accepted row A of the MTP QSA staging (X_mtp -> x_ar, plus q/gate/q_idx rows and inj[A]
 // -> row 0) so the MTP indexer, attention and w.o finish at T=1. `gate` is the q-projection

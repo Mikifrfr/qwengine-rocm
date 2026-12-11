@@ -1,4 +1,4 @@
-#include "model/step_graph.h"
+﻿#include "model/step_graph.h"
 
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -508,3 +508,4 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
 }
 
 }  // namespace qwr::model
+
