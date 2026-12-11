@@ -317,6 +317,144 @@ __global__ __launch_bounds__(kThreads) void greedy_verify_accept_chunks_kernel(
     greedy_accept_finish(T, in, out, scratch, gdn_control, config, do_mtp);
 }
 
+// normalized q it drew from. Used only when QWR_SPEC_SAMPLED=1 and temperature > 0.
+__global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
+    const float* __restrict__ logits, int32_t vocab, const int32_t* __restrict__ id_map,
+    const float* __restrict__ src_hidden, float* __restrict__ dst_hidden,
+    StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
+    const kernels::SamplingConfig* __restrict__ cfg,
+    const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
+    int32_t slot) {
+    kernels::pdl_wait();
+    kernels::pdl_trigger();
+    logits = kernels::pdl_coherent(logits);
+    const int tid = int(threadIdx.x);
+    if (src_hidden && dst_hidden) {
+        const float4* s = reinterpret_cast<const float4*>(src_hidden);
+        float4* d       = reinterpret_cast<float4*>(dst_hidden);
+        for (int i = tid; i < dims::kStreamHidden / 4; i += kThreads) d[i] = s[i];
+    }
+    const kernels::SamplingConfig c = *cfg;
+    const std::int32_t* counts = c.token_counts;
+    auto adjusted = [&](int i) {
+        float v = logits[i];
+        if (counts) {
+            const int cc = counts[i];
+            if (cc > 0) v -= c.presence_penalty + c.frequency_penalty * float(cc);
+        }
+        return v;
+    };
+    if (!(c.temperature > 0.0f)) {
+        // Defensive greedy branch (the host routes a zero-temperature config to the greedy kernel).
+        __shared__ unsigned long long red[32];
+        unsigned long long best = 0ull;
+        for (int i = tid; i < vocab; i += kThreads) {
+            const unsigned long long k = order_key(adjusted(i), i);
+            if (k > best) best = k;
+        }
+        const unsigned long long win = block_max_key(best, red);
+        if (tid != 0) return;
+        const int32_t row    = key_id(win);
+        const int32_t picked = id_map ? id_map[row] : row;
+        out->mtp_drafts[slot]   = picked;
+        scratch->ar_token[slot] = picked;
+        if (dist) {
+            dist->n        = 1;
+            dist->ids[0]   = picked;
+            dist->probs[0] = 1.0f;
+        }
+        return;
+    }
+    // Same semantic top-20 as the plain sampler (K = 20, top_k >= 20 keeps 20).
+    constexpr int K = kernels::kDraftSupport < 20 ? kernels::kDraftSupport : 20;
+    __shared__ float sval[kThreads];
+    __shared__ std::int32_t sidx[kThreads];
+    float vals[K];
+    std::int32_t ids[K];
+    float prev = INFINITY;
+    std::int32_t prev_id = -1;
+    for (int k = 0; k < K; ++k) {
+        float bv = -INFINITY;
+        std::int32_t bi = vocab;
+        for (int i = tid; i < vocab; i += kThreads) {
+            const float v = adjusted(i);
+            if ((v < prev || (v == prev && i > prev_id)) && (v > bv || (v == bv && i < bi))) {
+                bv = v;
+                bi = i;
+            }
+        }
+        sval[tid] = bv;
+        sidx[tid] = bi;
+        __syncthreads();
+        for (int stride = kThreads / 2; stride; stride >>= 1) {
+            if (tid < stride) {
+                const float ov = sval[tid + stride];
+                const std::int32_t oi = sidx[tid + stride];
+                if (ov > sval[tid] || (ov == sval[tid] && oi < sidx[tid])) {
+                    sval[tid] = ov;
+                    sidx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        prev    = sval[0];
+        prev_id = sidx[0];
+        if (tid == 0) {
+            vals[k] = prev;
+            ids[k]  = prev_id;
+        }
+        __syncthreads();
+    }
+    if (tid != 0) return;
+    float mx = vals[0];
+    for (int k = 1; k < K; ++k) mx = fmaxf(mx, vals[k]);
+    const float inv_t = 1.0f / c.temperature;
+    float probs[K];
+    float z = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        probs[k] = __expf((vals[k] - mx) * inv_t);
+        z += probs[k];
+    }
+    float maxp = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        probs[k] /= z;
+        maxp = fmaxf(maxp, probs[k]);
+    }
+    int n = K;
+    if (c.min_p > 0.0f) {
+        while (n > 1 && probs[n - 1] < c.min_p * maxp) --n;
+    }
+    if (c.top_p < 1.0f) {
+        float cum = 0.0f;
+        int keep  = 1;
+        for (int k = 0; k < n; ++k) {
+            cum += probs[k];
+            keep = k + 1;
+            if (cum >= c.top_p) break;
+        }
+        n = keep;
+    }
+    float sum = 0.0f;
+    for (int k = 0; k < n; ++k) sum += probs[k];
+    const float u = uniform01(c.seed, *position, kernels::kSamplePurposeDraft);
+    float cdf = 0.0f;
+    int pick  = n - 1;
+    for (int k = 0; k < n; ++k) {
+        cdf += probs[k] / sum;
+        if (u < cdf) { pick = k; break; }
+    }
+    const int32_t row    = ids[pick];
+    const int32_t picked = id_map ? id_map[row] : row;
+    out->mtp_drafts[slot]   = picked;
+    scratch->ar_token[slot] = picked;
+    if (dist) {
+        dist->n = n;
+        for (int k = 0; k < n; ++k) {
+            const int32_t kr = ids[k];
+            dist->ids[k]     = id_map ? id_map[kr] : kr;
+            dist->probs[k]   = probs[k] / sum;
+        }
+    }
 __global__ __launch_bounds__(kThreads) void greedy_draft_advance_kernel(
     const float* __restrict__ logits, int32_t vocab, const int32_t* __restrict__ id_map,
     const float* __restrict__ src_hidden, float* __restrict__ dst_hidden,
@@ -764,7 +902,16 @@ void step_greedy_verify_accept_chunks(const kernels::Exl3HeadChunk* chunks, std:
 void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const std::int32_t* id_map,
                                const float* src_hidden, float* dst_hidden, StepOutDev* out,
                                StepScratch* scratch, kernels::DraftDistribution* dist, int32_t slot,
-                               hipStream_t s) {
+                               hipStream_t s, const kernels::SamplingConfig* config,
+                               const std::int32_t* position) {
+    if (config != nullptr && config->temperature > 0.0f && position != nullptr &&
+        kernels::dflash_spec_sampled_enabled()) {
+        sampled_draft_advance_kernel<<<1, kThreads, 0, s>>>(
+            logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position, dist,
+            slot);
+        QWR_HIP_CHECK(hipGetLastError());
+        return;
+    }
     greedy_draft_advance_kernel<<<1, kThreads, 0, s>>>(logits, vocab, id_map, src_hidden,
                                                        dst_hidden, out, scratch, dist, slot);
     QWR_HIP_CHECK(hipGetLastError());
@@ -877,4 +1024,5 @@ void step_log_softmax_gather(const float* logits, std::int32_t rows, std::int32_
 }
 
 }  // namespace qwr::model
+
 
