@@ -40,8 +40,9 @@ enum class DraftSource : std::uint8_t { None, Lookup, DFlash };
     std::string_view text) noexcept;
 
 // One draft column: the selected token and the exact distribution it was drawn from.
-// n <= 1 is a point mass on `token` (ids[0]/probs[0] are ignored on input and normalised on
-// output); n > 1 is a categorical q with unique ids and probs summing to 1. confidence is an
+// n == 0 is an absent column and ends the chain (a fixed-width array's default-constructed tail is
+// ignored); n == 1 is a point mass on `token` (ids[0]/probs[0] are ignored on input and normalised
+// on output); n > 1 is a categorical q with unique ids and probs summing to 1. confidence is an
 // optional estimate of P(accepted | prefix accepted) in [0, 1]; <= 0 means "derive from q(token)".
 struct DraftSlot {
     TokenId token       = 0;
@@ -121,8 +122,9 @@ struct LookupDraftTelemetry {
 
 // Pure merge, deterministic and allocation-free. lookup_tokens is a point-mass chain (each slot
 // q = 1); lookup_confidence is the per-token commit estimate for every slot (<= 0 means unknown,
-// scored as 0.5). dflash slots are copied with their q and are validated. The result never
-// exceeds config.max_width (clamped to [0, 7]) and never exceeds the longer input chain.
+// scored as 0.5). dflash slots are copied with their q and are validated; the chain ends at the
+// first absent (n == 0) slot, so a fixed-width proposal array may pass its full span. The result
+// never exceeds config.max_width (clamped to [0, 7]) and never exceeds the longer input chain.
 [[nodiscard]] LookupDraftResult merge_draft_proposals(
     std::span<const TokenId> lookup_tokens, float lookup_confidence,
     std::span<const DraftSlot> dflash, const LookupDraftConfig& config,

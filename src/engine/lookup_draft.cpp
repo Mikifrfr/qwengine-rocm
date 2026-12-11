@@ -62,6 +62,15 @@ constexpr float kMaxQSumError = 1.0e-4F;
         std::min<std::size_t>(size, std::size_t(std::numeric_limits<int>::max())));
 }
 
+// A default-constructed slot (n == 0) is the absent tail of a fixed-width proposal array. The
+// chain ends there: a later column has no conditioned prefix, so it cannot be merged or scored.
+[[nodiscard]] int chain_length(std::span<const DraftSlot> slots) noexcept {
+    const int limit = span_size(slots.size());
+    int count       = 0;
+    while (count < limit && slots[std::size_t(count)].n > 0) { ++count; }
+    return count;
+}
+
 // Exact q: point mass on `token`, or a validated copy of the caller's categorical q. An invalid
 // q (bad probability, duplicate id, token outside support, sum far from 1) is replaced by a point
 // mass, which is always an exact distribution for a deterministic draft token.
@@ -279,10 +288,11 @@ LookupDraftResult merge_draft_proposals(std::span<const TokenId> lookup_tokens,
                                         std::span<const DraftSlot> dflash,
                                         const LookupDraftConfig& config,
                                         LookupDraftTelemetry* telemetry) {
+    const int dflash_length = chain_length(dflash);
     LookupDraftResult result;
     result.width_cap       = std::clamp(config.max_width, 0, kLookupDraftWidth);
     result.lookup_proposed = span_size(lookup_tokens.size());
-    result.dflash_proposed = span_size(dflash.size());
+    result.dflash_proposed = dflash_length;
     result.lookup_confidence =
         lookup_confidence > 0.0F ? clamp_confidence(lookup_confidence) : kNeutralConfidence;
 
@@ -296,9 +306,9 @@ LookupDraftResult merge_draft_proposals(std::span<const TokenId> lookup_tokens,
     if (config.mode == LookupDraftMode::Off || cap == 0) { return done(); }
 
     result.width_capped = lookup_tokens.size() > std::size_t(cap) ||
-                          dflash.size() > std::size_t(cap);
+                          dflash_length > cap;
     const int lookup_count = std::min(span_size(lookup_tokens.size()), cap);
-    const int dflash_count = std::min(span_size(dflash.size()), cap);
+    const int dflash_count = std::min(dflash_length, cap);
 
     std::array<DraftSlot, kLookupDraftWidth> dflash_slots{};
     for (int i = 0; i < dflash_count; ++i) {

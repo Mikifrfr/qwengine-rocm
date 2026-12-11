@@ -85,8 +85,9 @@ struct SampledSpecDecision {
 };
 
 // Pure policy evaluation. temp <= 0 is a passthrough (the caller never consults the policy on the
-// temp=0 path). For temp > 0, `active` means exact verify is available and the support is wide
-// enough; `draft` additionally requires a model proposal (SpecSource::Mtp) and telemetry_k >= 0.
+// temp=0 path); source/k/draft mirror the controller's proposal and passthrough is set. For
+// temp > 0, `active` means exact verify is available and the support is wide enough; `draft`
+// additionally requires a model proposal (SpecSource::Mtp) and telemetry_k >= 0.
 // `telemetry_k` is the per-position-telemetry width upper bound (-1 = no adaptation).
 SampledSpecDecision evaluate_sampled_spec(const SampledSpecConfig& config,
                                           const SampledVerifyCapability& caps, float temperature,
