@@ -264,6 +264,21 @@ void exl3_dense_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Wei
 void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight& w,
                         const LinearEpilogueParams& epilogue, hipStream_t stream);
 
+// T=1 pair-decode GEMV opt-in (QWR_EXL3_GEMV_PAIR=1; alias QWR_GEMV_DWORD=1): the T=1 GEMV reads
+// each lane's field from two (bits <= 4) or two aligned dwordx2 (bits 5..8) trellis loads and
+// replaces the 64-bit state extraction with constant 32-bit funnels; the quad reduce uses DPP
+// instead of ds_bpermute. The
+// weight layout and every other token count are unchanged. The selftest compares the full
+// exl3_linear output against the legacy kernel for bits 2/3/4/6/8 at T=1 (and T=2 untouched);
+// the host variant only checks the field math and needs no GPU.
+[[nodiscard]] int exl3_gemv_pair_selftest();
+[[nodiscard]] int exl3_gemv_pair_field_selftest_host();
+[[nodiscard]] std::uint64_t exl3_gemv_pair_launch_count() noexcept;
+
+// A5 P1 (QWR_EXL3_T1_DEEP=1): depth-4 trellis prefetch, selected only for GEMV grids with <= 128
+// CTAs (the grid-limited shared/GR/QSA-kv/indexer shapes). Same decode and kt order.
+[[nodiscard]] std::uint64_t exl3_gemv_deep_launch_count() noexcept;
+
 // -------------------------------------------------------------------------------------------- MoE
 // Slot layout follows kernels/moe/moe.h: slot s = t * top_k + k, experts[idx[s]], weight wts[s].
 struct Exl3MoeWorkspace {

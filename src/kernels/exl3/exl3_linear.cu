@@ -31,10 +31,21 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace qwr::kernels {
+
+// Test hook for the T=1 pair-decode GEMV (QWR_GEMV_DWORD=1): the selftest flips it to compare the
+// new path against the legacy kernel in one process. Production only reads the env flag below.
+static bool g_gemv_pair_force = false;
+static bool g_gemv_deep_force = false;
+static std::uint64_t g_gemv_pair_launches = 0;  // host-side; launches are stream-serialized
+static std::uint64_t g_gemv_deep_launches = 0;
+
 namespace {
 
 using exl3::h_bits;
@@ -63,6 +74,10 @@ constexpr int kPrefillThreads   = kPrefillWarps * 32;
 constexpr int kGemvTargetCtas    = 640;
 constexpr int kGemvKneeCtas      = 128;
 constexpr int kGemvMinKtPerSlice = 16;
+// A5 P1: the depth-4 prefetch is only selected for grids at or below this CTA count. Those are
+// grid-limited (1-2 warps/SIMD), so the extra VGPRs cannot cost an occupancy tier; the large
+// QKV/O/head grids stay on the 2-deep prefetch and keep 8 waves/SIMD.
+constexpr int kGemvDeepMaxCtas = 128;
 
 // ------------------------------------------------------------------------------- epilogue plumbing
 __device__ __forceinline__ void epi_store(const LinearEpilogueParams& ep, std::int32_t n,
@@ -327,6 +342,348 @@ __global__ __launch_bounds__(kGemvWarps * 32) void gemv_kernel(
         dst[0]     = acc[t][0];
         dst[8]     = acc[t][1];
     }
+}
+
+// ------------------------------------------------------- T=1 pair decode (QWR_GEMV_DWORD=1)
+// Layout-preserving rewrite of the T=1 trellis fetch/decode. The weight bytes are untouched; only
+// how one lane turns its four cyclic tile words into the eight 16-bit states changes:
+//
+//   bits 1..4: the lane field is 7*bits+16 <= 44 bits and lives in two consecutive (wrapped) words.
+//              lane_field_geom hoists i0/i1/sh once; lane_frags_pair then extracts the eight states
+//              with 32-bit v_bfe/v_alignbit instead of 64-bit shifts. Two scalar loads instead of
+//              four, and ~18 fewer VALU per tile (the shape of the shipped MoE strip reader).
+//   bits 5..8: the field spans three words, but i0..i0+2 always sit inside the four words that
+//              start at the even index p = i0 & ~1. Two aligned dwordx2 loads cover p..p+3, three
+//              selects recover w0..w2, and the right-aligned field F = (w0:w1:w2) >> sh is built
+//              with two 32-bit funnels. The eight states are constant extracts of F, i.e. eight
+//              v_bfe/v_alignbit instead of the ten v_cndmask + eight 64-bit shifts of lane_states.
+//
+// Both forms yield the same eight states, the same mcg half2 fragments and the same four fdot2 per
+// tile in the same order as gemv_kernel<..., 1>, so `part` is bit-identical (the device selftest
+// below memcmps the full exl3_linear output against the legacy kernel).
+bool pair_decode_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_EXL3_GEMV_PAIR");
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) != 0) return true;
+        v = std::getenv("QWR_GEMV_DWORD");  // task flag / accepted alias
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) != 0) return true;
+        v = std::getenv("QWR_GEMV_PAIRDEC");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env || g_gemv_pair_force;
+}
+
+// A5 P1: depth-4 trellis prefetch only for the grid-limited shapes (<= 128 CTAs: shared expert,
+// QSA k/v, indexer, GR). Those grids run 1-2 warps/SIMD, so the extra ~16 VGPR of four tiles in
+// flight costs no occupancy, and four tiles in flight attack the 65-116 GB/s latency chains.
+// Larger grids (QKV/O/head) keep the 2-deep prefetch and the 8-wave tier.
+bool deep_prefetch_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_EXL3_T1_DEEP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env || g_gemv_deep_force;
+}
+
+// xor 1 then xor 2 over the quad, without the ds_bpermute round trip of __shfl_xor. The add tree is
+// identical (s[a] = acc[a] + acc[a^1], then t[a] = s[a] + s[a^2]), so the output is byte-identical.
+__device__ __forceinline__ float dpp_xor1(float v) {
+#if __has_builtin(__builtin_amdgcn_mov_dpp)
+    return __builtin_amdgcn_mov_dpp(v, 0xB1u, 0xFu, 0xFu, false);
+#else
+    return __shfl_xor(v, 1);
+#endif
+}
+
+__device__ __forceinline__ float dpp_xor2(float v) {
+#if __has_builtin(__builtin_amdgcn_mov_dpp)
+    return __builtin_amdgcn_mov_dpp(v, 0x4Eu, 0xFu, 0xFu, false);
+#else
+    return __shfl_xor(v, 2);
+#endif
+}
+
+// Right-aligned field words of one lane from its three state-carrying tile words:
+//   F = (w0:w1:w2) >> (sh), sh = 32 + qsh, qsh in [0, 40] for bits 5..8.
+// f[0..2] are F bits 0..95; the extraction below is exactly exl3_mcg's strip_states form.
+// qsh is not lane-uniform (b6: 16 or 32; b7: 0..24; b8: 0), so the two halves are selected
+// branchlessly: a divergent if here splits the wave and costs more than the three v_cndmask.
+__device__ __forceinline__ void dword_field_words(u32 w0, u32 w1, u32 w2, int qsh, u32 (&f)[3]) {
+    const bool hi  = qsh >= 32;
+    const int sh   = qsh & 31;
+    const u32 h0   = hi ? w0 : w1;
+    const u32 l0   = hi ? w1 : w2;
+    const u32 h1   = hi ? 0u : w0;
+    const u32 l1   = hi ? w0 : w1;
+    f[0] = __builtin_amdgcn_alignbit(h0, l0, sh);
+    f[1] = __builtin_amdgcn_alignbit(h1, l1, sh);
+    f[2] = hi ? 0u : (w0 >> sh);
+}
+
+// The eight states of one lane from the right-aligned field (state[7-j] = F >> (j*bits)).
+template <int bits>
+__device__ __forceinline__ void dword_field_states(const u32 (&f)[3], u32 (&s)[8]) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int off = j * bits;
+        u32 v;
+        if (off + 16 <= 32) {
+            v = (f[0] >> off) & 0xffffu;
+        } else if (off < 32) {
+            v = __builtin_amdgcn_alignbit(f[1], f[0], off) & 0xffffu;
+        } else if (off + 16 <= 64) {
+            v = (f[1] >> (off - 32)) & 0xffffu;
+        } else if (off < 64) {
+            v = __builtin_amdgcn_alignbit(f[2], f[1], off - 32) & 0xffffu;
+        } else {
+            v = (f[2] >> (off - 64)) & 0xffffu;
+        }
+        s[7 - j] = v;
+    }
+}
+
+template <int bits>
+__device__ __forceinline__ void dword_field_frags(const u32 (&f)[3], __half2 (&h)[4]) {
+    u32 s[8];
+    dword_field_states<bits>(f, s);
+    h[0] = exl3::mcg_2_perm(s[0], s[1]);
+    h[1] = exl3::mcg_2_perm(s[2], s[3]);
+    h[2] = exl3::mcg_2_perm(s[4], s[5]);
+    h[3] = exl3::mcg_2_perm(s[6], s[7]);
+}
+
+// T = 1 only: same grid, slice geometry, kt order, fdot2 order and partial plane as
+// gemv_kernel<bits, 1, true>. Depth is the trellis prefetch distance: 3 for the large grids
+// (QKV/O/head; 55 VGPR at b6, still the 8-wave tier) and 4 for the grid-limited shapes (A5 P1).
+template <int bits, int Depth>
+__global__ __launch_bounds__(kGemvWarps * 32) void gemv_pair_kernel(
+    const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
+    float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t kt_per_slice) {
+    constexpr int kWords = 8 * bits;
+    constexpr int D      = Depth;
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int ntile = static_cast<int>(blockIdx.x) * kGemvWarps + warp;
+    if (ntile * 16 >= n) return;
+
+    const int g        = lane >> 2;  // output column inside the tile (and g + 8)
+    const int a        = lane & 3;   // reduction quarter
+    const int ntiles   = n >> 4;
+    const int slice    = static_cast<int>(blockIdx.y);
+    float* part_slice  = part + static_cast<std::size_t>(slice) * n;
+
+    const int kt_total = k >> 4;
+    const int kt_begin = slice * kt_per_slice;
+    const int kt_end   = std::min(kt_total, kt_begin + kt_per_slice);
+    if (kt_begin >= kt_end) return;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    auto dot = [&](int kt, const __half2 (&f)[4]) {
+        const __half* xrow = reinterpret_cast<const __half*>(xr) + kt * 16 + 2 * a;
+        const __half2 xa   = *reinterpret_cast<const __half2*>(xrow);
+        const __half2 xb   = *reinterpret_cast<const __half2*>(xrow + 8);
+        acc0 = __builtin_amdgcn_fdot2(f[0], xa, acc0, false);
+        acc0 = __builtin_amdgcn_fdot2(f[1], xb, acc0, false);
+        acc1 = __builtin_amdgcn_fdot2(f[2], xa, acc1, false);
+        acc1 = __builtin_amdgcn_fdot2(f[3], xb, acc1, false);
+    };
+
+    const u32* tbase = reinterpret_cast<const u32*>(trellis);
+    const std::size_t tile_stride = static_cast<std::size_t>(ntiles) * kWords;
+    const u32* tile0 =
+        tbase + (static_cast<std::size_t>(kt_begin) * ntiles + ntile) * kWords;
+    const int avail = kt_end - kt_begin;
+    const u32* last = tile0 + static_cast<std::size_t>(avail - 1) * tile_stride;
+    // Prefetch offsets (D+d) tiles ahead, hoisted: the steady loop is a fixed-offset pointer
+    // clamp instead of a 64-bit kd*stride multiply per tile.
+    std::size_t pre[D];
+#pragma unroll
+    for (int d = 0; d < D; ++d) pre[d] = static_cast<std::size_t>(D + d) * tile_stride;
+
+    if constexpr (bits <= 4) {
+        int i0, i1, sh;
+        exl3::lane_field_geom<bits>(lane, i0, i1, sh);
+        const u32* tp = tile0;
+        u32 c0[D], c1[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            c0[d] = src[i0];
+            c1[d] = src[i1];
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const u32* src = tp + pre[d];
+                if (src > last) src = last;
+                const u32 n0 = src[i0];
+                const u32 n1 = src[i1];
+                __half2 f[4];
+                exl3::lane_frags_pair<bits>(c0[d], c1[d], sh, f);
+                dot(kt + d, f);
+                c0[d] = n0;
+                c1[d] = n1;
+            }
+            tp += static_cast<std::size_t>(D) * tile_stride;
+        }
+        for (; kt < kt_end; ++kt) {
+            __half2 f[4];
+            exl3::lane_frags_pair<bits>(tp[i0], tp[i1], sh, f);
+            dot(kt, f);
+            tp += tile_stride;
+        }
+    } else {
+        // p = first word of the even-aligned four-word window that contains i0..i0+2.
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;   // may be -1: the window wraps to the last word
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;  // >= 0 for bits >= 5
+        auto load = [&](const u32* t, uint2& av, uint2& bv) {
+            av = *reinterpret_cast<const uint2*>(t + p);
+            bv = *reinterpret_cast<const uint2*>(t + q);
+        };
+        auto frags = [&](const uint2& av, const uint2& bv, __half2 (&f)[4]) {
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            u32 fw[3];
+            dword_field_words(w0, w1, w2, qsh, fw);
+            dword_field_frags<bits>(fw, f);
+        };
+        const u32* tp = tile0;
+        uint2 A[D], B[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            load(src, A[d], B[d]);
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const u32* src = tp + pre[d];
+                if (src > last) src = last;
+                uint2 An, Bn;
+                load(src, An, Bn);
+                __half2 f[4];
+                frags(A[d], B[d], f);
+                dot(kt + d, f);
+                A[d] = An;
+                B[d] = Bn;
+            }
+            tp += static_cast<std::size_t>(D) * tile_stride;
+        }
+        for (; kt < kt_end; ++kt) {
+            uint2 Av, Bv;
+            load(tp, Av, Bv);
+            __half2 f[4];
+            frags(Av, Bv, f);
+            dot(kt, f);
+            tp += tile_stride;
+        }
+    }
+
+    // Quad xor 1 then 2 (the same tree the two __shfl_xor adds produce).
+    acc0 += dpp_xor1(acc0);
+    acc0 += dpp_xor2(acc0);
+    acc1 += dpp_xor1(acc1);
+    acc1 += dpp_xor2(acc1);
+    if (a != 0) return;
+
+    const int col = ntile * 16 + g;
+    part_slice[col]     = acc0;
+    part_slice[col + 8] = acc1;
+}
+
+// A5 P1: depth-4 prefetch over the unchanged legacy decode. Selected only for grids with <= 128
+// CTAs, where the extra VGPRs cannot cost an occupancy tier (these kernels run 1-2 warps/SIMD).
+template <int bits>
+__global__ __launch_bounds__(kGemvWarps * 32) void gemv_deep_kernel(
+    const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
+    float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t kt_per_slice) {
+    constexpr int kWords = 8 * bits;
+    constexpr int D      = 4;
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int ntile = static_cast<int>(blockIdx.x) * kGemvWarps + warp;
+    if (ntile * 16 >= n) return;
+
+    const int g        = lane >> 2;
+    const int a        = lane & 3;
+    const int ntiles   = n >> 4;
+    const int slice    = static_cast<int>(blockIdx.y);
+    float* part_slice  = part + static_cast<std::size_t>(slice) * n;
+
+    const int kt_total = k >> 4;
+    const int kt_begin = slice * kt_per_slice;
+    const int kt_end   = std::min(kt_total, kt_begin + kt_per_slice);
+    if (kt_begin >= kt_end) return;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    auto dot = [&](int kt, const __half2 (&f)[4]) {
+        const __half* xrow = reinterpret_cast<const __half*>(xr) + kt * 16 + 2 * a;
+        const __half2 xa   = *reinterpret_cast<const __half2*>(xrow);
+        const __half2 xb   = *reinterpret_cast<const __half2*>(xrow + 8);
+        acc0 = __builtin_amdgcn_fdot2(f[0], xa, acc0, false);
+        acc0 = __builtin_amdgcn_fdot2(f[1], xb, acc0, false);
+        acc1 = __builtin_amdgcn_fdot2(f[2], xa, acc1, false);
+        acc1 = __builtin_amdgcn_fdot2(f[3], xb, acc1, false);
+    };
+
+    const u32* tbase = reinterpret_cast<const u32*>(trellis);
+    const std::size_t tile_stride = static_cast<std::size_t>(ntiles) * kWords;
+    const u32* tile0 =
+        tbase + (static_cast<std::size_t>(kt_begin) * ntiles + ntile) * kWords;
+    const int avail = kt_end - kt_begin;
+
+    // Split load/decode: the four wrapped word indices and the shift are lane constants.
+    int wi[4], o0;
+    exl3::lane_window<bits>(lane, wi, o0);
+    uint4 c[D];
+#pragma unroll
+    for (int d = 0; d < D; ++d) {
+        const int kd = d < avail ? d : avail - 1;
+        c[d]         = exl3::lane_words(tile0 + static_cast<std::size_t>(kd) * tile_stride, wi);
+    }
+    int kt = kt_begin;
+    for (; kt + D <= kt_end; kt += D) {
+        const int lim = kt_end - 1 - kt;
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const int pd = (D + d) <= lim ? D + d : lim;
+            const uint4 nxt = exl3::lane_words(
+                tile0 + static_cast<std::size_t>(pd) * tile_stride, wi);
+            __half2 f[4];
+            exl3::lane_frags_from4<bits>(c[d], o0, f);
+            dot(kt + d, f);
+            c[d] = nxt;
+        }
+    }
+    for (; kt < kt_end; ++kt) {
+        const uint4 v =
+            exl3::lane_words(tile0 + static_cast<std::size_t>(kt - kt_begin) * tile_stride, wi);
+        __half2 f[4];
+        exl3::lane_frags_from4<bits>(v, o0, f);
+        dot(kt, f);
+    }
+
+    acc0 += dpp_xor1(acc0);
+    acc0 += dpp_xor2(acc0);
+    acc1 += dpp_xor1(acc1);
+    acc1 += dpp_xor2(acc1);
+    if (a != 0) return;
+
+    const int col = ntile * 16 + g;
+    part_slice[col]     = acc0;
+    part_slice[col + 8] = acc1;
 }
 
 // ----------------------------------------------------------------------------- output transform
@@ -714,9 +1071,23 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
         const char* v = std::getenv("QWR_EXL3_T1_PREFETCH");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    const int ctas = static_cast<int>(grid.x) * static_cast<int>(grid.y);
+    const bool deep = deep_prefetch_enabled() && ctas <= kGemvDeepMaxCtas;
     switch (tokens) {
     case 1:
-        if (t1_prefetch) {
+        if (pair_decode_enabled() && deep) {
+            ++g_gemv_pair_launches;
+            gemv_pair_kernel<bits, 4><<<grid, kGemvWarps * 32, 0, stream>>>(
+                xr, w.trellis, part, w.k, w.n, per);
+        } else if (pair_decode_enabled()) {
+            ++g_gemv_pair_launches;
+            gemv_pair_kernel<bits, 3><<<grid, kGemvWarps * 32, 0, stream>>>(
+                xr, w.trellis, part, w.k, w.n, per);
+        } else if (deep) {
+            ++g_gemv_deep_launches;
+            gemv_deep_kernel<bits><<<grid, kGemvWarps * 32, 0, stream>>>(
+                xr, w.trellis, part, w.k, w.n, per);
+        } else if (t1_prefetch) {
             gemv_kernel<bits, 1, true><<<grid, kGemvWarps * 32, 0, stream>>>(
                 xr, w.trellis, part, w.k, w.n, tokens, per);
         } else {
@@ -1092,6 +1463,328 @@ void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("exl3_dense_out_had: launch failed");
     }
+}
+
+std::uint64_t exl3_gemv_pair_launch_count() noexcept {
+    return g_gemv_pair_launches;
+}
+
+std::uint64_t exl3_gemv_deep_launch_count() noexcept {
+    return g_gemv_deep_launches;
+}
+
+namespace {
+
+// Host-only proof of the field math below: every (bits, lane) state pair must equal the legacy
+// lane_states funnel over the same four cyclically wrapped tile words. Pure integer C++, so it
+// runs without a GPU (test_exl3 --host-field-only) and pins the exact extraction order.
+int gemv_pair_field_check_host() {
+    std::uint32_t seed = 0x9e3779b9u;
+    auto next = [&seed] {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    auto alignbit = [](std::uint32_t hi, std::uint32_t lo, int s) -> std::uint32_t {
+        return s == 0 ? lo : ((hi << (32 - s)) | (lo >> s));
+    };
+    auto extract = [&alignbit](std::uint32_t f0, std::uint32_t f1, std::uint32_t f2,
+                               int off) -> std::uint32_t {
+        if (off + 16 <= 32) return (f0 >> off) & 0xffffu;
+        if (off < 32) return alignbit(f1, f0, off) & 0xffffu;
+        if (off + 16 <= 64) return (f1 >> (off - 32)) & 0xffffu;
+        if (off < 64) return alignbit(f2, f1, off - 32) & 0xffffu;
+        return (f2 >> (off - 64)) & 0xffffu;
+    };
+
+    int mismatches = 0;
+    for (int bits = 1; bits <= 8; ++bits) {
+        const int words      = 8 * bits;
+        const int field_bits = 7 * bits + 16;
+        for (int trial = 0; trial < 64; ++trial) {
+            std::uint32_t tile[64];
+            for (int w = 0; w < words; ++w) tile[w] = next();
+            for (int lane = 0; lane < 32; ++lane) {
+                const int at = lane * 8 * bits + bits - 16;
+                const int i0 = at >> 5;  // floor; may be -1 (window wraps into the last word)
+                const int o0 = at & 31;
+                std::uint32_t w[4];
+                for (int q = 0; q < 4; ++q) {
+                    int idx = (i0 + q) % words;
+                    if (idx < 0) idx += words;
+                    w[q] = tile[idx];
+                }
+                // Legacy lane_states (exl3_mcg.cuh): the reference.
+                std::uint64_t p01 = (std::uint64_t(w[0]) << 32) | w[1];
+                std::uint64_t p12 = (std::uint64_t(w[1]) << 32) | w[2];
+                std::uint64_t p23 = (std::uint64_t(w[2]) << 32) | w[3];
+                std::uint32_t ref[8];
+                for (int j = 0; j < 8; ++j) {
+                    const int q = o0 + j * bits;
+                    const int base = q >> 5;
+                    const int o = q & 31;
+                    const std::uint64_t z = base == 0 ? p01 : (base == 1 ? p12 : p23);
+                    ref[j] = static_cast<std::uint32_t>(z >> (48 - o)) & 0xffffu;
+                }
+
+                std::uint32_t got[8];
+                if (bits <= 4) {
+                    const int a  = at >> 5;
+                    const int sh = 64 - (at & 31) - field_bits;
+                    const int r0 = a < 0 ? a + words : a;
+                    const int r1 = (a + 1 >= words) ? a + 1 - words : a + 1;
+                    const std::uint64_t pair = (std::uint64_t(tile[r0]) << 32) | tile[r1];
+                    const std::uint32_t lo = static_cast<std::uint32_t>(pair >> sh);
+                    const std::uint32_t hi = field_bits > 32 ? (tile[r0] >> sh) : 0u;
+                    for (int j = 0; j < 8; ++j) got[j] = extract(lo, hi, 0u, (7 - j) * bits);
+                } else {
+                    const int r0 = at >> 5;
+                    const int o0b = at & 31;
+                    int p = r0 & ~1;
+                    if (p < 0) p += words;
+                    int q = p + 2;
+                    if (q >= words) q -= words;
+                    const bool odd = (r0 & 1) != 0;
+                    const std::uint32_t a0 = tile[p], a1 = tile[(p + 1) % words];
+                    const std::uint32_t b0 = tile[q], b1 = tile[(q + 1) % words];
+                    std::uint32_t w0, w1, w2;
+                    if (odd) {
+                        w0 = a1;
+                        w1 = b0;
+                        w2 = b1;
+                    } else {
+                        w0 = a0;
+                        w1 = a1;
+                        w2 = b0;
+                    }
+                    const int qsh = 80 - o0b - 7 * bits;
+                    std::uint32_t f0, f1, f2;
+                    if (qsh == 0) {
+                        f0 = w2;
+                        f1 = w1;
+                        f2 = w0;
+                    } else if (qsh < 32) {
+                        f0 = alignbit(w1, w2, qsh);
+                        f1 = alignbit(w0, w1, qsh);
+                        f2 = w0 >> qsh;
+                    } else {
+                        const int d = qsh - 32;
+                        f0 = alignbit(w0, w1, d);
+                        f1 = w0 >> d;
+                        f2 = 0;
+                    }
+                    for (int j = 0; j < 8; ++j) got[7 - j] = extract(f0, f1, f2, j * bits);
+                }
+                for (int j = 0; j < 8; ++j) mismatches += got[j] != ref[j];
+            }
+        }
+    }
+    return mismatches;
+}
+
+int gemv_pair_selftest_impl() {
+    int failures = 0;
+    std::printf("[5] T=1 GEMV variants (QWR_EXL3_GEMV_PAIR / QWR_EXL3_T1_DEEP)\n");
+    const int host_bad = gemv_pair_field_check_host();
+    std::printf("    host field math: bits 1..8 x 32 lanes x 64 tiles, %d mismatches\n", host_bad);
+    failures += host_bad;
+
+    // Small grid (8 CTAs): the pair kernel (depth 2 and 4) and the legacy depth-4 kernel are all
+    // exercised. The T=2 run proves the flags leave every other token count on the legacy kernel.
+    const int k = 512, n = 256;
+    const std::size_t out_max = 2u * static_cast<std::size_t>(n) * sizeof(float);
+    for (int bits : {2, 3, 4, 6, 8}) {
+        std::mt19937 rng(static_cast<unsigned>(0x7100 + bits));
+        const std::size_t tiles =
+            static_cast<std::size_t>(k / 16) * static_cast<std::size_t>(n / 16);
+        std::vector<std::uint16_t> tr(tiles * static_cast<std::size_t>(16 * bits));
+        for (auto& v : tr) v = static_cast<std::uint16_t>(rng());
+        std::vector<std::uint16_t> suh(static_cast<std::size_t>(k));
+        std::vector<std::uint16_t> svh(static_cast<std::size_t>(n));
+        for (auto& v : suh) v = (rng() & 1u) != 0 ? 0x3c00u : 0xbc00u;
+        for (auto& v : svh) v = (rng() & 1u) != 0 ? 0x3c00u : 0xbc00u;
+        std::vector<Bf16> x(static_cast<std::size_t>(k));
+        for (auto& v : x) v = float_to_bf16(0.5f + static_cast<float>(rng() % 1000u) / 1000.0f);
+
+        void *dtr = nullptr, *dsuh = nullptr, *dsvh = nullptr, *dx = nullptr, *dout = nullptr,
+             *dws = nullptr;
+        bool ok = hipMalloc(&dtr, tr.size() * 2) == hipSuccess &&
+                  hipMalloc(&dsuh, suh.size() * 2) == hipSuccess &&
+                  hipMalloc(&dsvh, svh.size() * 2) == hipSuccess &&
+                  hipMalloc(&dx, x.size() * 2) == hipSuccess;
+        if (ok) {
+            ok = hipMemcpy(dtr, tr.data(), tr.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+                 hipMemcpy(dsuh, suh.data(), suh.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+                 hipMemcpy(dsvh, svh.data(), svh.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+                 hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice) == hipSuccess;
+        }
+        const Exl3Weight w{static_cast<const std::uint16_t*>(dtr),
+                           reinterpret_cast<const __half*>(dsuh),
+                           reinterpret_cast<const __half*>(dsvh), bits, n, k};
+        const std::size_t ws2 = exl3_linear_workspace_bytes(w, 2);
+        ok = ok && hipMalloc(&dout, out_max) == hipSuccess && hipMalloc(&dws, ws2) == hipSuccess;
+        if (!ok) {
+            std::printf("    bits=%d FAIL: device allocation/copy\n", bits);
+            ++failures;
+            if (dtr) (void)hipFree(dtr);
+            if (dsuh) (void)hipFree(dsuh);
+            if (dsvh) (void)hipFree(dsvh);
+            if (dx) (void)hipFree(dx);
+            if (dout) (void)hipFree(dout);
+            if (dws) (void)hipFree(dws);
+            continue;
+        }
+
+        auto run = [&](int tokens, bool pair, bool deep, std::vector<float>& out) -> bool {
+            try {
+                g_gemv_pair_force = pair;
+                g_gemv_deep_force = deep;
+                const std::uint64_t pair_before = exl3_gemv_pair_launch_count();
+                const std::uint64_t deep_before = exl3_gemv_deep_launch_count();
+                exl3_linear(x.data(), tokens, w, linear_store_f32(static_cast<float*>(dout)), dws,
+                            ws2, nullptr);
+                const bool took_pair = exl3_gemv_pair_launch_count() > pair_before;
+                const bool took_deep = exl3_gemv_deep_launch_count() > deep_before;
+                g_gemv_pair_force = false;
+                g_gemv_deep_force = false;
+                if (tokens == 1) {
+                    const bool want_pair = pair;
+                    const bool want_deep = deep && !pair;  // pair+deep is the pair kernel at D=4
+                    if (took_pair != want_pair || took_deep != want_deep) {
+                        std::printf("    bits=%d dispatch: pair=%d deep=%d wanted pair=%d deep=%d\n",
+                                    bits, took_pair ? 1 : 0, took_deep ? 1 : 0,
+                                    want_pair ? 1 : 0, want_deep ? 1 : 0);
+                        return false;
+                    }
+                } else if (took_pair || took_deep) {
+                    std::printf("    bits=%d T=%d: variant launched on a non-T=1 path\n", bits,
+                                tokens);
+                    return false;
+                }
+                if (hipDeviceSynchronize() != hipSuccess ||
+                    hipMemcpy(out.data(), dout, out.size() * sizeof(float), hipMemcpyDeviceToHost) !=
+                        hipSuccess) {
+                    return false;
+                }
+                return true;
+            } catch (const std::exception& e) {
+                std::printf("    bits=%d T=%d FAIL: %s\n", bits, tokens, e.what());
+                g_gemv_pair_force = false;
+                g_gemv_deep_force = false;
+                return false;
+            }
+        };
+
+        std::vector<float> legacy1(static_cast<std::size_t>(n));
+        const bool r0 = run(1, false, false, legacy1);
+        const struct {
+            bool pair, deep;
+            const char* name;
+        } modes[] = {{true, false, "pair"}, {false, true, "deep"}, {true, true, "pair+deep"}};
+        bool eq_all = r0;
+        for (const auto& m : modes) {
+            std::vector<float> got(static_cast<std::size_t>(n));
+            const bool r = run(1, m.pair, m.deep, got);
+            const bool eq = r && std::memcmp(got.data(), legacy1.data(), got.size() * 4) == 0;
+            std::printf("    bits=%d T=1 %-9s launch=%d bit_identical=%s\n", bits, m.name,
+                        r ? 1 : 0, eq ? "yes" : "NO");
+            eq_all = eq_all && eq;
+        }
+        std::vector<float> legacy2(2u * static_cast<std::size_t>(n));
+        std::vector<float> variant2(legacy2.size());
+        const bool r2 = run(2, false, false, legacy2) && run(2, true, true, variant2);
+        const bool eq2 = r2 && std::memcmp(variant2.data(), legacy2.data(), variant2.size() * 4) == 0;
+        std::printf("    bits=%d T=2 flags-off-identical=%s\n", bits, eq2 ? "yes" : "NO");
+        failures += (!eq_all) + (!eq2);
+
+        g_gemv_pair_force = false;
+        g_gemv_deep_force = false;
+        (void)hipFree(dtr);
+        (void)hipFree(dsuh);
+        (void)hipFree(dsvh);
+        (void)hipFree(dx);
+        (void)hipFree(dout);
+        (void)hipFree(dws);
+    }
+
+    // Large grid (2048x2048 / b6 = 256 CTAs): the deep flag must NOT select the deep kernel.
+    {
+        const int k = 2048, n = 2048, bits = 6;
+        std::mt19937 rng(0x7206);
+        const std::size_t tiles =
+            static_cast<std::size_t>(k / 16) * static_cast<std::size_t>(n / 16);
+        std::vector<std::uint16_t> tr(tiles * static_cast<std::size_t>(16 * bits));
+        for (auto& v : tr) v = static_cast<std::uint16_t>(rng());
+        std::vector<std::uint16_t> suh(static_cast<std::size_t>(k), 0x3c00u);
+        std::vector<std::uint16_t> svh(static_cast<std::size_t>(n), 0x3c00u);
+        std::vector<Bf16> x(static_cast<std::size_t>(k));
+        for (auto& v : x) v = float_to_bf16(0.5f + static_cast<float>(rng() % 1000u) / 1000.0f);
+        void *dtr = nullptr, *dsuh = nullptr, *dsvh = nullptr, *dx = nullptr, *dout = nullptr,
+             *dws = nullptr;
+        bool ok = hipMalloc(&dtr, tr.size() * 2) == hipSuccess &&
+                  hipMalloc(&dsuh, suh.size() * 2) == hipSuccess &&
+                  hipMalloc(&dsvh, svh.size() * 2) == hipSuccess &&
+                  hipMalloc(&dx, x.size() * 2) == hipSuccess;
+        if (ok) {
+            ok = hipMemcpy(dtr, tr.data(), tr.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+                 hipMemcpy(dsuh, suh.data(), suh.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+                 hipMemcpy(dsvh, svh.data(), svh.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+                 hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice) == hipSuccess;
+        }
+        const Exl3Weight w{static_cast<const std::uint16_t*>(dtr),
+                           reinterpret_cast<const __half*>(dsuh),
+                           reinterpret_cast<const __half*>(dsvh), bits, n, k};
+        const std::size_t ws = exl3_linear_workspace_bytes(w, 1);
+        ok = ok && hipMalloc(&dout, static_cast<std::size_t>(n) * 4) == hipSuccess &&
+             hipMalloc(&dws, ws) == hipSuccess;
+        if (ok) {
+            std::vector<float> a(static_cast<std::size_t>(n)), b(a.size());
+            auto run1 = [&](bool deep, std::vector<float>& out) {
+                g_gemv_pair_force = false;
+                g_gemv_deep_force = deep;
+                const std::uint64_t before = exl3_gemv_deep_launch_count();
+                exl3_linear(x.data(), 1, w, linear_store_f32(static_cast<float*>(dout)), dws, ws,
+                            nullptr);
+                const bool took = exl3_gemv_deep_launch_count() > before;
+                g_gemv_deep_force = false;
+                if (hipDeviceSynchronize() != hipSuccess) return false;
+                if (hipMemcpy(out.data(), dout, out.size() * 4, hipMemcpyDeviceToHost) !=
+                    hipSuccess)
+                    return false;
+                return !took;
+            };
+            const bool gate = run1(false, a) && run1(true, b);
+            const bool eq = gate && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+            std::printf("    bits=6 large-grid (256 CTAs) deep-gated=%s\n", eq ? "yes" : "NO");
+            failures += !eq;
+        } else {
+            std::printf("    bits=6 large-grid FAIL: device allocation/copy\n");
+            ++failures;
+        }
+        g_gemv_deep_force = false;
+        if (dtr) (void)hipFree(dtr);
+        if (dsuh) (void)hipFree(dsuh);
+        if (dsvh) (void)hipFree(dsvh);
+        if (dx) (void)hipFree(dx);
+        if (dout) (void)hipFree(dout);
+        if (dws) (void)hipFree(dws);
+    }
+
+    g_gemv_pair_force = false;
+    g_gemv_deep_force = false;
+    std::printf("    %s (%d failure(s))\n", failures == 0 ? "PASS" : "FAIL", failures);
+    return failures;
+}
+
+}  // namespace
+
+int exl3_gemv_pair_selftest() { return gemv_pair_selftest_impl(); }
+
+int exl3_gemv_pair_field_selftest_host() {
+    const int bad = gemv_pair_field_check_host();
+    std::printf("gemv pair field math: bits 1..8 x 32 lanes x 64 tiles, %d mismatches\n", bad);
+    return bad == 0 ? 0 : 1;
 }
 
 }  // namespace qwr::kernels

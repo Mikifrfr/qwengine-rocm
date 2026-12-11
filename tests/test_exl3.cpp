@@ -607,6 +607,14 @@ void test_gr_shapes() {
     }
 }
 
+// ---------------------------------------------- 3c. T=1 pair-decode GEMV (QWR_GEMV_DWORD)
+// The pair kernel is a layout-preserving T=1 rewrite, so it must be bit-identical to the legacy
+// gemv_kernel and must not affect T=2. The selftest covers the host field math (bits 1..8, no GPU
+// needed: test_exl3 --host-field-only) and the full exl3_linear output for bits 2/3/4/6/8.
+void test_gemv_pair() {
+    CHECK(exl3_gemv_pair_selftest() == 0);
+}
+
 // ------------------------------------------------------------------------------------------ 4. MoE
 struct CpuExpert {
     CpuMatrix gate, up, down;
@@ -1300,7 +1308,10 @@ void test_moe_repack() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--host-field-only") == 0) {
+        return exl3_gemv_pair_field_selftest_host();
+    }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) {
         std::printf("FAIL: no HIP device\n");
@@ -1315,6 +1326,7 @@ int main() {
         test_had128();
         test_linear();
         test_gr_shapes();
+        test_gemv_pair();
         test_moe();
         test_moe_repack();
     } catch (const std::exception& e) {
