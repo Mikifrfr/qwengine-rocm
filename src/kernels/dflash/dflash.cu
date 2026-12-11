@@ -1185,6 +1185,17 @@ __device__ __forceinline__ unsigned long long warp_merge_top16(unsigned long lon
     const unsigned long long v       = (lane < 16) ? top16 : from_lo;
     return warp_sort32_desc(v, lane);
 }
+// Merge a 32-lane descending vector with another 32-lane candidate vector, keeping the 32 largest
+// keys one per lane, descending. Sorting the candidate vector and pairing lane i with element
+// 31-i is the pairwise-max step of a 64-element bitonic merge, so the result is the exact top-32 of
+// the union. Keys are unique (the low 32 bits carry the token id), so ties are impossible.
+__device__ __forceinline__ unsigned long long warp_merge_top32(unsigned long long top32,
+                                                               unsigned long long in32, int lane) {
+    const unsigned long long sorted = warp_sort32_desc(in32, lane);
+    const unsigned long long mirror = __shfl(sorted, 31 - lane);
+    const unsigned long long m      = (top32 > mirror) ? top32 : mirror;
+    return warp_sort32_desc(m, lane);
+}
 
 __global__ __launch_bounds__(256) void topk16_stage1_kernel(const float* __restrict__ logits,
                                                             std::int32_t vocab,
@@ -1296,6 +1307,41 @@ __global__ __launch_bounds__(256) void topk16_stage2_kernel(
     }
 }
 
+// 8a-32. Widen the merged candidate list to top-32 over the same per-tile top-16 blocks. The first
+// 16 entries are bit-identical to topk16_stage2_kernel's output (a global top-16 element is always
+// in its tile's top-16), which is what keeps a greedy walk unchanged. The supplement path is not
+// supported: it is capped at 16 candidates and only the legacy extraction uses it.
+__global__ __launch_bounds__(256) void topk32_stage2_kernel(
+    const unsigned long long* __restrict__ tile_ws, std::int32_t num_tiles,
+    const std::int32_t* __restrict__ id_map, float* __restrict__ out_vals,
+    std::int32_t* __restrict__ out_ids) {
+    const int row  = int(blockIdx.x);
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const unsigned long long* row_tiles =
+        tile_ws + std::int64_t(row) * num_tiles * kDflashSelectorTopK;
+    unsigned long long top32 = 0ull;
+    for (int t = warp; t < num_tiles; t += 8) {
+        const unsigned long long cand =
+            (lane < kDflashSelectorTopK) ? row_tiles[t * kDflashSelectorTopK + lane] : 0ull;
+        top32 = warp_merge_top32(top32, cand, lane);
+    }
+    __shared__ unsigned long long smem[8][kDflashDraftSupportMax];
+    smem[warp][lane] = top32;
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long merged = smem[0][lane];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) merged = warp_merge_top32(merged, smem[w][lane], lane);
+        if (id_map) {
+            merged = df_order_key(df_key_score(merged), id_map[df_key_id(merged)]);
+            merged = warp_sort32_desc(merged, lane);
+        }
+        out_vals[row * kDflashDraftSupportMax + lane] = df_key_score(merged);
+        out_ids[row * kDflashDraftSupportMax + lane]  = df_key_id(merged);
+    }
+}
+
 // 8b. supplement row scorer over a target lm_head matrix.
 __global__ __launch_bounds__(128) void supplement_kernel(const hip_bfloat16* __restrict__ x,
                                                          int rows, DFMat lm,
@@ -1334,20 +1380,22 @@ __device__ __forceinline__ float df_uniform(std::uint64_t seed, std::int32_t pos
     return float((v >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
 }
 
+template <bool Wide>
 __global__ __launch_bounds__(256) void select_candidates_kernel(
     const float* __restrict__ topk_vals, const std::int32_t* __restrict__ topk_ids,
     const float* __restrict__ g_proj, DFMat pred_cb, DFMat succ_cb,
     const std::int32_t* __restrict__ anchor_dev, const std::int32_t* __restrict__ frontier_dev,
     const std::uint32_t* __restrict__ seq_dev, const SamplingConfig* __restrict__ cfg_ptr,
     std::int32_t slots, std::int32_t* __restrict__ drafts,
-    DraftDistribution* __restrict__ dists) {
+    DraftDistribution* __restrict__ dists, std::int32_t support, std::int32_t nsel_max,
+    DFlashDraftProposal* __restrict__ props) {
     const int r     = int(threadIdx.x);
     const int lane  = r & 31;
     const int warp  = r >> 5;
     __shared__ float red[8];
-    __shared__ float scores[kDflashSelectorTopK];
+    __shared__ float scores[kDflashDraftSupportMax];
     __shared__ std::int32_t s_pred;
-    __shared__ std::int32_t s_cids[kDflashSelectorTopK];
+    __shared__ std::int32_t s_cids[kDflashDraftSupportMax];
     const SamplingConfig cfg = *cfg_ptr;
     const bool greedy        = !(cfg.temperature > 0.0f);
     const std::int32_t frontier = *frontier_dev;
@@ -1357,10 +1405,15 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
 
     const int block_of = r >> 5;
     const int elem     = r & 31;
+    // `support` is the input stride (16 or 32). The number of candidates actually scored is the
+    // legacy 16 for the greedy walk (so the draft stream is unchanged) and `nsel_max` for a sampled
+    // walk (which the host caps to 16 when QWR_DFLASH_DRAFT_TOPK is off).
+    const int stride = Wide ? support : kDflashSelectorTopK;
+    const int nsel   = Wide ? (greedy ? kDflashSelectorTopK : nsel_max) : kDflashSelectorTopK;
 
     for (int i = 0; i < slots; ++i) {
         const std::int32_t pred = s_pred;
-        if (r < kDflashSelectorTopK) s_cids[r] = topk_ids[i * kDflashSelectorTopK + r];
+        if (r < stride) s_cids[r] = topk_ids[i * stride + r];
         __syncthreads();
 
         // p_g[r] = pred_cb[pred][r] * g_proj[i][r]
@@ -1372,7 +1425,7 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
             const auto* q = reinterpret_cast<const std::int8_t*>(p + 2);
             pg = d * float(q[elem]) * g_proj[i * kDflashSelectorRank + r];
         }
-        for (int c = 0; c < kDflashSelectorTopK; ++c) {
+        for (int c = 0; c < nsel; ++c) {
             const std::int32_t cid = s_cids[c];
             const std::uint8_t* srow = succ_cb.data + std::int64_t(cid) * succ_cb.row_bytes;
             const std::uint8_t* p = srow + std::size_t(block_of) * 34;
@@ -1385,7 +1438,7 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
             if (r == 0) {
                 float dot = 0.0f;
                 for (int w = 0; w < 8; ++w) dot += red[w];
-                scores[c] = topk_vals[i * kDflashSelectorTopK + c] + dot;
+                scores[c] = topk_vals[i * stride + c] + dot;
             }
             __syncthreads();
         }
@@ -1394,23 +1447,23 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
             int best = 0;
             if (greedy) {
                 float bs = scores[0];
-                for (int c = 1; c < kDflashSelectorTopK; ++c) {
+                for (int c = 1; c < nsel; ++c) {
                     if (scores[c] > bs) { bs = scores[c]; best = c; }
                 }
-                if (dists) dists[i].n = 0;
+                if (!Wide && dists) dists[i].n = 0;
             } else {
                 float mx = scores[0];
-                for (int c = 1; c < kDflashSelectorTopK; ++c) mx = fmaxf(mx, scores[c]);
+                for (int c = 1; c < nsel; ++c) mx = fmaxf(mx, scores[c]);
                 const float inv_t = 1.0f / cfg.temperature;
-                float probs[kDflashSelectorTopK];
+                float probs[Wide ? kDflashDraftSupportMax : kDflashSelectorTopK];
                 float z = 0.0f;
-                for (int c = 0; c < kDflashSelectorTopK; ++c) {
+                for (int c = 0; c < nsel; ++c) {
                     probs[c] = __expf((scores[c] - mx) * inv_t);
                     z += probs[c];
                 }
                 const float iz = 1.0f / z;
-                for (int c = 0; c < kDflashSelectorTopK; ++c) probs[c] *= iz;
-                if (dists) {
+                for (int c = 0; c < nsel; ++c) probs[c] *= iz;
+                if (!Wide && dists) {
                     dists[i].n = kDflashSelectorTopK;
                     for (int c = 0; c < kDflashSelectorTopK; ++c) {
                         dists[i].ids[c] = s_cids[c];
@@ -1419,15 +1472,39 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
                 }
                 const float u = df_uniform(cfg.seed, frontier + 1 + i, kSamplePurposeDraft, seq);
                 float cdf = 0.0f;
-                best      = kDflashSelectorTopK - 1;
-                for (int c = 0; c < kDflashSelectorTopK; ++c) {
+                best      = nsel - 1;
+                for (int c = 0; c < nsel; ++c) {
                     cdf += probs[c];
                     if (u < cdf) { best = c; break; }
+                }
+                if (Wide && props) {
+                    // Export exactly the q the draw used, sorted by descending probability.
+                    int order[kDflashDraftSupportMax];
+                    for (int c = 0; c < nsel; ++c) order[c] = c;
+                    for (int a = 1; a < nsel; ++a) {
+                        const int key = order[a];
+                        int b         = a - 1;
+                        while (b >= 0 && probs[order[b]] < probs[key]) {
+                            order[b + 1] = order[b];
+                            --b;
+                        }
+                        order[b + 1] = key;
+                    }
+                    props[i].n = nsel;
+                    for (int c = 0; c < nsel; ++c) {
+                        props[i].ids[c]   = s_cids[order[c]];
+                        props[i].probs[c] = probs[order[c]];
+                    }
                 }
             }
             const std::int32_t chosen = s_cids[best];
             drafts[i] = chosen;
             s_pred    = chosen;
+            if (Wide && props && greedy) {
+                props[i].n        = 1;
+                props[i].ids[0]   = chosen;
+                props[i].probs[0] = 1.0f;
+            }
         }
         __syncthreads();
     }
@@ -1783,6 +1860,34 @@ void dflash_topk16_merge(const unsigned long long* tile_ws, std::int32_t rows,
         tile_ws, num_tiles, nullptr, nullptr, nullptr, nullptr, out_vals, out_ids);
     QWR_HIP_CHECK(hipGetLastError());
 }
+void dflash_topk32_merge(const unsigned long long* tile_ws, std::int32_t rows,
+                         std::int32_t num_tiles, float* out_vals, std::int32_t* out_ids,
+                         hipStream_t stream) {
+    if (rows <= 0 || num_tiles <= 0) return;
+    if (num_tiles < 2) throw std::invalid_argument("dflash_topk32_merge: num_tiles must be >= 2");
+    topk32_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(tile_ws, num_tiles, nullptr, out_vals,
+                                                             out_ids);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+void dflash_topk32(const float* logits, std::int32_t rows, std::int32_t vocab,
+                   const std::int32_t* id_map, unsigned long long* tile_ws, float* out_vals,
+                   std::int32_t* out_ids, std::int32_t support, hipStream_t stream) {
+    if (rows <= 0 || vocab <= 0) return;
+    if (support != kDflashSelectorTopK && support != kDflashDraftSupportMax) {
+        throw std::invalid_argument("dflash_topk32: support must be 16 or 32");
+    }
+    topk16_stage1_kernel<<<dim3(kDflashTopkTiles, unsigned(rows)), 256, 0, stream>>>(logits, vocab,
+                                                                                    tile_ws);
+    QWR_HIP_CHECK(hipGetLastError());
+    if (support == kDflashDraftSupportMax) {
+        topk32_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(tile_ws, kDflashTopkTiles, id_map,
+                                                                 out_vals, out_ids);
+    } else {
+        topk16_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(
+            tile_ws, kDflashTopkTiles, id_map, nullptr, nullptr, nullptr, out_vals, out_ids);
+    }
+    QWR_HIP_CHECK(hipGetLastError());
+}
 void dflash_score_supplement(const hip_bfloat16* x, std::int32_t rows, const DFMat& lm_head,
                              const std::int32_t* supp_ids, const std::int32_t* supp_count_dev,
                              float* supp_logits, hipStream_t stream) {
@@ -1791,15 +1896,45 @@ void dflash_score_supplement(const hip_bfloat16* x, std::int32_t rows, const DFM
         x, rows, lm_head, supp_ids, supp_count_dev, supp_logits);
     QWR_HIP_CHECK(hipGetLastError());
 }
+std::int32_t dflash_draft_topk_support() {
+    const char* env = std::getenv("QWR_DFLASH_DRAFT_TOPK");
+    return (env != nullptr && std::atoi(env) != 0) ? kDflashDraftSupportMax
+                                                  : kDflashDraftSupportLegacy;
+}
+
 void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_ids,
                               const float* g_proj, const DFMat& pred_cb, const DFMat& succ_cb,
                               const std::int32_t* anchor_dev, const std::int32_t* frontier_dev,
                               const std::uint32_t* seq_dev, const SamplingConfig* config,
                               std::int32_t slots, std::int32_t* drafts_out,
                               DraftDistribution* dists_out, hipStream_t stream) {
-    select_candidates_kernel<<<1, 256, 0, stream>>>(topk_vals, topk_ids, g_proj, pred_cb,
-                                                    succ_cb, anchor_dev, frontier_dev, seq_dev,
-                                                    config, slots, drafts_out, dists_out);
+    select_candidates_kernel<false><<<1, 256, 0, stream>>>(
+        topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
+        slots, drafts_out, dists_out, kDflashSelectorTopK, kDflashSelectorTopK, nullptr);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void dflash_select_candidates_topk(const float* topk_vals, const std::int32_t* topk_ids,
+                                   std::int32_t support, const float* g_proj,
+                                   const DFMat& pred_cb, const DFMat& succ_cb,
+                                   const std::int32_t* anchor_dev,
+                                   const std::int32_t* frontier_dev,
+                                   const std::uint32_t* seq_dev, const SamplingConfig* config,
+                                   std::int32_t slots, std::int32_t* drafts_out,
+                                   DFlashDraftProposal* proposals_out, hipStream_t stream) {
+    if (support != kDflashSelectorTopK && support != kDflashDraftSupportMax) {
+        throw std::invalid_argument("dflash_select_candidates_topk: support must be 16 or 32");
+    }
+    // The gate only decides how many candidates a *sampled* walk may score. The greedy walk is
+    // pinned to the native top-16 prefix of the (sorted) candidate list and therefore reproduces
+    // dflash_select_candidates() bit-for-bit even when a 32-wide list is supplied.
+    const std::int32_t nsel_max =
+        (support == kDflashDraftSupportMax && dflash_draft_topk_support() == kDflashDraftSupportMax)
+            ? kDflashDraftSupportMax
+            : kDflashSelectorTopK;
+    select_candidates_kernel<true><<<1, 256, 0, stream>>>(
+        topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
+        slots, drafts_out, nullptr, support, nsel_max, proposals_out);
     QWR_HIP_CHECK(hipGetLastError());
 }
 
