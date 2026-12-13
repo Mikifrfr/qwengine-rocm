@@ -208,7 +208,7 @@ static __global__ void __launch_bounds__(kConvThreads)
                     const float* __restrict__ conv_weight,
                     const hip_bfloat16* __restrict__ conv_state,
                     const hip_bfloat16* __restrict__ c_record, const float* __restrict__ gate_sig,
-                    std::int32_t T) {
+                    std::int32_t T, bool tree4) {
     pdl_wait();
     pdl_trigger();
     V        = pdl_coherent(V);
@@ -230,7 +230,11 @@ static __global__ void __launch_bounds__(kConvThreads)
     float taps[kConvTaps][8];
 #pragma unroll
     for (int j = 0; j < kConvTaps; ++j) {
-        const int p              = t - kConvState + j * kConvDilation;
+        // QWR_MTP_TREE4: slot 3 (d0_b) sits at position p0+1 (logical t = 1) with its own current
+        // tap c_record[3] at j == kConvTaps - 1; its dilated history taps read conv_state[1, 4, 7].
+        const int p = (j == kConvTaps - 1)
+                          ? t
+                          : ((tree4 && t == 3 ? 1 : t) - kConvState + j * kConvDilation);
         const hip_bfloat16* src  = p >= 0
                                        ? c_record + static_cast<std::int64_t>(p) * kStreamHidden
                                        : conv_state + (kConvState + p) * kStreamHidden;
@@ -306,7 +310,7 @@ std::size_t ple_mix_workspace_bytes(std::int32_t T) {
 
 void ple_mix(float* X, const hip_bfloat16* K, const hip_bfloat16* V, const PleMixWeights& w,
              hip_bfloat16* conv_state, hip_bfloat16* c_record, std::int32_t T, bool commit_state,
-             void* workspace, std::size_t workspace_bytes, hipStream_t stream) {
+             void* workspace, std::size_t workspace_bytes, hipStream_t stream, bool tree4) {
     constexpr const char* kOp = "ple_mix";
     if (T == 0) return;
     require(T > 0 && T <= 65535, kOp, "T must be in [1, 65535]");
@@ -327,7 +331,7 @@ void ple_mix(float* X, const hip_bfloat16* K, const hip_bfloat16* V, const PleMi
     const std::int64_t items = static_cast<std::int64_t>(T) * kChunksPerToken;
     ple_conv_kernel<<<static_cast<unsigned>((items + kConvThreads - 1) / kConvThreads),
                       kConvThreads, 0, stream>>>(X, V, w.conv_weight, conv_state, c_record,
-                                                 gate_sig, T);
+                                                 gate_sig, T, tree4);
     QWR_HIP_CHECK(hipGetLastError());
     if (commit_state) {
         ple_fold_kernel<false><<<(kChunksPerToken + kFoldThreads - 1) / kFoldThreads, kFoldThreads,

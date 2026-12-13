@@ -50,7 +50,7 @@ struct PleMixWeights {
 //     (conv_state || c[0:T]).
 void ple_mix(float* X, const hip_bfloat16* K, const hip_bfloat16* V, const PleMixWeights& w,
              hip_bfloat16* conv_state, hip_bfloat16* c_record, std::int32_t T, bool commit_state,
-             void* workspace, std::size_t workspace_bytes, hipStream_t stream);
+             void* workspace, std::size_t workspace_bytes, hipStream_t stream, bool tree4 = false);
 
 // conv_state = last 9 of (conv_state || c_record[0:n]) with n = clamp(*n_commit, 0, max_commit)
 // read from device memory (accepted drafts + 1). c_record is BF16 [>= max_commit][8192].

@@ -162,10 +162,19 @@ void gdn_recurrent_record(const hip_bfloat16* conv_out, const float* g, const fl
 // never materialised. Writes the same conv / key / value / gate record planes (and core) with the
 // same values as the three-launch path, so gdn_fold is unchanged. `ab` is the raw ssm_beta_alpha
 // projection [T][64]; `tokens` is 2..16.
+//
+// `tree4` (ORDER II FUTURA, default OFF; requires tokens == 4) records the native MTP 2-branch tree
+// [slot0 = root, slot1 = d0_a, slot2 = d1_a, slot3 = d0_b] instead of a linear chain: column 0
+// advances the state, columns 1 and 2 continue from the state after column 0 (chain a), and column
+// 3 is re-started from the saved state after column 0, so it never sees column 1 or 2. The saved
+// tile lives in registers (16 floats per lane), so the whole tree still costs one launch and reads
+// the state once. All four columns are recorded exactly like a chain round (the planes are inputs
+// only), only `core` differs for column 3: it is the branch-b output.
 void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float* ab,
                       const float* ssm_a, const float* dt_bias, const GdnStatePool& pool,
                       std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
-                      std::int32_t tokens, hip_bfloat16* core, hipStream_t stream);
+                      std::int32_t tokens, hip_bfloat16* core, hipStream_t stream,
+                      bool tree4 = false);
 
 // One launch for all 30 layers: replays record columns [0, commit) from the source slot into the
 // destination slot (recurrent state, and conv history = tail3(old history || conv record)).
@@ -179,6 +188,33 @@ void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStep
 
 // Swaps control->source_slot and control->destination_slot (single-thread kernel).
 void gdn_swap_slots(GdnStepControl* control, hipStream_t stream);
+
+// ---------------------------------------------------------------------------------------------
+// ORDER II FUTURA: the T = 4 2-branch tree fold.
+//
+// Commits one verify round of the native MTP tree [slot0 = root, slot1 = d0_a, slot2 = d1_a,
+// slot3 = d0_b] (a round recorded with gdn_verify_fused(..., tree4 = true)):
+//   *branch_mode_dev == 0  columns [0, *commit_count_dev), bit-identical to gdn_fold for the same
+//                          commit count (chain root -> d0_a -> d1_a was accepted).
+//   *branch_mode_dev == 1  columns 0 then 3 (root, then the branch-b child): every column-1 and
+//                          column-2 record is dropped, so the sequence continues at "root, d0_b".
+// The conv history is rebuilt as tail3(history || committed conv columns), exactly like gdn_fold.
+// `state` is the GDN state pool's recurrent base (slot 0, the engine's single slot; the conv pool
+// follows it at the documented 256-byte aligned offset of gdn_state_pool_bind), and the fold runs in
+// place, like a gdn_fold with source_slot == destination_slot.
+//
+// Both the accepted count and the branch mode are device scalars, so the fold is HIP-graph
+// capturable and one graph replays for either branch. Nothing else changes: with tree4 unused the
+// master gdn_fold path is untouched.
+void gdn_fold_tree4(float* state, const GdnRecords& rec, const std::int32_t* commit_count_dev,
+                    const std::int32_t* branch_mode_dev, hipStream_t stream);
+
+// Slot-explicit form of the same fold (multi-slot pools / ping-pong slots), same arithmetic.
+// `width` is the record width of the round (4 for the tree).
+void gdn_fold_tree4(const GdnStatePool& pool, std::int32_t source_slot,
+                    std::int32_t destination_slot, const GdnRecords& rec,
+                    const std::int32_t* commit_count_dev, const std::int32_t* branch_mode_dev,
+                    std::int32_t width, hipStream_t stream, std::int32_t ctas = 0);
 
 // Prefill recurrence (eager), any T >= 1: chunked WY form (chunk 64) over the leading T - T%64
 // tokens with FP32 intermediates and FP32 FMA throughout, recurrent kernel for the tail.

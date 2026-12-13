@@ -65,6 +65,11 @@ public:
     [[nodiscard]] const QsaLayerState& qsa(std::int32_t cache) const {
         return qsa_.at(std::size_t(cache));
     }
+    // ORDER II FUTURA: writable cache view, so the T = 4 tree promotion (kernels::qsa_commit_tree4)
+    // can be handed the layer's view directly.
+    [[nodiscard]] kernels::QsaKvCache& qsa_cache(std::int32_t cache) {
+        return qsa_.at(std::size_t(cache)).kv;
+    }
     [[nodiscard]] hip_bfloat16* ple_conv_state() const noexcept { return ple_state_; }
 
     [[nodiscard]] bool has_dflash() const noexcept { return options_.has_dflash; }

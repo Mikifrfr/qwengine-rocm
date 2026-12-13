@@ -223,6 +223,33 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         const std::int32_t* draft_kind = nullptr,
                         const SpeculativeSamplingOptions* options = nullptr);
 
+// QWR_MTP_TREE4 (default OFF): exact acceptance for the 4-wide two-branch MTP tree
+//   slot 0 = root/anchor at p0, slot 1 = d0_a at p0+1, slot 2 = d1_a at p0+2, slot 3 = d0_b at p0+1
+// where d0_a and d0_b are two *distinct* draws from one MTP distribution q0 (qpair[0]; d0_b was drawn
+// from q0 \ {d0_a}) and d1_a follows from the slot-1 MTP continuation (qpair[1]).
+//
+// `logits` holds the four target rows [0..3][token_domain]. The walk is exact:
+//   * accept d0_a with u < min(1, p0(d0_a)/q0(d0_a)); if accepted, continue the chain exactly as the
+//     3-wide verifier does (accept d1_a against p1/q1, else residual draw from norm(max(0,p1-q1)));
+//   * if d0_a was rejected, the conditional target over the first emitted token is
+//     p0' = norm(max(0, p0 - q0)); test d0_b against the proposal q0'(x) = q0(x)/(1-q0(d0_a)) with
+//     min(1, p0'(d0_b)/q0'(d0_b)). Accepted -> branch_mode = 1 and [d0_b, bonus from p3]; rejected ->
+//     a residual draw from norm(max(0, p0' - q0')), branch_mode = 0.
+// So P(first emitted token = x) = min(p0,q0) + (1 - sum min(p0,q0)) * p0' = p0, and the second token
+// is the target's conditional draw: the emitted stream is exactly distributed (not token-identical to
+// plain decoding, unlike the fully accepted chain round).
+// `accepted` is the number of accepted drafts on the emitted path, so the fold commits
+// accepted+1 record columns (branch 0: [0, commit); branch 1: [0, 3]).
+void speculative_accept_tree4(const float* logits, const std::int32_t* drafts,
+                              const std::int32_t* base_position, std::int32_t token_domain,
+                              const SamplingConfig* config, std::int32_t* length,
+                              std::int32_t* anchor, std::int32_t* licensed_tokens,
+                              std::int32_t* licensed_count, std::int32_t* accepted,
+                              std::int32_t* branch_mode, void* workspace,
+                              std::size_t workspace_bytes, hipStream_t stream,
+                              const DraftDistribution* qpair,
+                              const SpeculativeSamplingOptions* options = nullptr);
+
 void mtp_prepare_next_round(const std::int32_t* verify_ids, std::int32_t k,
                             const std::int32_t* next_anchor, const std::int32_t* accepted,
                             const std::int32_t* updated_frontier,

@@ -305,6 +305,34 @@ Exl3SharedT1Workspace make_exl3_shared_t1_workspace(void* base);
                                               const Exl3Weight& down, std::uint16_t* act_bf16,
                                               const Exl3SharedT1Workspace& ws, float* gate_logit,
                                               hipStream_t stream);
+
+// QWR_SHEXP_BW_TN: T = 1..4 batched extension of exl3_shared_t1_pre. Streams the 2.36 MB 6-bit
+// shared-expert weights once across all T tokens with 32/8 split-K slices (1024 warps), fusing
+// gate/up + SwiGLU + down-rotate and handing [8][T][kHidden] partials to combine_shared_kernel.
+[[nodiscard]] std::int32_t exl3_shared_tn_pre(const Bf16* x, std::int32_t tokens,
+                                              const float* gate_w, const Exl3Weight& gate,
+                                              const Exl3Weight& up, const Exl3Weight& down,
+                                              std::uint16_t* act_bf16,
+                                              const Exl3SharedT1Workspace& ws, float* gate_logit,
+                                              hipStream_t stream);
+
+// QWR_SUP6_SHARED_FUSE=1 (default OFF): zero-fence, zero-spill 3-launch shared expert for T=2..6:
+//   (1) gemv_sup_pair_kernel (256 CTAs: gate || up in parallel via blockIdx.z, uint2 D=2)
+//   (2) out_had_swiglu_kernel (reduces+H128s gate & up in 2 warps -> BF16 SwiGLU -> act_bf16)
+//   (3) gemv_sup_kernel(down) -> ws.part_down ([2][T][kHidden]), folded into combine_shared_kernel.
+// Eliminates 160 WDDM launches/round with bit-identical math to gemv_sup_kernel + out_had + swiglu.
+[[nodiscard]] std::int32_t exl3_shared_sup6_pre(const Bf16* x, std::int32_t tokens,
+                                                const Exl3Weight& gate, const Exl3Weight& up,
+                                                const Exl3Weight& down, Bf16* act_bf16,
+                                                const Exl3SharedT1Workspace& ws,
+                                                hipStream_t stream);
+
+// QWR_SUP7_QSA_KVI_FUSE=1 (default OFF): fuses QSA k (n=512) || v (n=512) || idx_qk (n=640) into
+// one 416-CTA gemv_sup launch + one 13-CTA out_had launch for T = 2..6 (eliminates 44 launches/rd).
+void exl3_qsa_kvi_sup7(const Bf16* x, std::int32_t tokens, const Exl3Weight& wk,
+                       const Exl3Weight& wv, const Exl3Weight& widx, Bf16* out_k, Bf16* out_v,
+                       Bf16* out_idx, void* workspace, std::size_t workspace_bytes,
+                       hipStream_t stream);
 // T=1 pair-decode GEMV opt-in (QWR_EXL3_GEMV_PAIR=1; alias QWR_GEMV_DWORD=1): the T=1 GEMV reads
 // each lane's field from two (bits <= 4) or two aligned dwordx2 (bits 5..8) trellis loads and
 // replaces the 64-bit state extraction with constant 32-bit funnels; the quad reduce uses DPP
@@ -371,7 +399,7 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& expert
 void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& experts, float* y_shared,
                                   const float* inj, float* X, const Exl3MoeWorkspace& ws,
                                   hipStream_t stream, const float* dn_part = nullptr,
-                                  std::int32_t dn_slices = 0);
+                                  std::int32_t dn_slices = 0, const __half* dn_svh = nullptr);
 
 // Eager prefill (T up to 512): expert-grouped gate/up and down matmuls over the routed slots,
 // then the same combine as the decode path.

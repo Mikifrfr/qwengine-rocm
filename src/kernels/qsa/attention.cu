@@ -254,6 +254,18 @@ __device__ __forceinline__ float dot_bf16_row(const unsigned char* __restrict__ 
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// Appended key of the T = 4 tree's branch-b row: not a cache position, the staged row instead.
+constexpr int kTreeKey = -2;
+
+// Staged T = 4 tree row of one (kv head, plane), laid out like one page row:
+// [kv_head][row_bytes] inside cache.k_tree / cache.v_tree.
+__device__ __forceinline__ const unsigned char* tree_row(const QsaKvCache& cache, int kv_head,
+                                                         bool value_plane) {
+    const unsigned char* base =
+        static_cast<const unsigned char*>(value_plane ? cache.v_tree : cache.k_tree);
+    return base + static_cast<std::ptrdiff_t>(kv_head) * cache.row_bytes;
+}
+
 // Writes one query head's 256 output dims after the merge/normalization: optional inverse Hadamard,
 // sigmoid gate from the fused qkv projection (or the q projection buffer directly, see `gate_ld`),
 // BF16 or FP32 store.
@@ -286,7 +298,7 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
     const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
     std::int32_t splits, float* __restrict__ part_o, float* __restrict__ part_ml,
     const std::int32_t* __restrict__ slot_of, const unsigned char* __restrict__ stage,
-    void* __restrict__ out) {
+    void* __restrict__ out, bool tree) {
     using Layout = AttnLayout<Format>;
     constexpr int kRowBytes = Layout::row_bytes;
     __shared__ __align__(16) unsigned char smem[Layout::bytes];
@@ -304,9 +316,15 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
     const int kv_head = static_cast<int>(blockIdx.y);
     const int token   = static_cast<int>(blockIdx.z);
 
-    const KeyList list      = make_key_list(positions[token], counts[token]);
+    // T = 4 tree, slot 3 (the branch-b sibling of slot 1, same position): the cache rows at its own
+    // position and at +1 belong to the rejected slots, so its key list is the one of position
+    // positions[3] - 1 (i.e. 0..p0) with its own staged row appended as the last key.
+    const bool tree_slot = tree && token == 3;
+    const std::int32_t position = positions[token];
+    KeyList list = make_key_list(tree_slot ? position - 1 : position, counts[token]);
+    if (tree_slot) list.keys += 1;
     const std::int32_t* sel = selected + static_cast<std::int64_t>(token) * kIdxTopBlocks;
-    const int covered       = covered_keys(list, positions[token]);
+    const int covered       = covered_keys(list, position);
     const int chunks        = (list.keys + kChunkKeys - 1) / kChunkKeys;
     const int per_split     = (chunks + splits - 1) / splits;
     const int chunk_begin   = split * per_split;
@@ -349,14 +367,19 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
         if (thread < kChunkKeys) {
             if (thread < valid) {
                 const int index = key_base + thread;
-                spos[thread]    = list.position(sel, index);
-                int slot        = -1;
-                if (slot_of != nullptr && index < covered) {
-                    const int block = list.dense ? (index >> 2) : sel[index >> 2];
-                    const int rank  = slot_of[block];
-                    if (rank >= 0) slot = rank * kIdxBlock + (index & (kIdxBlock - 1));
+                if (tree_slot && index == list.keys - 1) {
+                    spos[thread]  = kTreeKey;  // its own staged row, appended last
+                    sslot[thread] = -1;
+                } else {
+                    spos[thread] = list.position(sel, index);
+                    int slot     = -1;
+                    if (slot_of != nullptr && index < covered) {
+                        const int block = list.dense ? (index >> 2) : sel[index >> 2];
+                        const int rank  = slot_of[block];
+                        if (rank >= 0) slot = rank * kIdxBlock + (index & (kIdxBlock - 1));
+                    }
+                    sslot[thread] = slot;
                 }
-                sslot[thread] = slot;
             } else {
                 spos[thread]  = -1;
                 sslot[thread] = -1;
@@ -365,7 +388,8 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
         __syncthreads();
 
         // Stage this chunk's K/V rows (16 bytes per access; every row is 16-byte aligned). A staged
-        // key reads the union buffer; a tail key or an unavailable slot falls back to the cache.
+        // key reads the union buffer, the tree's appended key its staged row, and a tail key or an
+        // unavailable slot falls back to the cache.
         constexpr int kChunksPerRow = kRowBytes / 16;
         for (int u = thread; u < kChunkKeys * kChunksPerRow; u += kAttnThreads) {
             const int key  = u / kChunksPerRow;
@@ -373,7 +397,12 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
             const int p    = spos[key];
             int4 kpacked   = make_int4(0, 0, 0, 0);
             int4 vpacked   = make_int4(0, 0, 0, 0);
-            if (p >= 0) {
+            if (p == kTreeKey) {
+                __builtin_memcpy(&kpacked, tree_row(cache, kv_head, false) + part * 16,
+                                 sizeof(kpacked));
+                __builtin_memcpy(&vpacked, tree_row(cache, kv_head, true) + part * 16,
+                                 sizeof(vpacked));
+            } else if (p >= 0) {
                 const int slot = sslot[key];
                 const unsigned char* kbase;
                 const unsigned char* vbase;
@@ -1178,10 +1207,13 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
             std::int32_t gate_ld, const std::int32_t* positions,
             const std::int32_t* selected, const std::int32_t* counts, int32_t tokens,
             int32_t splits, float* part_o, float* part_ml, unsigned char* stage,
-            std::int32_t* slot_of, void* out, hipStream_t stream) {
+            std::int32_t* slot_of, void* out, hipStream_t stream, bool tree) {
     if (splits > 1) {
         if constexpr (Format == KvFormat::Q4_0) {
-            if (tokens >= 2 && tokens <= grouped_token_cap() &&
+            // The tree's appended staged key is not a block, so the token-grouped dedup path (which
+            // shares K/V rows across the batch by block id) is bypassed: the split kernel below
+            // handles the extra key exactly.
+            if (!tree && tokens >= 2 && tokens <= grouped_token_cap() &&
                 (ov2_enabled() || group_enabled())) {
                 launch_grouped<StoreF32>(cache, q, qkv, gate_ld, positions, selected, counts,
                                          tokens, splits, part_o, part_ml, out, stream);
@@ -1200,11 +1232,14 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
         const dim3 grid(static_cast<unsigned>(splits), kQsaKvHeads, static_cast<unsigned>(tokens));
         qsa_attention_kernel<Format, true, StoreF32><<<grid, dim3(kAttnThreads), 0, stream>>>(
             cache, q, qkv, gate_ld, positions, selected, counts, splits, part_o, part_ml,
-            use_union ? slot_of : nullptr, use_union ? stage : nullptr, out);
+            use_union ? slot_of : nullptr, use_union ? stage : nullptr, out, tree);
         qsa_attention_merge_kernel<StoreF32>
             <<<dim3(static_cast<unsigned>(tokens * kQsaHeads)), dim3(kMergeThreads), 0, stream>>>(
                 part_o, part_ml, splits, qkv, gate_ld, cache.hadamard, out);
     } else {
+        if (tree) {
+            throw std::invalid_argument("qsa_attention: tree4 needs the split attention path");
+        }
         // Profiling A/B hook: QWR_QSA_LEGACY=1 runs the previous SIMT chunk-24 kernel so both
         // variants can be timed in the same process under the same GPU load. Unset in production.
         const bool legacy = std::getenv("QWR_QSA_LEGACY") != nullptr;
@@ -1213,7 +1248,7 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
                             static_cast<unsigned>(tokens));
             qsa_attention_kernel<Format, false, StoreF32><<<grid, dim3(kAttnThreads), 0, stream>>>(
                 cache, q, qkv, gate_ld, positions, selected, counts, 1, nullptr, nullptr, nullptr,
-                nullptr, out);
+                nullptr, out, false);
         } else {
             const dim3 grid(kQsaKvHeads, static_cast<unsigned>(tokens));
             qsa_attention_prefill_kernel<Format, StoreF32>
@@ -1228,15 +1263,15 @@ void dispatch_format(const QsaKvCache& cache, const hip_bfloat16* q, const hip_b
                      std::int32_t gate_ld, const std::int32_t* positions,
                      const std::int32_t* selected, const std::int32_t* counts, int32_t tokens,
                      int32_t splits, float* part_o, float* part_ml, unsigned char* stage,
-                     std::int32_t* slot_of, void* out, hipStream_t stream) {
+                     std::int32_t* slot_of, void* out, hipStream_t stream, bool tree) {
     if (cache.format == KvFormat::Q4_0) {
         launch<KvFormat::Q4_0, StoreF32>(cache, q, qkv, gate_ld, positions, selected, counts,
                                          tokens, splits, part_o, part_ml, stage, slot_of, out,
-                                         stream);
+                                         stream, tree);
     } else if (cache.format == KvFormat::BF16) {
         launch<KvFormat::BF16, StoreF32>(cache, q, qkv, gate_ld, positions, selected, counts,
                                          tokens, splits, part_o, part_ml, stage, slot_of, out,
-                                         stream);
+                                         stream, tree);
     } else {
         throw std::invalid_argument("qsa_attention: the ROCm QSA path supports Q4_0 and BF16 only");
     }
@@ -1247,10 +1282,17 @@ void attention_impl(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bf
                     std::int32_t gate_ld, const std::int32_t* positions,
                     const std::int32_t* selected, const std::int32_t* counts, int32_t tokens,
                     void* workspace, std::size_t workspace_bytes, void* out,
-                    hipStream_t stream) {
+                    hipStream_t stream, bool tree4) {
     if (tokens <= 0) return;
+    const bool tree = tree4 && tokens == 4;
+    if (tree4 && !tree) {
+        throw std::invalid_argument("qsa_attention: tree4 needs tokens == 4");
+    }
+    if (tree && (cache.k_tree == nullptr || cache.v_tree == nullptr)) {
+        throw std::invalid_argument("qsa_attention: tree4 staging row is not bound");
+    }
     int32_t splits = qsa_attention_splits(tokens);
-    if (cache.format == KvFormat::Q4_0 && tokens >= 2 && tokens <= grouped_token_cap() &&
+    if (!tree && cache.format == KvFormat::Q4_0 && tokens >= 2 && tokens <= grouped_token_cap() &&
         (ov2_enabled() || group_enabled())) {
         splits = grouped_splits();
     }
@@ -1261,7 +1303,7 @@ void attention_impl(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bf
     if (splits > 1) {
         const std::size_t split_bytes = split_workspace_bytes(tokens, splits);
         const bool union_capable      = cache.format == KvFormat::Q4_0 && cache.cold_pages > 0 &&
-                                   tokens >= 2 && tokens <= kUnionMaxTokens;
+                                   tokens >= 2 && tokens <= kUnionMaxTokens && !tree;
         const std::size_t needed =
             align16(split_bytes) + (union_capable ? union_workspace_bytes() : std::size_t(0));
         if (workspace_bytes < needed) {
@@ -1277,7 +1319,7 @@ void attention_impl(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bf
         }
     }
     dispatch_format<StoreF32>(cache, q, qkv, gate_ld, positions, selected, counts, tokens, splits,
-                              part_o, part_ml, stage, slot_of, out, stream);
+                              part_o, part_ml, stage, slot_of, out, stream, tree);
 }
 
 }  // namespace
@@ -1312,9 +1354,9 @@ void qsa_attention(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfl
                    const std::int32_t* positions, const std::int32_t* selected,
                    const std::int32_t* counts, std::int32_t tokens, void* workspace,
                    std::size_t workspace_bytes, hip_bfloat16* out, hipStream_t stream,
-                   std::int32_t gate_ld) {
+                   std::int32_t gate_ld, bool tree4) {
     attention_impl<false>(cache, q, qkv, gate_ld, positions, selected, counts, tokens, workspace,
-                          workspace_bytes, out, stream);
+                          workspace_bytes, out, stream, tree4);
 }
 
 void qsa_attention_f32(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* qkv,
@@ -1323,7 +1365,7 @@ void qsa_attention_f32(const QsaKvCache& cache, const hip_bfloat16* q, const hip
                        std::size_t workspace_bytes, float* out, hipStream_t stream,
                        std::int32_t gate_ld) {
     attention_impl<true>(cache, q, qkv, gate_ld, positions, selected, counts, tokens, workspace,
-                         workspace_bytes, out, stream);
+                         workspace_bytes, out, stream, false);
 }
 
 }  // namespace qwr::kernels

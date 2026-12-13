@@ -16,10 +16,11 @@ constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign
 struct Layout {
     std::size_t gdn_pool = 0, gdn_records = 0, gdn_control = 0;
     std::size_t ple = 0, dflash_ring = 0, dflash_ring_bytes = 0, total = 0;
+    std::size_t qsa_tree = 0, qsa_tree_stride = 0, qsa_tree_bytes = 0;
     std::size_t gdn_pool_bytes = 0, gdn_rec_bytes = 0;
 };
 
-Layout layout(const StateOptions& o) {
+Layout layout(const StateOptions& o, KvFormat format) {
     Layout l;
     std::size_t off  = 0;
     l.gdn_pool_bytes = kernels::gdn_state_pool_bytes(1);
@@ -29,6 +30,17 @@ Layout layout(const StateOptions& o) {
     l.gdn_control    = off; off = align_up(off + sizeof(kernels::GdnStepControl));
     l.ple            = off;
     off              = align_up(off + std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2);
+    // ORDER II FUTURA: one staged K/V row per QSA layer for the T = 4 native MTP tree's branch-b
+    // slot (QsaKvCache::k_tree / v_tree), i.e. exactly one extra (token, both KV heads, both
+    // planes) row of the negotiated format: 576 B per layer for Q4_0, 5.6 KiB for the 10 target
+    // caches (6.2 KiB with the MTP layer).
+    {
+        const std::size_t caches = std::size_t(kQsaCaches) + (o.has_mtp ? 1u : 0u);
+        l.qsa_tree_stride        = align_up(kernels::qsa_kv_bytes_per_token(format));
+        l.qsa_tree_bytes         = caches * l.qsa_tree_stride;
+        l.qsa_tree               = off;
+        off                      = align_up(off + l.qsa_tree_bytes);
+    }
     if (o.has_dflash) {
         const std::size_t layer_kv =
             std::size_t(kernels::kDflashRingCapacity) * kernels::kDflashKvDim * sizeof(hip_bfloat16);
@@ -61,7 +73,7 @@ ModelState::ModelState(const StateOptions& options)
     kv_.configure(ko);
     capacity_ = kv_.capacity_tokens();
 
-    const Layout l = layout(options);
+    const Layout l = layout(options, kv_.format());
     buffer_        = DeviceBuffer(l.total);
     buffer_.fill(0);
     base_ = static_cast<unsigned char*>(buffer_.p);
@@ -75,11 +87,18 @@ ModelState::ModelState(const StateOptions& options)
     gdn_control_ = reinterpret_cast<kernels::GdnStepControl*>(base_ + l.gdn_control);
 
     qsa_.resize(std::size_t(qsa_caches));
+    unsigned char* const tree_rows = base_ + l.qsa_tree;
     for (int i = 0; i < qsa_caches; ++i) {
         QsaLayerState& q = qsa_[std::size_t(i)];
         q.kv             = kv_.layer_view(i);
         q.ring           = static_cast<hip_bfloat16*>(kv_.indexer_ring(i));
         q.block_keys     = static_cast<hip_bfloat16*>(kv_.indexer_block_keys(i));
+        // ORDER II FUTURA: the T = 4 tree's branch-b staging row (QsaKvCache::k_tree / v_tree),
+        // 4 * row_bytes (K plane of both KV heads, then the V plane). Zero extra cost on every
+        // non-tree run: the rows are written before they are read inside a tree verify step.
+        unsigned char* const staged = tree_rows + std::size_t(i) * l.qsa_tree_stride;
+        q.kv.k_tree                 = staged;
+        q.kv.v_tree                 = staged + 2u * std::size_t(q.kv.row_bytes);
     }
     ple_state_ = reinterpret_cast<hip_bfloat16*>(base_ + l.ple);
     if (options_.has_dflash) {
@@ -101,7 +120,8 @@ ModelState::ModelState(const StateOptions& options)
 void ModelState::reset(hipStream_t stream) {
     // QSA planes and indexer block keys are position-addressed and always written before they are
     // read, so only the non-position state is zeroed.
-    QWR_HIP_CHECK(hipMemsetAsync(base_, 0, static_cast<std::size_t>(layout(options_).total), stream));
+    const std::size_t state_bytes = layout(options_, kv_.format()).total;
+    QWR_HIP_CHECK(hipMemsetAsync(base_, 0, state_bytes, stream));
     const kernels::GdnStepControl control{0, 0, 0, 0};
     QWR_HIP_CHECK(hipMemcpyAsync(gdn_control_, &control, sizeof(control), hipMemcpyHostToDevice,
                                  stream));

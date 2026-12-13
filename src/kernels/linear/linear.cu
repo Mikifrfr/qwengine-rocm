@@ -202,6 +202,121 @@ __launch_bounds__(Warps * 32) __global__ void gemv_float_wide_kernel(
     if (lane == 0) out[row] = partial;
 }
 
+// Weight-streaming batched wide GEMV for T = 2..4 (QWR_SUP2_FLOAT_BATCH=1, default OFF).
+// Covers all 40 MoE routers (F32 or BF16) and all 30 GDN `ab` projections on verify steps:
+// loads each weight row ONCE in 512 B uint4 bursts instead of T separate scalar passes, keeping
+// the exact lane-strided summation order and warp_sum tree of gemv_float_kernel (0/96 bit-exact).
+template <ggml::GgmlType T, int Tokens, int Warps = kGemvWarps,
+          int Batch = (T == GgmlType::F32 ? 2 : 1)>
+__launch_bounds__(Warps * 32) __global__ void gemv_float_wide_batch_kernel(
+    const void* __restrict__ w, const Bf16* __restrict__ x, std::int32_t k, std::int32_t n,
+    float* __restrict__ out, std::int32_t out_ld,
+    const float* __restrict__ gate_w = nullptr, float* __restrict__ gate_out = nullptr) {
+    static_assert(T == GgmlType::F32 || T == GgmlType::BF16);
+    static_assert(Tokens >= 2 && Tokens <= 6);
+    constexpr int kPerLane = (T == GgmlType::F32) ? 4 : 8;  // 16 B of weights per lane
+    constexpr int kGroup   = 32 * kPerLane;                // 128 F32 / 256 BF16 elements
+    constexpr int kRound   = Batch * kGroup;               // 256 elements/round for both types
+    using Vec = uint4;
+
+    extern __shared__ float smem[];
+    float* sx = smem;                         // [Tokens][k] widened BF16 activations
+    float* sw = smem + Tokens * k;            // [Warps][Batch][kGroup] transposed weights
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    // Stage all Tokens activation rows once per CTA (8 BF16 per thread per pass).
+    const int total_x = Tokens * k;
+    for (int base = 0; base < total_x; base += (Warps * 32) * 8) {
+        const int i = base + tid * 8;
+        if (i + 8 <= total_x) {
+            const uint4 raw  = *reinterpret_cast<const uint4*>(x + i);
+            const float2 a0  = bf16x2_bits_to_float2(raw.x);
+            const float2 a1  = bf16x2_bits_to_float2(raw.y);
+            const float2 a2  = bf16x2_bits_to_float2(raw.z);
+            const float2 a3  = bf16x2_bits_to_float2(raw.w);
+            *reinterpret_cast<float4*>(sx + i)     = make_float4(a0.x, a0.y, a1.x, a1.y);
+            *reinterpret_cast<float4*>(sx + i + 4) = make_float4(a2.x, a2.y, a3.x, a3.y);
+        } else {
+            for (int j = 0; i + j < total_x; ++j) sx[i + j] = bf16_to_float_d(x[i + j]);
+        }
+    }
+    __syncthreads();
+
+    // QWR_SUP7_ROUTER_GATE: optional extra CTA computes the F32 shared-expert gate dot for all
+    // Tokens from the already-staged LDS activations (exact same lane-strided sum as gr_gate_f32).
+    if (gate_w != nullptr && static_cast<int>(blockIdx.x) * Warps >= n) {
+        if (warp != 0) return;
+        float gacc[Tokens];
+#pragma unroll
+        for (int s = 0; s < Tokens; ++s) gacc[s] = 0.0f;
+        for (int i = lane; i < k; i += 32) {
+            const float gw = gate_w[i];
+#pragma unroll
+            for (int s = 0; s < Tokens; ++s) gacc[s] = fmaf(sx[s * k + i], gw, gacc[s]);
+        }
+#pragma unroll
+        for (int s = 0; s < Tokens; ++s) {
+            const float sum = warp_sum(gacc[s]);
+            if (lane == 0) gate_out[s] = sum;
+        }
+        return;
+    }
+
+    const int row = static_cast<int>(blockIdx.x) * Warps + warp;
+    if (row >= n) return;
+    const float* row_f = static_cast<const float*>(w) + static_cast<std::int64_t>(row) * k;
+    const Bf16* row_b  = reinterpret_cast<const Bf16*>(w) + static_cast<std::int64_t>(row) * k;
+    float* slot        = sw + warp * (Batch * kGroup);
+
+    float partial[Tokens];
+#pragma unroll
+    for (int s = 0; s < Tokens; ++s) partial[s] = 0.0f;
+
+    for (int base = 0; base < k; base += kRound) {
+#pragma unroll
+        for (int g = 0; g < Batch; ++g) {
+            const int at = base + g * kGroup + kPerLane * lane;
+            if constexpr (T == GgmlType::F32) {
+                *reinterpret_cast<Vec*>(slot + g * kGroup + kPerLane * lane) =
+                    *reinterpret_cast<const Vec*>(row_f + at);
+            } else {
+                const Vec raw = *reinterpret_cast<const Vec*>(row_b + at);
+                const float2 y0 = bf16x2_bits_to_float2(raw.x);
+                const float2 y1 = bf16x2_bits_to_float2(raw.y);
+                const float2 y2 = bf16x2_bits_to_float2(raw.z);
+                const float2 y3 = bf16x2_bits_to_float2(raw.w);
+                *reinterpret_cast<float4*>(slot + g * kGroup + kPerLane * lane) =
+                    make_float4(y0.x, y0.y, y1.x, y1.y);
+                *reinterpret_cast<float4*>(slot + g * kGroup + kPerLane * lane + 4) =
+                    make_float4(y2.x, y2.y, y3.x, y3.y);
+            }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int g = 0; g < Batch; ++g) {
+#pragma unroll
+            for (int t = 0; t < kPerLane; ++t) {
+                const int idx = base + g * kGroup + lane + 32 * t;
+                const float wv = slot[g * kGroup + lane + 32 * t];
+#pragma unroll
+                for (int s = 0; s < Tokens; ++s) {
+                    partial[s] += wv * sx[s * k + idx];
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+#pragma unroll
+    for (int s = 0; s < Tokens; ++s) {
+        const float sum = warp_sum(partial[s]);
+        if (lane == 0) out[static_cast<std::int64_t>(s) * out_ld + row] = sum;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Prefill: dequantize-to-BF16 tiles + 16x16x16 WMMA, FP32 accumulate.
 
@@ -496,6 +611,48 @@ void launch_float(const hip_bfloat16* x, std::int32_t tokens, const QWeight& w,
     }
     const int units = w.n / epilogue_units(ep.kind);
     const unsigned grid = static_cast<unsigned>((units + kGemvWarps - 1) / kGemvWarps);
+    if constexpr (T == GgmlType::F32 || T == GgmlType::BF16) {
+        static const bool float_batch = [] {
+            const char* v = std::getenv("QWR_SUP2_FLOAT_BATCH");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (float_batch && ep.kind == LinearEpilogue::StoreF32 && tokens >= 2 && tokens <= 6 &&
+            (w.k % 256) == 0 && (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0) {
+            constexpr int kSwFloats = kGemvWarps * 256;
+            const std::size_t smem =
+                (static_cast<std::size_t>(tokens) * w.k + kSwFloats) * sizeof(float);
+            if (smem <= 60u * 1024u) {
+                auto* out_f32 = static_cast<float*>(ep.out);
+                const std::int32_t out_ld = (ep.out_ld > 0) ? ep.out_ld : w.n;
+                if (tokens == 2) {
+                    gemv_float_wide_batch_kernel<T, 2><<<grid, kGemvBlockThreads, smem, stream>>>(
+                        w.data, x, w.k, w.n, out_f32, out_ld);
+                    return;
+                }
+                if (tokens == 3) {
+                    gemv_float_wide_batch_kernel<T, 3><<<grid, kGemvBlockThreads, smem, stream>>>(
+                        w.data, x, w.k, w.n, out_f32, out_ld);
+                    return;
+                }
+                if (tokens == 4) {
+                    gemv_float_wide_batch_kernel<T, 4><<<grid, kGemvBlockThreads, smem, stream>>>(
+                        w.data, x, w.k, w.n, out_f32, out_ld);
+                    return;
+                }
+                if (tokens == 5) {
+                    gemv_float_wide_batch_kernel<T, 5><<<grid, kGemvBlockThreads, smem, stream>>>(
+                        w.data, x, w.k, w.n, out_f32, out_ld);
+                    return;
+                }
+                if (tokens == 6) {
+                    gemv_float_wide_batch_kernel<T, 6><<<grid, kGemvBlockThreads, smem, stream>>>(
+                        w.data, x, w.k, w.n, out_f32, out_ld);
+                    return;
+                }
+            }
+        }
+    }
     static const bool ilp = [] {
         const char* v = std::getenv("QWR_GEMV_FLOAT_ILP");
         return v == nullptr || std::atoi(v) != 0;
@@ -618,6 +775,49 @@ bool router_gemv_wide(const QWeight& weight, const Bf16* x, float* out, hipStrea
         return true;
     }
     return false;
+}
+
+bool router_gate_batch(const QWeight& router_w, const float* shared_gate_w, const Bf16* x,
+                       std::int32_t tokens, float* router_out, float* shexp_gate_out,
+                       hipStream_t stream) {
+    if (shared_gate_w == nullptr || router_out == nullptr || shexp_gate_out == nullptr ||
+        x == nullptr || tokens < 2 || tokens > 6) {
+        return false;
+    }
+    if (router_w.type != GgmlType::F32 && router_w.type != GgmlType::BF16) return false;
+    if ((router_w.k % 256) != 0 || (reinterpret_cast<std::uintptr_t>(router_w.data) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(x) & 15u) != 0) {
+        return false;
+    }
+    constexpr int kSwFloats = kGemvWarps * 256;
+    const std::size_t smem =
+        (static_cast<std::size_t>(tokens) * router_w.k + kSwFloats) * sizeof(float);
+    if (smem > 60u * 1024u) return false;
+    const unsigned grid =
+        static_cast<unsigned>((router_w.n + kGemvWarps - 1) / kGemvWarps) + 1u;
+#define QWR_SUP7_RG(GT, Tok)                                                                   \
+    gemv_float_wide_batch_kernel<GT, Tok><<<grid, kGemvBlockThreads, smem, stream>>>(          \
+        router_w.data, x, router_w.k, router_w.n, router_out, router_w.n, shared_gate_w,       \
+        shexp_gate_out)
+    if (router_w.type == GgmlType::BF16) {
+        switch (tokens) {
+        case 2: QWR_SUP7_RG(GgmlType::BF16, 2); break;
+        case 3: QWR_SUP7_RG(GgmlType::BF16, 3); break;
+        case 4: QWR_SUP7_RG(GgmlType::BF16, 4); break;
+        case 5: QWR_SUP7_RG(GgmlType::BF16, 5); break;
+        default: QWR_SUP7_RG(GgmlType::BF16, 6); break;
+        }
+    } else {
+        switch (tokens) {
+        case 2: QWR_SUP7_RG(GgmlType::F32, 2); break;
+        case 3: QWR_SUP7_RG(GgmlType::F32, 3); break;
+        case 4: QWR_SUP7_RG(GgmlType::F32, 4); break;
+        case 5: QWR_SUP7_RG(GgmlType::F32, 5); break;
+        default: QWR_SUP7_RG(GgmlType::F32, 6); break;
+        }
+    }
+#undef QWR_SUP7_RG
+    return true;
 }
 
 }  // namespace qwr::kernels

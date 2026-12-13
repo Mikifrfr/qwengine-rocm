@@ -95,6 +95,22 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
             const std::int32_t tk = std::atoi(k2_env);
             if (tk > 0) draft_topk_ = std::clamp<std::int32_t>(tk, 1, 20);
         }
+        // QWR_MTP_TREE4=1: exact T=4 two-branch tree (3 drafts per round, verify width 4). It needs
+        // the fused, tree-aware GDN verify: the deployed three-launch verify prologue steps the
+        // records sequentially, so slot 3 would see slot 1/2's state and the round would not be the
+        // tree the verifier assumes. QWR_W12_MB_ATTN_GDN_T8=1 is in the production stack.
+        if (env_flag("QWR_MTP_TREE4")) {
+            if (!env_flag("QWR_W12_MB_ATTN_GDN_T8")) {
+                throw std::invalid_argument(
+                    "StepRunner: QWR_MTP_TREE4=1 requires QWR_W12_MB_ATTN_GDN_T8=1 (the tree "
+                    "verifier needs the fused GDN verify)");
+            }
+            // PLE conv taps and n-gram gather both honour the tree4 layout: slot 3 (d0_b at p0+1)
+            // uses (prev1, anchor, d0_b) for its n-gram hash and logical t=1 for its dilated PLE
+            // conv history taps, and step_ple_fold_tree4 commits [c_record[0], c_record[3]] on B.
+            tree4_ = true;
+            mtp_k_ = 3;
+        }
     }
     const DevLayout l = dev_layout();
     dev_ = DeviceBuffer(l.total);
@@ -260,7 +276,13 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     Forward& fwd            = rt_.forward();
     Workspace& ws           = rt_.ws();
     const Exl3MtpWeights& m = rt_.exl3_weights().mtp();
-    if (!transition_done) step_mtp_transition(in_dev_, out_dev_, T, scratch_, s);
+    // QWR_MTP_TREE4: the sampled bank produces the two-branch tree; the raw-greedy bank keeps the
+    // deployed K-draft chain (a greedy tree would need its own argmax verifier, and greedy MTP is a
+    // separate, already-fused path).
+    const bool tree_prod = tree4_ && sampled_dflash_;
+    if (!transition_done) {
+        step_mtp_transition(in_dev_, out_dev_, T, scratch_, s, tree_prod && T == 4);
+    }
     // Draft i is the target of the MTP layer state at bridge_pos+i. The layer at bridge_pos
     // consumes the accepted target hidden + next-token embedding; each following layer consumes
     // the previous MTP hidden (staged in x_ar_) + the previous draft token's embedding and
@@ -269,6 +291,8 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     StepIo bio;
     bio.T         = T;
     bio.tokens    = scratch_->alignment_ids;
+    // In tree4 mode, pass the real tree positions [p0, p0+1, p0+2, p0+1] so row 3 gets RoPE(p0+1),
+    // stages its K/V into kMtpCache's k_tree/v_tree, and commits into p0+1 iff Branch B wins.
     bio.positions = in_dev_->positions;
     bio.pass      = T == 1 ? Pass::Decode : Pass::Verify;
     if (T == 1) {
@@ -282,9 +306,16 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     } else {
         // Verify round: append the MTP layer's KV/indexer state for the candidate batch, move the
         // accepted row to row 0, then finish only that row before chaining the drafts.
+        const bool mtp_tree4 = tree_prod && T == 4;
+        if (mtp_tree4) step_set_tree4_verify(true);
         fwd.mtp_layer_kv_prep(m, x_src, bio, s);
+        if (mtp_tree4) {
+            step_set_tree4_verify(false);
+            k::qsa_commit_tree4(const_cast<k::QsaKvCache&>(rt_.state().qsa(kMtpCache).kv),
+                                &in_dev_->positions[0], &scratch_->branch_mode, s);
+        }
         step_select_mtp_qsa(ws.q, ws.q_stage, dims::kQsaQProjRows, ws.q_idx, ws.inj, ws.X_mtp,
-                            out_dev_, x_ar_, s);
+                            out_dev_, x_ar_, s, tree_prod, scratch_);
         StepIo single;
         single.T         = 1;
         single.positions = &scratch_->bridge_pos;
@@ -293,7 +324,10 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         fwd.mtp_final_mixer(m, x_ar_, 1, ws.mix_bf16, s);
         draft_and_advance(&scratch_->bridge_pos, 0, &dists_->next[0], s);
     }
-    for (std::int32_t slot = 1; slot < offered; ++slot) {
+    // The tree needs only the slot-1 continuation: slot 2 is the second root-level sibling, drawn
+    // from the *same* q0 the slot-0 draft came from (zero extra MTP layer calls).
+    const std::int32_t chained = tree_prod ? std::min<std::int32_t>(offered, 2) : offered;
+    for (std::int32_t slot = 1; slot < chained; ++slot) {
         StepIo next;
         next.T         = 1;
         next.tokens    = &scratch_->ar_token[slot - 1];
@@ -303,6 +337,15 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         fwd.mtp_final_mixer(m, ws.X_mtp, 1, ws.mix_bf16, s);
         draft_and_advance(&scratch_->ar_positions[slot - 1], slot, &dists_->next[slot], s,
                           ws.X_mtp, x_ar_);
+    }
+    if (tree_prod && offered >= 3) {
+        step_tree4_sibling_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
+                                  &scratch_->bridge_pos, config_dev_, &out_dev_->mtp_drafts[2], s);
+        // Slot 2's draft was drawn from the slot-0 distribution (its sibling exclusion is folded in
+        // by the verifier), so the exported q snapshot carries q0 there too. Keeps the bridge
+        // self-consistent for the telemetry and for any narrower chain fallback.
+        QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[2], &dists_->next[0],
+                                     sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
     }
     if (sampled_dflash_) {
         // The verifier consumes this q snapshot on the next call: draft_kind couples the drafts
@@ -379,6 +422,10 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     };
     const auto t0 = now();
     hipStream_t fold_bg = nullptr;
+    // QWR_MTP_TREE4: this round verifies the 4-wide tree only in the sampled bank at T=4, and only
+    // when the round actually drafts (a context-edge T=4 step is a plain chain over consecutive
+    // positions, because step() only forces the tree when the budget allows it).
+    const bool tree = tree4_ && T == 4 && sampled_dflash_ && draft;
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     StepIo io;
     io.T               = T;
@@ -387,7 +434,9 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
     io.ple_history_dev = in_dev_->ple_history;
     fwd.embed(io, s);
+    step_set_tree4_verify(tree);
     fwd.all_layers(io, s);
+    step_set_tree4_verify(false);
     const auto t1 = now();
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
     // Raw-greedy DFlash/MTP verify at T = 2..8: the head writes one top-2 key per 128-column chunk
@@ -434,7 +483,20 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         } else if (sampled_dflash_) {
             // Exact accept/correction/bonus over the target top-20, using the drafter's q. This is
             // the only non-greedy verify that licenses draft tokens.
-            enqueue_sampled_accept(T, s);
+            if (tree) {
+                // QWR_MTP_TREE4: drafts = [d0_a, d1_a, d0_b]; qpair[0] = q0 (d0_a and the sibling
+                // d0_b were drawn from it), qpair[1] = the slot-1 continuation distribution.
+                const k::SpeculativeSamplingOptions tree_opts{1, k::kSpecTargetSupport};
+                k::speculative_accept_tree4(ws.logits, in_dev_->drafts, &in_dev_->positions[0],
+                                            dims::kVocab, config_dev_, &out_dev_->length,
+                                            &out_dev_->anchor, out_dev_->licensed,
+                                            &out_dev_->licensed_count, &out_dev_->accepted,
+                                            &scratch_->branch_mode, ws.accept_ws,
+                                            ws.accept_ws_bytes, s, dists_->bridge, &tree_opts);
+                step_set_gdn_commit(out_dev_, st.gdn_control(), s);
+            } else {
+                enqueue_sampled_accept(T, s);
+            }
         } else {
             // Master fallback for a sampled request with no exact verifier (the engine never
             // requests drafts here): keep the plain path's bookkeeping and the greedy accept.
@@ -455,9 +517,24 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
             fold_bg = aux;
         }
         const hipStream_t fbs = fold_bg != nullptr ? fold_bg : s;
-        k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, fbs,
-                    fold_bg ? bg_fold_ctas_ : 0);
-        k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, fbs);
+        if (tree) {
+            // QWR_MTP_TREE4: the committed path is either the prefix [0, accepted] (branch 0) or
+            // columns [0, 3] (branch 1, d0_b at p0+1). The branch marker is on the device, so the
+            // same captured launches replay for either branch.
+            k::gdn_fold_tree4(st.gdn_pool().recurrent, st.gdn_records(),
+                              &st.gdn_control()->commit, &scratch_->branch_mode, fbs);
+            for (std::int32_t c = 0; c < kQsaCaches; ++c) {
+                // Commits the staged KV row into p0+1 on branch B (no-op on branch A).
+                k::qsa_commit_tree4(const_cast<k::QsaKvCache&>(st.qsa(c).kv), &in_dev_->positions[0],
+                                    &scratch_->branch_mode, fbs);
+            }
+            step_ple_fold_tree4(st.ple_conv_state(), ws.c_record, &st.gdn_control()->commit,
+                                &scratch_->branch_mode, T, fbs);
+        } else {
+            k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, fbs,
+                        fold_bg ? bg_fold_ctas_ : 0);
+            k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, fbs);
+        }
     }
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
     const auto t3 = now();
@@ -582,10 +659,16 @@ StepResult StepRunner::first_token(std::int32_t length) {
 
 StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> drafts,
                             bool mtp_drafts) {
-    const std::int32_t k = std::int32_t(drafts.size());
-    const std::int32_t T = k + 1;
+    const std::int32_t k_in = std::int32_t(drafts.size());
+    const std::int32_t p0   = rt_.position();
+    // QWR_MTP_TREE4: whenever the engine re-offers the tree it produced, verify the full 4-wide tree
+    // regardless of how many drafts the controller chose to send (the producer only emits the tree
+    // shape in this mode, and a narrower window would verify a chain over tree-shaped columns).
+    const bool tree_round = tree4_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 3 &&
+                            k_in > 0 && rt_.options().max_context - p0 - 4 >= mtp_k_;
+    const std::int32_t k   = tree_round ? 3 : k_in;
+    const std::int32_t T   = k + 1;
     if (T > dims::kMaxGraphWidth) throw std::invalid_argument("step: too many drafts");
-    const std::int32_t p0 = rt_.position();
     if (T > rt_.options().max_context - p0) {
         throw std::length_error("step exceeds the context capacity");
     }
@@ -608,10 +691,15 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     std::memset(in_host_, 0, sizeof(StepInDev));
     in_host_->tokens[0] = anchor;
     for (std::int32_t j = 0; j < k; ++j) {
-        in_host_->tokens[j + 1] = drafts[std::size_t(j)];
-        in_host_->drafts[j]     = drafts[std::size_t(j)];
+        const std::int32_t d = tree_round ? last_mtp_[std::size_t(j)] : drafts[std::size_t(j)];
+        in_host_->tokens[j + 1] = d;
+        in_host_->drafts[j]     = d;
     }
-    for (std::int32_t j = 0; j < T; ++j) in_host_->positions[j] = p0 + j;
+    // Tree layout: slot 3 (d0_b) shares slot 1's absolute position p0+1 (it is verified against the
+    // history of p0+1, staged in the KV cache's extra row).
+    for (std::int32_t j = 0; j < T; ++j) {
+        in_host_->positions[j] = (tree_round && j == 3) ? p0 + 1 : p0 + j;
+    }
     in_host_->k              = k;
     in_host_->length         = p0;
     in_host_->seq            = seq;
@@ -632,8 +720,20 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     }
     const auto t0 = std::chrono::steady_clock::now();
     if (rt_.has_ple()) {
-        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(),
-                                      rt_.ple_staging_host());
+        if (tree_round && T == 4) {
+            // Slots 0..2 follow the linear branch [anchor, d0_a, d1_a]; slot 3 (d0_b) branches off
+            // anchor at p0+1, so its n-gram history is {prev1=anchor, prev2=history.prev1}.
+            rt_.ple_store().gather_tokens(in_host_->tokens, 3, rt_.ngram_history(),
+                                          rt_.ple_staging_host());
+            const io::NgramHistory b_hist{in_host_->tokens[0], rt_.ngram_history().prev1};
+            const std::size_t row_stride =
+                std::size_t(io::kNgramHeads) * static_cast<std::size_t>(rt_.ple_store().row_bytes());
+            rt_.ple_store().gather_tokens(&in_host_->tokens[3], 1, b_hist,
+                                          rt_.ple_staging_host() + 3 * row_stride);
+        } else {
+            rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(),
+                                          rt_.ple_staging_host());
+        }
         rt_.sync_ple_rows(T, s);
     }
     if (dflash_) {

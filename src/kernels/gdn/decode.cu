@@ -55,6 +55,10 @@ __device__ __forceinline__ float conv4_silu_fused(float4 w, hip_bfloat16 x0, hip
 // the T raw columns through registers exactly like conv_record_kernel<ExactT>. `destination` is the
 // bf16 conv plane this CTA keeps in LDS (row stride `ld`, column `column`); `conv_record` (already
 // offset to this channel's first column) receives the raw input when non-null.
+// `Tree4`: column 3 is the branch-b sibling of column 1, so its four taps are the ones column 1
+// used (history || x0 || x3) -- the rolling window is snapshotted at the top of column 1 and
+// restored before column 3, so the branch never sees the raw inputs of columns 1 / 2.
+template <bool Tree4>
 __device__ __forceinline__ void fused_conv_scan(const hip_bfloat16* xs, const float* weight,
                                                 std::int64_t channel,
                                                 const hip_bfloat16* history,
@@ -65,7 +69,21 @@ __device__ __forceinline__ void fused_conv_scan(const hip_bfloat16* xs, const fl
     hip_bfloat16 s0 = history[channel];
     hip_bfloat16 s1 = history[kConvChannels + channel];
     hip_bfloat16 s2 = history[2 * kConvChannels + channel];
+    [[maybe_unused]] hip_bfloat16 fork0 = s0;
+    [[maybe_unused]] hip_bfloat16 fork1 = s1;
+    [[maybe_unused]] hip_bfloat16 fork2 = s2;
     for (std::int32_t t = 0; t < tokens; ++t) {
+        if constexpr (Tree4) {
+            if (t == 1) {  // the window column 3 has to start from
+                fork0 = s0;
+                fork1 = s1;
+                fork2 = s2;
+            } else if (t == 3) {
+                s0 = fork0;
+                s1 = fork1;
+                s2 = fork2;
+            }
+        }
         const hip_bfloat16 x3 = xs[static_cast<std::int64_t>(t) * kQkvzLd + channel];
         destination[static_cast<std::int64_t>(t) * ld + column] =
             to_bf16(conv4_silu_fused(w, s0, s1, s2, x3));
@@ -87,7 +105,10 @@ __device__ __forceinline__ void fused_conv_scan(const hip_bfloat16* xs, const fl
 // so every wave scans the same number of columns, and the recurrence runs a two-step register
 // pipeline (value scalar plus scaled key/query row of the next column) so the serial chain between
 // two columns only consumes registers.
-template <bool Fast>
+// `Tree4` (ORDER II FUTURA, T == 4 tree) only changes which state a column starts from: column 0
+// advances, columns 1 and 2 chain from it, column 3 is restarted from the register copy taken right
+// after column 0. Record planes are inputs, so they are written identically either way.
+template <bool Fast, bool Tree4>
 static __global__ void __launch_bounds__(kThreads, 4)
     gdn_verify_fused_kernel(const hip_bfloat16* __restrict__ qkvz, const float* __restrict__ conv_w,
                             const float* __restrict__ ab, const float* __restrict__ ssm_a,
@@ -148,13 +169,13 @@ static __global__ void __launch_bounds__(kThreads, 4)
     {
         const std::int64_t channel_q = static_cast<std::int64_t>(qk_head) * kStateDim + thread;
         const bool record_qk         = state_tile == 0 && value_head < static_cast<std::uint32_t>(kQkHeadCount);
-        fused_conv_scan(xs, conv_w, channel_q, history, &query_raw[0][0], kStateDim, thread,
-                        record_qk ? conv_record + record_base + channel_q : nullptr, valid);
+        fused_conv_scan<Tree4>(xs, conv_w, channel_q, history, &query_raw[0][0], kStateDim, thread,
+                               record_qk ? conv_record + record_base + channel_q : nullptr, valid);
         // k block starts at qkvz column kKeyDim, v block at 2 * kKeyDim.
         const std::int64_t channel_k =
             static_cast<std::int64_t>(gdn_dims::kKeyDim) + channel_q;
-        fused_conv_scan(xs, conv_w, channel_k, history, &key_raw[0][0], kStateDim, thread,
-                        record_qk ? conv_record + record_base + channel_k : nullptr, valid);
+        fused_conv_scan<Tree4>(xs, conv_w, channel_k, history, &key_raw[0][0], kStateDim, thread,
+                               record_qk ? conv_record + record_base + channel_k : nullptr, valid);
     }
     if constexpr (Fast) {
         // One value channel per 8 lanes: threads 0,8,...,120 own columns 0..15, so the value scan is
@@ -164,15 +185,15 @@ static __global__ void __launch_bounds__(kThreads, 4)
             const std::int64_t channel_v = 2 * static_cast<std::int64_t>(gdn_dims::kKeyDim) +
                                            static_cast<std::int64_t>(value_head) * kStateDim +
                                            static_cast<std::int64_t>(tile_dv) + vcol;
-            fused_conv_scan(xs, conv_w, channel_v, history, &value_raw[0][0], kBlockDv, vcol,
-                            conv_record + record_base + channel_v, valid);
+            fused_conv_scan<Tree4>(xs, conv_w, channel_v, history, &value_raw[0][0], kBlockDv, vcol,
+                                   conv_record + record_base + channel_v, valid);
         }
     } else if (thread < kBlockDv) {
         const std::int64_t channel_v = 2 * static_cast<std::int64_t>(gdn_dims::kKeyDim) +
                                        static_cast<std::int64_t>(value_head) * kStateDim +
                                        static_cast<std::int64_t>(tile_dv) + thread;
-        fused_conv_scan(xs, conv_w, channel_v, history, &value_raw[0][0], kBlockDv, thread,
-                        conv_record + record_base + channel_v, valid);
+        fused_conv_scan<Tree4>(xs, conv_w, channel_v, history, &value_raw[0][0], kBlockDv, thread,
+                               conv_record + record_base + channel_v, valid);
     }
     __syncthreads();
 
@@ -218,6 +239,9 @@ static __global__ void __launch_bounds__(kThreads, 4)
 
     const int local_dv  = warp * kDvPerWarp;
     const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
+    // Tree4: the state tile right after column 0, the fork point of the two branches. Kept in
+    // registers only in the tree instantiation, so the chain path is unchanged.
+    [[maybe_unused]] float state_fork[kDvPerWarp][kQkPerLane];
     // The recurrence is serial in `token` (every step reads the state the previous one wrote), so the
     // only latency that can be hidden is the row/gate fetch of the *next* column. Hoist it: every
     // token's key row, query row, L2 scales, gate and (Fast) value scalar plus its scaled key/query
@@ -284,6 +308,15 @@ static __global__ void __launch_bounds__(kThreads, 4)
         }
 
         float partial[kDvPerWarp];
+        if constexpr (Tree4) {
+            if (token == 3) {  // branch b forks back to the post-column-0 state
+#pragma unroll
+                for (int r = 0; r < kDvPerWarp; ++r) {
+#pragma unroll
+                    for (int c = 0; c < kQkPerLane; ++c) state[r][c] = state_fork[r][c];
+                }
+            }
+        }
         row_partials(state, key, partial);
         const float projection  = gdn_row_sums(partial, lane);
         const float owned_delta = gdn_delta(beta_now, v_r, alpha_now, projection);
@@ -293,6 +326,15 @@ static __global__ void __launch_bounds__(kThreads, 4)
 #pragma unroll
             for (int c = 0; c < kQkPerLane; ++c) {
                 state[r][c] = gdn_update(alpha_now, state[r][c], delta, key[c]);
+            }
+        }
+        if constexpr (Tree4) {
+            if (token == 0) {  // remember the fork point for columns 1, 2 and 3
+#pragma unroll
+                for (int r = 0; r < kDvPerWarp; ++r) {
+#pragma unroll
+                    for (int c = 0; c < kQkPerLane; ++c) state_fork[r][c] = state[r][c];
+                }
             }
         }
 
@@ -327,7 +369,7 @@ bool aligned(const void* pointer, std::uintptr_t alignment) {
 void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float* ab,
                       const float* ssm_a, const float* dt_bias, const GdnStatePool& pool,
                       std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
-                      std::int32_t tokens, hip_bfloat16* core, hipStream_t stream) {
+                      std::int32_t tokens, hip_bfloat16* core, hipStream_t stream, bool tree4) {
     constexpr const char* kOp = "gdn_verify_fused";
     require(aligned(qkvz, 16) && aligned(conv_w, 16) && aligned(ab, 16) && aligned(ssm_a, 4) &&
                 aligned(dt_bias, 4) && aligned(core, 16),
@@ -336,6 +378,7 @@ void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float
             "invalid state pool");
     require(layer >= 0 && layer < gdn_dims::kLayers, kOp, "layer out of range");
     require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
+    require(!tree4 || tokens == 4, kOp, "tree4 needs tokens == 4");
     require(aligned(control, 16), kOp, "control must be a 16-byte aligned device pointer");
     require(aligned(records.conv, 16) && aligned(records.key, 16) && aligned(records.value, 16) &&
                 aligned(records.gate, 16),
@@ -348,14 +391,31 @@ void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float
         const char* value = std::getenv("QWR_W12_OV2_QSA_GDN");
         return value != nullptr && std::atoi(value) != 0;
     }();
+    const bool tree = tree4 && tokens == 4;
     if (fast) {
-        gdn::gdn_verify_fused_kernel<true><<<grid, block, 0, stream>>>(
-            qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
-            records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer, tokens);
+        if (tree) {
+            gdn::gdn_verify_fused_kernel<true, true><<<grid, block, 0, stream>>>(
+                qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
+                records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
+                tokens);
+        } else {
+            gdn::gdn_verify_fused_kernel<true, false><<<grid, block, 0, stream>>>(
+                qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
+                records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
+                tokens);
+        }
     } else {
-        gdn::gdn_verify_fused_kernel<false><<<grid, block, 0, stream>>>(
-            qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
-            records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer, tokens);
+        if (tree) {
+            gdn::gdn_verify_fused_kernel<false, true><<<grid, block, 0, stream>>>(
+                qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
+                records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
+                tokens);
+        } else {
+            gdn::gdn_verify_fused_kernel<false, false><<<grid, block, 0, stream>>>(
+                qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
+                records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
+                tokens);
+        }
     }
     QWR_HIP_CHECK(hipGetLastError());
 }

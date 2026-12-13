@@ -128,8 +128,17 @@ struct QsaKvCache {
     const void* v_hot              = nullptr;
     const void* k_cold             = nullptr;
     const void* v_cold             = nullptr;
+    // T = 4 tree staging row (ORDER II FUTURA, `bool tree4` paths only; null on every other run).
+    // The branch-b slot of the tree writes its K/V here instead of at a sequence position, so it
+    // cannot disturb the row slot 1 (its sibling, same position) already wrote. One row per KV
+    // head per plane, laid out like one page row: [kv_head][row_bytes] for K, then for V.
+    // `ModelState` owns the ~5.7 KB (576 B per Q4_0 layer) backing store.
+    void* k_tree                   = nullptr;
+    void* v_tree                   = nullptr;
 
     [[nodiscard]] constexpr std::int32_t pages() const noexcept { return cold_pages + hot_pages; }
+    // Staged-index position of the tree row: one past the last real position.
+    [[nodiscard]] constexpr std::int32_t tree_position() const noexcept { return capacity_tokens; }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -148,26 +157,46 @@ void qsa_qk_norm_rope(const qsa_bf16* qkv, const float* q_norm, const float* k_n
 // ---------------------------------------------------------------------------------------------
 // k: bf16 [T][2][256] (ld 512); v: bf16 rows with v + t * v_ld + head * 256 (v_ld = 9216 to read
 // in place from qkv). Writes token t's K/V at positions[t].
+//
+// `tree4` (ORDER II FUTURA, default OFF; native MTP 2-branch tree
+// [slot0=root, slot1=d0_a, slot2=d1_a, slot3=d0_b] with T == 4): slots 0, 1, 2 land at
+// positions[0..2] as usual and slot 3 lands at the staged index cache.tree_position() instead of
+// its own position, because it shares slot 1's position (its sibling) and must not overwrite the
+// row slot 1 wrote. qsa_commit_tree4 promotes the staged row when branch b is accepted. Every
+// other width and the default tree4 == false path are unchanged.
 void qsa_kv_append(const QsaKvCache& cache, const qsa_bf16* k, const qsa_bf16* v, std::int64_t v_ld,
-                   const std::int32_t* positions, std::int32_t tokens, hipStream_t stream);
+                   const std::int32_t* positions, std::int32_t tokens, hipStream_t stream,
+                   bool tree4 = false);
 
 // Fused Q/K RMSNorm + RoPE + paged KV append: one workgroup per token, so the layer pays one
-// launch instead of two. `k_scratch` is unused for Q4_0/BF16 (kept for the ABI).
+// launch instead of two. `k_scratch` is unused for Q4_0/BF16 (kept for the ABI). `tree4` stages the
+// T = 4 tree's branch-b row exactly like qsa_kv_append.
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const qsa_bf16* qkv, const float* q_norm,
                                 const float* k_norm, const std::int32_t* positions,
                                 std::int32_t tokens, qsa_bf16* q_out, qsa_bf16* k_scratch,
-                                hipStream_t stream);
+                                hipStream_t stream, bool tree4 = false);
 
 // Same fused kernel over the three projection outputs directly (no packed qkv buffer):
 // q is [T][q_ld] with head h's query at h * 2 * 256 (the gate follows it, read only by the
 // attention kernel), k is [T][k_ld] with kv head h at h * 256, v likewise [T][v_ld].
-// k_out may be null (the paged cache is the only consumer of the normalized key).
+// k_out may be null (the paged cache is the only consumer of the normalized key). `tree4` stages
+// the T = 4 tree's branch-b row exactly like qsa_kv_append.
 void qsa_qk_norm_rope_kv_append_split(const QsaKvCache& cache, const qsa_bf16* q,
                                       std::int32_t q_ld, const qsa_bf16* k, std::int32_t k_ld,
                                       const qsa_bf16* v, std::int32_t v_ld, const float* q_norm,
                                       const float* k_norm, const std::int32_t* positions,
                                       std::int32_t tokens, qsa_bf16* q_out, qsa_bf16* k_out,
-                                      hipStream_t stream);
+                                      hipStream_t stream, bool tree4 = false);
+
+// Promotes the staged T = 4 tree row: when *branch_mode_dev == 1 the row staged at
+// cache.tree_position() (slot d0_b) is copied to position pos0_dev[0] + 1, i.e. the branch-b child
+// takes slot d0_a's place in the committed sequence; *branch_mode_dev == 0 (chain d0_a -> d1_a was
+// accepted) is a no-op. Both inputs are device scalars, so the promotion stays graph-capturable.
+// The indexer block key of the promoted position is re-derived by the next indexer_prepare pass
+// (a block key only publishes once its four raw keys are complete), so nothing here touches the
+// indexer ring or block keys.
+void qsa_commit_tree4(QsaKvCache& kv, const std::int32_t* pos0_dev,
+                      const std::int32_t* branch_mode_dev, hipStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -234,6 +263,14 @@ void indexer_score_topk(const qsa_bf16* q_idx, const qsa_bf16* block_keys,
 // blocks' K/V rows once into VRAM (workspace) before the split kernel reads them, so the cold KV
 // tier is fetched once per block instead of once per row. Only used when the cache has a cold tier
 // (with every page hot the L2 already dedups the repeats) and Q4_0. Set QWR_QSA_UNION=0 to bypass.
+//
+// `tree4` (ORDER II FUTURA, default OFF; T == 4 tree rows, see qsa_kv_append): slot 3 is the
+// branch-b sibling of slot 1 and sits at the same position, so it must not read the row slot 1
+// wrote there. Row 3 therefore attends to the cache keys [0, positions[3]) plus the staged row at
+// cache.tree_position(): its key list is the one of position positions[3] - 1 with the staged row
+// appended as the last key, i.e. exactly "0..p0 plus its own key", and the cache rows at
+// positions[3] (slot 1) and positions[3] + 1 (slot 2) are masked out. Rows 0..2 are untouched.
+// Requires the split path (tokens == 4 always takes it) and cache.k_tree / cache.v_tree.
 [[nodiscard]] std::int32_t qsa_attention_splits(std::int32_t tokens);
 [[nodiscard]] std::size_t qsa_attention_workspace_bytes(std::int32_t max_tokens);
 
@@ -241,7 +278,7 @@ void qsa_attention(const QsaKvCache& cache, const qsa_bf16* q, const qsa_bf16* q
                    const std::int32_t* positions, const std::int32_t* selected,
                    const std::int32_t* counts, std::int32_t tokens, void* workspace,
                    std::size_t workspace_bytes, qsa_bf16* out, hipStream_t stream,
-                   std::int32_t gate_ld = kQsaQkvLd);
+                   std::int32_t gate_ld = kQsaQkvLd, bool tree4 = false);
 
 // Validation variant: identical math, FP32 output (post-gate) with no final BF16 rounding. Used by
 // tests/test_qsa.cpp to compare against an FP64 CPU oracle at 1e-4 relative rms.

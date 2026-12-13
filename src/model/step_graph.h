@@ -108,6 +108,11 @@ private:
     bool sampled_dflash_    = false;
     float temperature_      = 0.0f;
     std::int32_t mtp_k_ = 1;  // QWR_MTP_K drafts per round (1..kMtpDrafts); the verifier uses T=k+1
+    // QWR_MTP_TREE4=1 (default OFF, requires QWR_MTP=1 and the fused GDN verify): exact T=4
+    // two-branch native MTP tree. Slots [0=root, 1=d0_a, 2=d1_a, 3=d0_b]; d0_a and d0_b are two
+    // distinct draws from one MTP distribution (no extra MTP layer) and the verifier accepts against
+    // the target's per-column distributions. mtp_k_ becomes 3 so the round verifies at T=4.
+    bool tree4_ = false;
     // QWR_W12_MOON_SHORTHEAD=1 keeps the target verify on the full dims::kVocab head but runs the
     // draft-only lm_head over the first `draft_vocab_` rows (QWR_DRAFT_VOCAB, default 32768, rounded
     // down to 128). 0 means the master full-vocabulary draft path.

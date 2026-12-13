@@ -55,6 +55,18 @@ struct alignas(16) StepScratch {
     std::int32_t accept_done;
     std::int32_t argmax_done[kStepMaxTokens];
     unsigned long long argmax_key[kStepMaxTokens];
+    // QWR_MTP_TREE4 (default OFF) branch marker, written on the device by the tree verifier:
+    //   0 = the committed path is record columns [0, commit) (branch A, or a non-tree round),
+    //   1 = the committed path is columns [0, 3] (branch B: d0_b committed at p0+1).
+    // It reaches gdn_fold_tree4 / qsa_commit_tree4 / ple_fold_tree4 and the MTP transition, whose
+    // accepted-row index is 3 (not `accepted`) on branch B.
+    std::int32_t branch_mode;
+    std::int32_t tree_pad;
+    // Contiguous drafter positions (p0 + t) for a tree round. The target's tree layout duplicates
+    // position p0+1 for slot 3, which the MTP layer's own KV append and indexer cannot express
+    // (both assume positions[t] = positions[0] + t), so the drafter batch is laid out
+    // consecutively; only the draft proposal (never the emitted stream) sees that layout.
+    std::int32_t mtp_positions[kStepMaxTokens];
 };
 
 struct alignas(16) StepDraftDists {
@@ -484,7 +496,7 @@ void step_finish_single(const StepInDev* in, StepOutDev* out, hipStream_t s);
 void step_logit_gaps(const float* logits, std::int32_t rows, StepOutDev* out, hipStream_t s);
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, hipStream_t s);
 void step_mtp_transition(const StepInDev* in, const StepOutDev* out, std::int32_t T,
-                         StepScratch* scratch, hipStream_t s);
+                         StepScratch* scratch, hipStream_t s, bool tree4 = false);
 void step_draft_dist_reset(kernels::DraftDistribution* dist, hipStream_t s);
 void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hipStream_t s);
 // Select accepted row A of the MTP QSA staging (X_mtp -> x_ar, plus q/gate/q_idx rows and inj[A]
@@ -493,9 +505,45 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hip
 // writes) or the packed ws.qkv with 9216 (GGUF; its first 8192 columns are the same gate).
 void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, std::int32_t gate_ld,
                          hip_bfloat16* q_idx, float* inj, const float* x_mtp,
-                         const StepOutDev* out, float* x_ar, hipStream_t s);
+                         const StepOutDev* out, float* x_ar, hipStream_t s, bool tree4 = false,
+                         const StepScratch* scratch = nullptr);
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
                      std::int32_t slot, hipStream_t s);
+
+// ---- QWR_MTP_TREE4 (default OFF): exact T=4 two-branch tree --------------------------------
+//
+// Host-side, capture-time switch. The verify body builds a different kernel sequence for the tree
+// round (tree-aware GDN/QSA verify, replicate-row QSA indexer, staged KV row), so the flag is set
+// immediately before the 40-layer body of a sampled T=4 tree round and cleared right after it. It is
+// a plain host bool (capture records the sequence it selects); every other width/mode sees the
+// unmodified master sequence.
+void step_set_tree4_verify(bool on);
+[[nodiscard]] bool step_tree4_verify();
+
+// Slot 3 shares slot 1's query position (p0+1), so it must attend the same key range. Scoring row
+// 1's rotated indexer query a second time reproduces row 1's block selection exactly (the selection
+// is a pure function of the query row, the block keys and the position), which is what the staged
+// row needs; the copy is 1 KiB of q_idx.
+void step_tree4_mirror_idx_row(hip_bfloat16* q_idx, std::int32_t src_row, std::int32_t dst_row,
+                               hipStream_t s);
+
+// Second root-level sibling: draw d0_b ~ q0 \ {d0_a} from the *same* MTP distribution that produced
+// d0_a (zero extra MTP layer calls). q0 is already normalized, so the renormalized support is
+// q0(x) / (1 - q0(d0_a)) for x != d0_a, and the inverse-CDF pick uses the counter RNG at the
+// proposal's absolute position with kSamplePurposeSpeculativeBonus (a key the exact verifier never
+// consumes). `out_id` receives the sibling draft.
+void step_tree4_sibling_sample(const kernels::DraftDistribution* q0, const std::int32_t* exclude_id,
+                               const std::int32_t* position,
+                               const kernels::SamplingConfig* config, std::int32_t* out_id,
+                               hipStream_t s);
+
+// PLE conv-state fold for a tree round: n = clamp(*n_commit, 0, max_commit) rows of c_record are
+// committed. branch_mode == 0 folds rows [0, n) exactly like ple_fold; branch_mode == 1 folds
+// record rows [0, 3] (slot 0 at p0, slot 3 = d0_b at p0+1) — the non-contiguous committed path of
+// branch B, which the deployed fold cannot express because it always takes a prefix.
+void step_ple_fold_tree4(hip_bfloat16* conv_state, const hip_bfloat16* c_record,
+                         const std::int32_t* n_commit, const std::int32_t* branch_mode,
+                         std::int32_t max_commit, hipStream_t s);
 
 // Fused raw-greedy T=1 argmax + finish (+ optional MTP transition), one workgroup.
 void step_greedy_decode_1(const float* logits, std::int32_t vocab, const StepInDev* in,

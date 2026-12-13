@@ -110,4 +110,11 @@ void linear_q(const Bf16* x, std::int32_t tokens, const QWeight& weight,
 // does not fit; the caller then uses linear_q().
 bool router_gemv_wide(const QWeight& weight, const Bf16* x, float* out, hipStream_t stream);
 
+// QWR_SUP7_ROUTER_GATE=1 (default OFF): fused router + shared-expert gate dot product for T = 2..6.
+// Appends 1 CTA to gemv_float_wide_batch_kernel so ws.shexp_gate[0..T-1] is computed from the
+// already-staged LDS activations while the router runs, eliminating 40 gr_gate_f32 launches/round.
+bool router_gate_batch(const QWeight& router_w, const float* shared_gate_w, const Bf16* x,
+                       std::int32_t tokens, float* router_out, float* shexp_gate_out,
+                       hipStream_t stream);
+
 }  // namespace qwr::kernels

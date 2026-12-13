@@ -106,11 +106,22 @@ __global__ void logit_gaps_kernel(const float* logits, StepOutDev* out) {
 }
 
 __global__ void mtp_transition_kernel(const StepInDev* in, const StepOutDev* out, int32_t T,
-                                      StepScratch* scratch) {
-    const int32_t A = out->accepted;
-    const int j     = int(threadIdx.x);
-    if (j < T) scratch->alignment_ids[j] = j < A ? in->tokens[j + 1] : out->anchor;
+                                      StepScratch* scratch, int32_t tree4) {
+    // Branch B (QWR_MTP_TREE4) commits record rows [0, 3] with accepted == 1 (anchor@p0 -> d0_b@p0+1
+    // -> bonus@p0+2). The next-token alignment for row 0 is d0_b (in->tokens[3]), for row 3 is
+    // out->anchor, and the bridge/AR positions advance by accepted == 1 (NOT row index 3!).
+    const bool branch_b = (tree4 != 0 && scratch->branch_mode != 0);
+    const int32_t A     = out->accepted;
+    const int j         = int(threadIdx.x);
+    if (j < T) {
+        if (branch_b) {
+            scratch->alignment_ids[j] = (j == 0) ? in->tokens[3] : out->anchor;
+        } else {
+            scratch->alignment_ids[j] = j < A ? in->tokens[j + 1] : out->anchor;
+        }
+    }
     if (j < kMtpDrafts) scratch->ar_positions[j] = in->positions[0] + A + 1 + j;
+    if (j < kStepMaxTokens) scratch->mtp_positions[j] = in->positions[0] + j;
     if (j == 0) scratch->bridge_pos = in->positions[0] + A;
 }
 
@@ -133,7 +144,8 @@ __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, fl
 
 __global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
                                       hip_bfloat16* q_idx, float* inj, const float* x_mtp,
-                                      const StepOutDev* out, float* x_ar) {
+                                      const StepOutDev* out, float* x_ar, int32_t tree4,
+                                      const StepScratch* scratch) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     constexpr int kXVecs    = dims::kStreamHidden / 4;
@@ -141,7 +153,10 @@ __global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* gate, int32
     constexpr int kGateVecs = dims::kQsaQProjRows / 8;
     const int gate_row_v    = gate_ld / 8;
     constexpr int kIdxVecs  = (dims::kIndexerHeads * dims::kIndexerHeadDim) / 8;
-    const int32_t A = kernels::pdl_coherent(out)->accepted;
+    const std::int32_t out_accepted = kernels::pdl_coherent(out)->accepted;
+    // Branch B commits rows [0, 3]: the staged row that must reach row 0 is slot 3.
+    const int32_t A =
+        (tree4 != 0 && kernels::pdl_coherent(scratch)->branch_mode != 0) ? 3 : out_accepted;
     const int tid   = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
     if (tid < kXVecs) {
         reinterpret_cast<float4*>(x_ar)[tid] =
@@ -173,9 +188,96 @@ __global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* gate, int32
     }
 }
 
+// ---- QWR_MTP_TREE4 device glue --------------------------------------------------------------
+//
+// Slot 3 (d0_b) shares slot 1's query position p0+1. The indexer scores a query row against the
+// block keys and its own position only, so copying slot 1's rotated indexer query into row 3 makes
+// the shared partial/finalize route produce row 1's selection for row 3 exactly, instead of scoring
+// an uninitialised row. 4 indexer heads x 128 = 512 bf16 = 1 KiB per row.
+__global__ void tree4_mirror_idx_row_kernel(hip_bfloat16* q_idx, int32_t src_row,
+                                            int32_t dst_row) {
+    constexpr int kIdxRowVecs = (dims::kIndexerHeads * dims::kIndexerHeadDim) / 8;  // uint4
+    const int i = int(threadIdx.x);
+    if (i >= kIdxRowVecs) return;
+    auto* dst = reinterpret_cast<uint4*>(q_idx + std::size_t(dst_row) * kIdxRowVecs * 8);
+    const auto* src =
+        reinterpret_cast<const uint4*>(q_idx + std::size_t(src_row) * kIdxRowVecs * 8);
+    dst[i] = src[i];
+}
+
+// Second root-level sibling from the same MTP distribution: d0_b ~ q0 \ {d0_a}, renormalized over
+// the retained support. One thread; the support is already sorted and normalized, so the inverse-CDF
+// walk is the plain sampler's comparison over the renormalized mass.
+__global__ void tree4_sibling_sample_kernel(const kernels::DraftDistribution* q0,
+                                            const std::int32_t* exclude_id,
+                                            const std::int32_t* position,
+                                            const kernels::SamplingConfig* config,
+                                            std::int32_t* out_id) {
+    if (threadIdx.x != 0) return;
+    const kernels::DraftDistribution& d = *q0;
+    const int n  = d.n < kernels::kDraftSupport ? d.n : kernels::kDraftSupport;
+    const int ex = *exclude_id;
+    int pick     = n > 0 ? d.ids[0] : ex;
+    float mass   = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        if (d.ids[j] != ex) mass += d.probs[j];
+    }
+    if (n > 1 && mass > 0.0f) {
+        const float u    = kernels::spec_uniform(config->seed, *position,
+                                                 kernels::kSamplePurposeSpeculativeBonus);
+        const float goal = u * mass;
+        float acc        = 0.0f;
+        int chosen       = -1;
+        int last         = -1;
+        for (int j = 0; j < n; ++j) {
+            if (d.ids[j] == ex) continue;
+            last = d.ids[j];
+            acc += d.probs[j];
+            chosen = d.ids[j];
+            if (goal < acc) break;
+        }
+        if (chosen >= 0) pick = chosen;
+        else if (last >= 0) pick = last;
+    }
+    *out_id = pick;
+}
+
+// PLE conv fold for a tree round. The deployed fold commits c_record rows [0, n) (a prefix); branch B
+// commits rows [0, 3] instead, so the last kPleConvState rows of (state || committed rows) have to be
+// selected by an explicit row map. One workgroup-chunk per (i, 8-channel) unit, exactly the deployed
+// fold's copy granularity.
+__global__ void ple_fold_tree4_kernel(hip_bfloat16* conv_state, const hip_bfloat16* c_record,
+                                      const std::int32_t* n_commit,
+                                      const std::int32_t* branch_mode, int32_t max_commit) {
+    constexpr int kChunks = dims::kStreamHidden / 8;
+    const int chunk       = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (chunk >= kChunks) return;
+    int n = *n_commit;
+    n     = n < 0 ? 0 : (n > max_commit ? max_commit : n);
+    if (n == 0) return;
+    const bool branch_b = *branch_mode != 0;
+    const int ch0       = chunk * 8;
+#pragma unroll
+    for (int i = 0; i < dims::kPleConvState; ++i) {
+        const int j = n + i;
+        uint4 val;
+        if (j < dims::kPleConvState) {
+            val = *reinterpret_cast<const uint4*>(conv_state + j * dims::kStreamHidden + ch0);
+        } else {
+            // Offset within the committed path: branch B is [slot 0, slot 3].
+            int off = j - dims::kPleConvState;
+            int row = (branch_b && off > 0) ? 3 : off;
+            if (row >= max_commit) row = max_commit - 1;
+            if (row < 0) row = 0;
+            val = *reinterpret_cast<const uint4*>(c_record +
+                                                  std::size_t(row) * dims::kStreamHidden + ch0);
+        }
+        *reinterpret_cast<uint4*>(conv_state + i * dims::kStreamHidden + ch0) = val;
+    }
+}
+
 __global__ void ar_advance_kernel(const float* src, float* dst, StepOutDev* out,
-                                  StepScratch* scratch, int32_t slot) {
-    if (dst != nullptr && src != nullptr) {
+                                  StepScratch* scratch, int32_t slot) {    if (dst != nullptr && src != nullptr) {
         const float4* s = reinterpret_cast<const float4*>(src);
         float4* d       = reinterpret_cast<float4*>(dst);
         for (int t = int(threadIdx.x) + int(blockIdx.x) * int(blockDim.x);
@@ -1176,8 +1278,8 @@ void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_mtp_transition(const StepInDev* in, const StepOutDev* out, int32_t T,
-                         StepScratch* scratch, hipStream_t s) {
-    mtp_transition_kernel<<<1, 32, 0, s>>>(in, out, T, scratch);
+                         StepScratch* scratch, hipStream_t s, bool tree4) {
+    mtp_transition_kernel<<<1, 32, 0, s>>>(in, out, T, scratch, tree4 ? 1 : 0);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_draft_dist_reset(kernels::DraftDistribution* dist, hipStream_t s) {
@@ -1190,7 +1292,8 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hip
 }
 void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
                          hip_bfloat16* q_idx, float* inj, const float* x_mtp,
-                         const StepOutDev* out, float* x_ar, hipStream_t s) {
+                         const StepOutDev* out, float* x_ar, hipStream_t s, bool tree4,
+                         const StepScratch* scratch) {
     // The gate is the q-projection output: ws.q_stage (row stride 8192) on the EXL3 path, or the
     // first 8192 columns of the packed ws.qkv (row stride 9216) on the GGUF path. Only those two
     // staging layouts exist, so reject a mismatched stride instead of reading the wrong row.
@@ -1198,13 +1301,49 @@ void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
         throw std::invalid_argument(
             "step_select_mtp_qsa: gate row stride must be q_stage 8192 or packed qkv 9216");
     }
-    select_mtp_qsa_kernel<<<15, 256, 0, s>>>(q, gate, gate_ld, q_idx, inj, x_mtp, out, x_ar);
+    select_mtp_qsa_kernel<<<15, 256, 0, s>>>(q, gate, gate_ld, q_idx, inj, x_mtp, out, x_ar,
+                                             tree4 ? 1 : 0, scratch);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
                      int32_t slot, hipStream_t s) {
     const bool copy = dst != nullptr && src != nullptr;
     ar_advance_kernel<<<copy ? 4 : 1, copy ? 256 : 32, 0, s>>>(src, dst, out, scratch, slot);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+namespace {
+// Capture-time switch for the tree-shaped verify body (see step_kernels.h). Plain host state: the
+// graph records whichever sequence the flag selects at capture time.
+bool g_tree4_verify = false;
+}  // namespace
+
+void step_set_tree4_verify(bool on) { g_tree4_verify = on; }
+bool step_tree4_verify() { return g_tree4_verify; }
+
+void step_tree4_mirror_idx_row(hip_bfloat16* q_idx, int32_t src_row, int32_t dst_row,
+                               hipStream_t s) {
+    tree4_mirror_idx_row_kernel<<<1, 32, 0, s>>>(q_idx, src_row, dst_row);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void step_tree4_sibling_sample(const kernels::DraftDistribution* q0,
+                               const std::int32_t* exclude_id, const std::int32_t* position,
+                               const kernels::SamplingConfig* config, std::int32_t* out_id,
+                               hipStream_t s) {
+    tree4_sibling_sample_kernel<<<1, 32, 0, s>>>(q0, exclude_id, position, config, out_id);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void step_ple_fold_tree4(hip_bfloat16* conv_state, const hip_bfloat16* c_record,
+                         const std::int32_t* n_commit, const std::int32_t* branch_mode,
+                         int32_t max_commit, hipStream_t s) {
+    if (conv_state == nullptr || c_record == nullptr) return;
+    constexpr int kThreadsFold = 128;
+    constexpr int kChunks      = dims::kStreamHidden / 8;
+    const int blocks           = (kChunks + kThreadsFold - 1) / kThreadsFold;
+    ple_fold_tree4_kernel<<<blocks, kThreadsFold, 0, s>>>(conv_state, c_record, n_commit,
+                                                          branch_mode, max_commit);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_greedy_decode_1(const float* logits, std::int32_t vocab, const StepInDev* in,
@@ -1483,10 +1622,117 @@ __launch_bounds__(kMtpFcThreads) __global__ void mtp_fc_rows_kernel(
     }
 }
 
+// QWR_SUP3_MTP_FC=1 (default OFF): 16 B uint4 coalesced weight + chunked LDS staging for
+// mtp_fc_rows (G <= 4, S in {1,4}, k % 256 == 0). Replaces 2-byte scalar BF16 loads with 512 B
+// coalesced warp bursts while keeping the exact lane-strided summation order (0/96 bit-identical).
+template <int G, int S>
+__launch_bounds__(kMtpFcThreads) __global__ void mtp_fc_rows_wide_kernel(
+    const hip_bfloat16* __restrict__ w, const hip_bfloat16* __restrict__ x,
+    hip_bfloat16* __restrict__ out, std::int32_t k, std::int32_t n) {
+    static_assert(S == 1 || S == 4);
+    static_assert(G >= 1 && G <= 4);
+    constexpr int kRows  = G * S;
+    constexpr int kChunk = 256;  // 32 lanes * 8 BF16 (16 B uint4 per lane = 512 B burst)
+    __shared__ float sx[kRows][kChunk];
+    __shared__ float sw[kMtpFcWarps][kChunk];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row  = static_cast<int>(blockIdx.x) * kMtpFcWarps + warp;
+    const hip_bfloat16* wr = w + static_cast<std::int64_t>(row) * k;
+
+    float acc[kRows];
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) acc[j] = 0.0f;
+
+    for (std::int32_t base = 0; base < k; base += kChunk) {
+        // Cooperatively stage [kRows][kChunk] BF16 -> F32 into LDS using uint4 loads.
+        constexpr int kVecPerRow = kChunk / 8;  // 32 uint4 per row
+        constexpr int kTotalVec  = kRows * kVecPerRow;
+        for (int idx = tid; idx < kTotalVec; idx += kMtpFcThreads) {
+            const int r = idx / kVecPerRow;
+            const int c = (idx - r * kVecPerRow) * 8;
+            const uint4 raw = *reinterpret_cast<const uint4*>(
+                x + static_cast<std::int64_t>(r) * k + base + c);
+            auto unpack = [](std::uint32_t u, float& a, float& b) {
+                a = __uint_as_float((u & 0xFFFFu) << 16);
+                b = __uint_as_float(u & 0xFFFF0000u);
+            };
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            unpack(raw.x, f0, f1);
+            unpack(raw.y, f2, f3);
+            unpack(raw.z, f4, f5);
+            unpack(raw.w, f6, f7);
+            *reinterpret_cast<float4*>(&sx[r][c])     = make_float4(f0, f1, f2, f3);
+            *reinterpret_cast<float4*>(&sx[r][c + 4]) = make_float4(f4, f5, f6, f7);
+        }
+        if (row < n) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(wr + base + lane * 8);
+            auto unpack = [](std::uint32_t u, float& a, float& b) {
+                a = __uint_as_float((u & 0xFFFFu) << 16);
+                b = __uint_as_float(u & 0xFFFF0000u);
+            };
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            unpack(raw.x, f0, f1);
+            unpack(raw.y, f2, f3);
+            unpack(raw.z, f4, f5);
+            unpack(raw.w, f6, f7);
+            *reinterpret_cast<float4*>(&sw[warp][lane * 8])     = make_float4(f0, f1, f2, f3);
+            *reinterpret_cast<float4*>(&sw[warp][lane * 8 + 4]) = make_float4(f4, f5, f6, f7);
+        }
+        __syncthreads();
+        if (row < n) {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int col  = lane + 32 * t;
+                const float wv = sw[warp][col];
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    acc[r] += wv * sx[r][col];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (row >= n) return;
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if constexpr (S == 4) {
+            const float sum = kernels::warp_sum4(acc[g * 4], acc[g * 4 + 1], acc[g * 4 + 2],
+                                                 acc[g * 4 + 3], lane);
+            if ((lane & 7) == 0) {
+                const std::int64_t r = static_cast<std::int64_t>(g) * 4 + (lane >> 3);
+                out[r * n + row] = kernels::bf16_from_float(sum);
+            }
+        } else {
+            const float sum = kernels::warp_sum(acc[g]);
+            if (lane == 0) {
+                out[static_cast<std::int64_t>(g) * n + row] = kernels::bf16_from_float(sum);
+            }
+        }
+    }
+}
+
+bool sup3_mtp_fc_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_SUP3_MTP_FC");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 template <int G, int S>
 void launch_mtp_fc(const hip_bfloat16* w, const hip_bfloat16* x, hip_bfloat16* out,
                    std::int32_t n, std::int32_t k, hipStream_t s) {
     const unsigned grid = static_cast<unsigned>((n + kMtpFcWarps - 1) / kMtpFcWarps);
+    if constexpr (G <= 4) {
+        if (sup3_mtp_fc_enabled() && (k % 256) == 0) {
+            mtp_fc_rows_wide_kernel<G, S><<<grid, kMtpFcThreads, 0, s>>>(w, x, out, k, n);
+            QWR_HIP_CHECK(hipGetLastError());
+            return;
+        }
+    }
     mtp_fc_rows_kernel<G, S><<<grid, kMtpFcThreads, 0, s>>>(w, x, out, k, n);
     QWR_HIP_CHECK(hipGetLastError());
 }
