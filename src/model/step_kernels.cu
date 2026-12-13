@@ -783,7 +783,8 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
     const kernels::SamplingConfig* __restrict__ cfg,
     const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
-    int32_t slot, int32_t num_tiles, int32_t tile_len, int32_t mode, bool pair_root) {
+    int32_t slot, int32_t num_tiles, int32_t tile_len, int32_t mode, bool pair_root,
+    bool overlay_b) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     logits = kernels::pdl_coherent(logits);
@@ -938,10 +939,9 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     __syncthreads();
     if (tid != 0) { return; }
 
-    // The branch-B verifier currently reuses A's sparse index and has no
-    // penalty overlay. Restrict this experiment to the dense, unpenalized path.
-    if (pair_root && dist && *position < 2044 && c.presence_penalty == 0.f &&
-        c.frequency_penalty == 0.f && sidx[1] >= 0 && sidx[1] < vocab) {
+    if (pair_root && dist && *position < 2044 &&
+        (overlay_b || (c.presence_penalty == 0.f && c.frequency_penalty == 0.f)) &&
+        sidx[1] >= 0 && sidx[1] < vocab) {
         out->mtp_drafts[slot] = scratch->ar_token[slot] = sidx[0];
         dist->n = 1;
         dist->ids[0] = sidx[0];
@@ -1518,11 +1518,15 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
             if (ntiles > cm1::kTilesMax) ntiles = cm1::kTilesMax;
             sampled_draft_scan_kernel<<<unsigned(ntiles), cm1::kThreads, 0, s>>>(
                 logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
-                dist, slot, ntiles, tile_len, /*mode=*/1, false);
+                dist, slot, ntiles, tile_len, /*mode=*/1, false, false);
             QWR_HIP_CHECK(hipGetLastError());
+            static const bool overlay_b = [] {
+                const char* v = std::getenv("QWR_ASTRA_OVERLAY");
+                return v && std::atoi(v) == 1;
+            }();
             sampled_draft_scan_kernel<<<1u, cm1::kThreads, 0, s>>>(
                 logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
-                dist, slot, ntiles, tile_len, /*mode=*/2, pair_root);
+                dist, slot, ntiles, tile_len, /*mode=*/2, pair_root, overlay_b);
             QWR_HIP_CHECK(hipGetLastError());
             return;
         }

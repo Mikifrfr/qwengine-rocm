@@ -229,7 +229,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     const float* logits, const std::int32_t* drafts, const std::int32_t* current_extent,
     const SamplingConfig* config, std::int32_t token_domain, std::int32_t physical_rows,
     std::int32_t k, std::int32_t num_tiles, std::int32_t exact, std::int32_t target_support,
-    SamplingWorkspace workspace) {
+    SamplingWorkspace workspace, bool sibling) {
     const int col  = static_cast<int>(blockIdx.y);
     const int tile = static_cast<int>(blockIdx.x);
     // A fixed-width tree supplies no dynamic extent. Its base position
@@ -279,7 +279,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         if (v < t_end) {
             const float raw = logits[base + v];
             const float adjusted =
-                penalties ? (exact ? spec_adjusted_logit_exact(raw, v, cfg, drafts, col)
+                penalties ? (exact ? spec_adjusted_logit_exact(raw, v, cfg, drafts, sibling ? 1 : col)
                                    : sampling_adjusted_logit(raw, v, cfg, drafts, col))
                           : raw;
             key = sampling_sort_key(adjusted, v);
@@ -798,7 +798,7 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
     // every column past the first read outside a compact buffer.
     speculative_sampling_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
         logits, drafts, current_extent, config, token_domain, token_domain, k, num_tiles,
-        exact ? 1 : 0, target_support, scratch);
+        exact ? 1 : 0, target_support, scratch, false);
     QWR_HIP_CHECK(hipGetLastError());
     const dim3 final_grid(1u, static_cast<unsigned int>(cols));
     speculative_sampling_group_finalize_kernel<<<final_grid, kSamplerGroupBlock, 0, stream>>>(
@@ -967,7 +967,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree4_finalize
             }
         } else if (pair) {
             term = root;
-            if (root == db && cfg.presence_penalty == 0.f && cfg.frequency_penalty == 0.f) {
+            if (root == db) {
                 a = 1;
                 branch = 1;
                 term = spec_pick_bonus(sh_idx[3], sh_prob[3], sh_n[3],
@@ -1049,7 +1049,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree4_finalize
 __launch_bounds__(kSamplerBlock) __global__ void speculative_tree4_partial_f4_kernel(
     const float* __restrict__ logits, const std::int32_t* __restrict__ drafts,
     const SamplingConfig* __restrict__ config, std::int32_t token_domain, std::int32_t num_tiles,
-    std::int32_t target_support, SamplingWorkspace workspace) {
+    std::int32_t target_support, SamplingWorkspace workspace, bool overlay_b) {
     const int col  = static_cast<int>(blockIdx.y);
     const int tile = static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x);
@@ -1058,7 +1058,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree4_partial_f4_ke
     const SamplingConfig cfg = *config;
     const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
     const int cap            = min(target_support, token_domain);
-    const int overlay_col    = (col == 3) ? 0 : col;
+    // The logical prefix of p3 contains exactly the sibling, not A or its child.
+    const int overlay_col    = (col == 3) ? int(overlay_b) : col;
+    if (col == 3 && overlay_b) drafts += 2;
 
     const float* row  = logits + static_cast<std::int64_t>(col) * token_domain;
     int tile_len      = (token_domain + num_tiles - 1) / num_tiles;
@@ -1155,26 +1157,31 @@ void speculative_accept_tree4(const float* logits, const std::int32_t* drafts,
         const char* v = std::getenv("QWR_ASTRA_PAIR");
         return v && std::atoi(v) == 1;
     }();
+    static const bool overlay_b = [] {
+        const char* v = std::getenv("QWR_ASTRA_OVERLAY");
+        return v && std::atoi(v) == 1;
+    }();
     if (tree4_fast && (token_domain % 4) == 0 &&
         (reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u) {
         speculative_tree4_partial_f4_kernel<<<dim3(static_cast<unsigned int>(num_tiles), 4u),
                                               kSamplerBlock, 0, stream>>>(
-            logits, drafts, config, token_domain, num_tiles, target_support, scratch);
+            logits, drafts, config, token_domain, num_tiles, target_support, scratch, overlay_b);
         QWR_HIP_CHECK(hipGetLastError());
     } else {
         const dim3 grid3(static_cast<unsigned int>(num_tiles), 3u);
         speculative_sampling_partial_topk_kernel<<<grid3, kSamplerBlock, 0, stream>>>(
-            logits, drafts, pair_enabled ? nullptr : base_position, config,
+            logits, drafts, (pair_enabled || overlay_b) ? nullptr : base_position, config,
             token_domain, token_domain, 3, num_tiles, 1,
-            target_support, scratch);
+            target_support, scratch, false);
         QWR_HIP_CHECK(hipGetLastError());
         SamplingWorkspace scratch3 = scratch;
         scratch3.partial_keys +=
             std::size_t(3) * kSamplerCandidateCap * static_cast<std::size_t>(scratch.partial_stride);
         speculative_sampling_partial_topk_kernel<<<dim3(static_cast<unsigned int>(num_tiles), 1u),
                                                    kSamplerBlock, 0, stream>>>(
-            logits + std::size_t(3) * std::size_t(token_domain), drafts, base_position, config,
-            token_domain, token_domain, 3, num_tiles, 1, target_support, scratch3);
+            logits + std::size_t(3) * std::size_t(token_domain), drafts + (overlay_b ? 2 : 0),
+            base_position, config, token_domain, token_domain, 3, num_tiles, 1, target_support,
+            scratch3, overlay_b);
         QWR_HIP_CHECK(hipGetLastError());
     }
     speculative_tree4_finalize_kernel<<<1, kSamplerGroupBlock, 0, stream>>>(

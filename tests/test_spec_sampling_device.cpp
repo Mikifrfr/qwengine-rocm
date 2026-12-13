@@ -309,19 +309,24 @@ void test_union_and_residual() {
 void test_astra_pair() {
     namespace k = qwr::kernels;
     constexpr int vocab = 16384, trials = 512;
-    std::vector<float> logits(vocab * 4, -100.f);
+    std::vector<float> logits(vocab * 5, -100.f);
     logits[11] = 1.f;
     logits[12] = .7f;
     logits[13] = .3f;
     logits[vocab + 14] = 1.f;
     logits[2*vocab + 15] = 1.f;
     logits[3*vocab + 16] = 1.f;
+    const char* ov = std::getenv("QWR_ASTRA_OVERLAY");
+    const bool penalties = ov && std::atoi(ov) == 1;
+    if (penalties) logits[3*vocab + 12] = 1.25f;
+    logits[4*vocab + 16] = 1.f;
+    if (penalties) logits[4*vocab + 12] = 1.25f - 1.5f;
     struct Batch {
         int draft[3] = {11, 14, 12};
         DraftDistribution q[2]{};
         SamplingConfig cfg = config(1.f, 20, .95f, .15f);
         struct Row {
-            int pos, len, plain, tokens[4], anchor, count, accepted, branch;
+            int pos, len, plain, tokens[4], anchor, count, accepted, branch, next_pos, bonus;
         } rows[trials]{};
     } host;
     for (int j = 0; j < 2; ++j) {
@@ -331,7 +336,11 @@ void test_astra_pair() {
     }
     host.q[0].ids[1] = 12;
     host.q[0].probs[1] = -1.f;
-    for (int j = 0; j < trials; ++j) host.rows[j].pos = host.rows[j].len = j;
+    if (penalties) host.cfg.presence_penalty = 1.5f;
+    for (int j = 0; j < trials; ++j) {
+        host.rows[j].pos = host.rows[j].len = j;
+        host.rows[j].next_pos = j + 1;
+    }
     Batch* d = nullptr;
     float* l = nullptr;
     void* ws = nullptr;
@@ -345,6 +354,8 @@ void test_astra_pair() {
         auto* r = &d->rows[j];
         k::sample_plain_topk(l, vocab, &d->cfg, &r->pos, k::kSamplePurposeDecode,
                              &r->plain, ws, bytes, nullptr);
+        k::sample_plain_topk(l+4*vocab, vocab, &d->cfg, &r->next_pos, k::kSamplePurposeDecode,
+                             &r->bonus, ws, bytes, nullptr);
         k::speculative_accept_tree4(l, d->draft, &r->pos, vocab, &d->cfg, &r->len,
                                     &r->anchor, r->tokens, &r->count, &r->accepted,
                                     &r->branch, ws, bytes, nullptr, d->q);
@@ -358,7 +369,7 @@ void test_astra_pair() {
                 "pair count");
         require(r.branch == (r.plain == 12) && r.anchor == r.tokens[r.count-1], "pair commit");
         if (r.plain == 11) require(r.tokens[1] == 14 && r.anchor == 15, "pair A");
-        if (r.plain == 12) require(r.anchor == 16, "pair B");
+        if (r.plain == 12) require(r.anchor == r.bonus, "pair B penalty overlay");
     }
     for (int n : coverage) require(n > 0, "missing branch");
     std::cout << "  matched plain T1 draws, A/B/miss " << coverage[0] << "/" << coverage[1]
