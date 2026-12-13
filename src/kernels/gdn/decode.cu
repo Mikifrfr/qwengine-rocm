@@ -200,35 +200,54 @@ static __global__ void __launch_bounds__(kThreads, 4)
 
     const int local_dv  = warp * kDvPerWarp;
     const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
+    // The recurrence is serial in `token` (every step reads the state the previous one wrote), so the
+    // only latency that can be hidden is the row/gate fetch of the *next* column. Hoist it: every
+    // token's key row, query row, L2 scales and gate are read one step ahead, off the critical path.
+    RawQkLane key_lane   = load_raw_qk_lane(key_raw[0], dqk_base);
+    RawQkLane query_lane = load_raw_qk_lane(query_raw[0], dqk_base);
+    float key_factor     = key_scale[0];
+    float query_factor   = query_scale[0];
+    float alpha          = decay[0];
+    float beta           = __uint_as_float(gate_raw[0].y);
 #pragma unroll 1
     for (std::int32_t token = 0; token < valid; ++token) {
-        const RawQkLane key_lane = load_raw_qk_lane(key_raw[token], dqk_base);
-        const float key_factor   = key_scale[token];
+        const RawQkLane key_now   = key_lane;
+        const RawQkLane query_now = query_lane;
+        const float key_now_factor    = key_factor;
+        const float query_now_factor  = query_factor;
+        const float alpha_now         = alpha;
+        const float beta_now          = beta;
+        if (token + 1 < valid) {
+            const std::int32_t next = token + 1;
+            key_lane                = load_raw_qk_lane(key_raw[next], dqk_base);
+            query_lane              = load_raw_qk_lane(query_raw[next], dqk_base);
+            key_factor              = key_scale[next];
+            query_factor            = query_scale[next];
+            alpha                   = decay[next];
+            beta                    = __uint_as_float(gate_raw[next].y);
+        }
+
         float key[kQkPerLane];
 #pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) key[c] = key_lane.value[c] * key_factor;
-        const float alpha = decay[token];
-        const float beta  = __uint_as_float(gate_raw[token].y);
+        for (int c = 0; c < kQkPerLane; ++c) key[c] = key_now.value[c] * key_now_factor;
 
         float partial[kDvPerWarp];
         row_partials(state, key, partial);
         const float projection  = gdn_row_sums(partial, lane);
         const float v_r         = bf16_to_f32(value_raw[token][local_dv + owned_row]);
-        const float owned_delta = gdn_delta(beta, v_r, alpha, projection);
+        const float owned_delta = gdn_delta(beta_now, v_r, alpha_now, projection);
 #pragma unroll
         for (int r = 0; r < kDvPerWarp; ++r) {
             const float delta = __shfl_sync(kWaveMask, owned_delta, r * 8);
 #pragma unroll
             for (int c = 0; c < kQkPerLane; ++c) {
-                state[r][c] = gdn_update(alpha, state[r][c], delta, key[c]);
+                state[r][c] = gdn_update(alpha_now, state[r][c], delta, key[c]);
             }
         }
 
-        const RawQkLane query_lane = load_raw_qk_lane(query_raw[token], dqk_base);
-        const float query_factor   = query_scale[token];
         float query[kQkPerLane];
 #pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) query[c] = query_lane.value[c] * query_factor;
+        for (int c = 0; c < kQkPerLane; ++c) query[c] = query_now.value[c] * query_now_factor;
         row_partials(state, query, partial);
         const float attn_val = gdn_row_sums(partial, lane);
         if ((lane & 7) == 0) {

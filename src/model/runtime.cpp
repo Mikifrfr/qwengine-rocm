@@ -363,6 +363,10 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
                         std::chrono::duration<double, std::milli>(b - a).count());
         }
     };
+    // MTP block timing (QWR_PREFILL_PROFILE): the prefill KV/indexer pass of the drafter layer is
+    // the whole MTP-on prefill delta, so print it on its own line.
+    clk::time_point wtm0 = clk::time_point{};
+    clk::time_point wtm1 = clk::time_point{};
     QWR_HIP_CHECK(hipStreamSynchronize(stream_));
     const auto wt1 = clk::now();
     std::memcpy(stage, tokens, sizeof(std::int32_t) * std::size_t(T));
@@ -421,6 +425,7 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
             }
         }
         if (has_mtp()) {
+            wtm0 = clk::now();
             // Fill the MTP layer's own QSA KV/indexer state for the prompt. The last chunk only has
             // T-1 usable columns unless the next token is known: the state at position p uses the
             // hidden of p and the embedding of p+1.
@@ -432,6 +437,7 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
                 mio.last_position = p0 + cols - 1;
                 forward_->mtp_layer_prefill(exl3_weights_->mtp(), w.X, mio, stream_);
             }
+            wtm1 = clk::now();
         }
         if (has_dflash()) {
             forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
@@ -446,6 +452,7 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
         wms("gather", wt2, wt3);
         wms("embed", wt3, wt4);
         wms("layers", wt4, wt5);
+        if (has_mtp()) wms("mtp", wtm0, wtm1);
         wms("drain", wt5, wt6);
         wms("total", wt0, wt6);
     }

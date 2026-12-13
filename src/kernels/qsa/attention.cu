@@ -465,6 +465,262 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Token-grouped verify attention (QWR_W12_CITADEL_MTP=1 or QWR_W12_CM1_QSA_GDN_T4=1, default OFF).
+//
+// At T = 2..4 the rows of a verify batch sit at consecutive positions, so their selected block sets
+// overlap almost completely. The split kernel above launches one workgroup per (token, KV head,
+// split), so every shared K/V row is read from VRAM and unpacked T times. This kernel puts all T
+// rows of the batch into one workgroup per (KV head, split): the 24-key chunk of every token is
+// split into its 6 rank-aligned blocks (kIdxBlock = 4 keys per block, and 24 is a multiple of 4),
+// the blocks of the whole batch are deduplicated in LDS (the common case is 6 blocks for the batch
+// instead of 6 per token), the union is staged into LDS once, and every token then walks its own
+// chunk in its own rank order through the same staged rows.
+//
+// Rounding is untouched: the per-token chunk sequence, the key order inside a chunk, the FP32
+// online softmax and the Q4_0 dot order are the ones of qsa_attention_kernel. Only the split count
+// differs (one partial per (KV head, ~3 chunks) instead of ~9, so the merge folds 30 partials in
+// ascending chunk order), which keeps each token's key order intact across the merge.
+constexpr int kGroupTokens    = 4;                        // widest grouped verify batch
+constexpr int kBlocksPerChunk = kChunkKeys / kIdxBlock;   // 6 blocks of 4 keys per 24-key chunk
+static_assert(kChunkKeys % kIdxBlock == 0, "chunk must be block aligned");
+static_assert(kBlocksPerChunk * kIdxBlock == kChunkKeys);
+
+template <int T, bool StoreF32>
+__global__ __launch_bounds__(kAttnThreads) void qsa_attention_verify_kernel(
+    QsaKvCache cache, const hip_bfloat16* __restrict__ q, const hip_bfloat16* __restrict__ qkv,
+    std::int32_t gate_ld, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
+    std::int32_t splits, float* __restrict__ part_o, float* __restrict__ part_ml,
+    void* __restrict__ out) {
+    (void)qkv;
+    (void)gate_ld;
+    (void)out;
+    constexpr int kEntries = T * kBlocksPerChunk;          // (token, block) pairs of one chunk
+    constexpr int kRowCap  = kEntries * kIdxBlock;         // worst-case union rows of one chunk
+    constexpr int kParts   = kQ4_0HeadBytes / 16;          // 9 int4 per Q4_0 row
+    constexpr std::size_t kLdsBytes =
+        sizeof(float) * kAttnWarps * T * kD + 2 * std::size_t(kRowCap * kQ4_0HeadBytes) +
+        sizeof(float) * kRowCap * kQ4_0HeadBlocks + sizeof(int) * (3 * kEntries + 5 * T + 2);
+    static_assert(kLdsBytes <= 64 * 1024, "grouped verify attention must fit the 64 KiB LDS budget");
+
+    __shared__ float sq[kAttnWarps * T * kD];              // [wave][token][dim]
+    __shared__ __align__(16) unsigned char sk[kRowCap * kQ4_0HeadBytes];
+    __shared__ __align__(16) unsigned char svr[kRowCap * kQ4_0HeadBytes];
+    __shared__ float s_scale[kRowCap * kQ4_0HeadBlocks];   // FP32 scale per (union row, block)
+    __shared__ int s_block[kEntries];                      // block id of a (token, block) entry, -1 = past the end
+    __shared__ int s_rank[kEntries];                       // union rank of the entry (-1 = invalid)
+    __shared__ int s_ubid[kEntries];                       // block id of a union rank
+    __shared__ int s_meta[5][T];                           // keys, selected_keys, tail_start, chunks, position
+    __shared__ int s_ublocks;                              // number of distinct blocks in this chunk
+    __shared__ unsigned s_mask;                            // first-occurrence mask of the entry lanes
+
+    const int thread  = static_cast<int>(threadIdx.x);
+    const int warp    = thread >> 5;   // == query head row
+    const int lane    = thread & 31;
+    const int split   = static_cast<int>(blockIdx.x);
+    const int kv_head = static_cast<int>(blockIdx.y);
+
+    // Key list of every row of the batch (same arithmetic as make_key_list/covered_keys, but a dense
+    // list is the sparse one with selected_keys == 0 and tail_start == 0, so one formula covers both).
+    if (thread < T) {
+        const int position = positions[thread];
+        const int nb       = (position + 1) / kIdxBlock;
+        int keys, selkeys, tail;
+        if (nb <= kIdxTopBlocks) {
+            keys    = position + 1;
+            selkeys = 0;
+            tail    = 0;
+        } else {
+            selkeys = counts[thread] * kIdxBlock;
+            tail    = nb * kIdxBlock;
+            keys    = selkeys + (position + 1 - tail);
+        }
+        s_meta[0][thread] = keys;
+        s_meta[1][thread] = selkeys;
+        s_meta[2][thread] = tail;
+        s_meta[3][thread] = (keys + kChunkKeys - 1) / kChunkKeys;
+        s_meta[4][thread] = position;
+    }
+    // Query row of this wave's head for every row of the batch (same staging as the split kernel).
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const hip_bfloat16* src =
+            q + (static_cast<std::int64_t>(t) * kQsaHeads + kv_head * kQsaGroup + warp) * kD;
+        float values[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) values[r] = bf16_to_float(src[lane + kWarpSize * r]);
+        if (cache.hadamard) normalized_hadamard_d256_inplace(values, lane);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) sq[(warp * T + t) * kD + lane + kWarpSize * r] = values[r];
+    }
+    __syncthreads();
+
+    int chunks_max = s_meta[3][0];
+#pragma unroll
+    for (int t = 1; t < T; ++t) chunks_max = max(chunks_max, s_meta[3][t]);
+    const int per_split   = (chunks_max + splits - 1) / splits;
+    const int chunk_begin = split * per_split;
+    const int chunk_end   = min(chunks_max, chunk_begin + per_split);
+    const int pos_last    = positions[T - 1];  // largest position of the batch (bounds every staged row)
+
+    if (chunk_begin >= chunk_end) {  // no keys: publish empty partials for every token, like the split kernel
+        if (thread < kRows) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const std::int64_t unit =
+                    (static_cast<std::int64_t>(t) * kQsaKvHeads + kv_head) * splits + split;
+                part_ml[(unit * kRows + thread) * 2]     = -INFINITY;
+                part_ml[(unit * kRows + thread) * 2 + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    float o[T][8];
+    float m_run[T];
+    float l_run[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        m_run[t] = -INFINITY;
+        l_run[t] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) o[t][r] = 0.0f;
+    }
+
+    for (int chunk = chunk_begin; chunk < chunk_end; ++chunk) {
+        const int key_base = chunk * kChunkKeys;
+        // A: block id of every (token, block) entry of this chunk -- one wave per token, lane = rank.
+        if (warp < T && lane < kBlocksPerChunk) {
+            const int index = key_base + lane * kIdxBlock;
+            int block       = -1;
+            if (index < s_meta[0][warp]) {
+                const int selkeys = s_meta[1][warp];
+                if (index < selkeys) {
+                    block = selected[static_cast<std::int64_t>(warp) * kIdxTopBlocks + (index >> 2)];
+                } else {
+                    block = (s_meta[2][warp] + (index - selkeys)) >> 2;
+                }
+            }
+            s_block[warp * kBlocksPerChunk + lane] = block;
+        }
+        __syncthreads();
+
+        // B: deduplicate the <= 24 blocks of the batch (warp 0, lane = entry). The ballot of the first
+        // occurrences gives every owner its compact rank; non-owners recover theirs in phase C.
+        if (thread < 32) {
+            bool duplicate = true;
+            if (lane < kEntries) {
+                const int block = s_block[lane];
+                if (block >= 0) {
+                    duplicate = false;
+                    for (int prior = 0; prior < lane; ++prior) {
+                        if (s_block[prior] == block) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            const unsigned long long ballot = __ballot_sync(kFullWarpMask, !duplicate);
+            const unsigned mask              = static_cast<unsigned>(ballot);
+            if (!duplicate) s_ubid[__popc(mask & ((1u << lane) - 1u))] = s_block[lane];
+            if (lane == 0) {
+                s_mask    = mask;
+                s_ublocks = __popc(mask);
+            }
+        }
+        __syncthreads();
+
+        // C: resolve every entry's union rank, stage the union's K/V rows once, cache the V scales.
+        if (thread < kEntries) {
+            const int block = s_block[thread];
+            int first       = thread;
+            for (int prior = 0; prior < thread; ++prior) {
+                if (s_block[prior] == block) {
+                    first = prior;
+                    break;
+                }
+            }
+            s_rank[thread] = block >= 0 ? __popc(s_mask & ((1u << first) - 1u)) : -1;
+        }
+        const int rows = s_ublocks * kIdxBlock;
+        for (int u = thread; u < rows * kParts; u += kAttnThreads) {
+            const int row  = u / kParts;
+            const int part = u - row * kParts;
+            const int rank = row >> 2;
+            const int key  = row & (kIdxBlock - 1);
+            const int pos  = min(s_ubid[rank] * kIdxBlock + key, pos_last);
+            int4 kpacked, vpacked;
+            __builtin_memcpy(&kpacked, kv_row(cache, kv_head, pos, false) + part * 16, sizeof(kpacked));
+            __builtin_memcpy(&vpacked, kv_row(cache, kv_head, pos, true) + part * 16, sizeof(vpacked));
+            __builtin_memcpy(sk + row * kQ4_0HeadBytes + part * 16, &kpacked, sizeof(kpacked));
+            __builtin_memcpy(svr + row * kQ4_0HeadBytes + part * 16, &vpacked, sizeof(vpacked));
+            if (part < kQ4_0HeadBlocks) {  // block b's fp16 scale lives inside 16-byte part b
+                unsigned short bits;
+                __builtin_memcpy(&bits, reinterpret_cast<const unsigned char*>(&vpacked) + 2 * part,
+                                 sizeof(bits));
+                s_scale[row * kQ4_0HeadBlocks + part] = half_bits_to_float(bits);
+            }
+        }
+        __syncthreads();
+
+        // D: every token consumes its own chunk in its own rank order from the shared staged rows.
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int valid = min(kChunkKeys, s_meta[0][t] - key_base);
+            float score     = -INFINITY;
+            if (lane < kChunkKeys && lane < valid) {
+                const int slot = s_rank[t * kBlocksPerChunk + (lane >> 2)] * kIdxBlock + (lane & 3);
+                score = dot_q4_0_row(sk + slot * kQ4_0HeadBytes, sq + (warp * T + t) * kD) * kScaleLog2;
+            }
+
+            const float chunk_max = warp_max(score);
+            const float m_new     = fmaxf(m_run[t], chunk_max);
+            const float alpha     = (m_run[t] == -INFINITY) ? 0.0f : exp2f(m_run[t] - m_new);
+            const float p         = (lane < valid) ? exp2f(score - m_new) : 0.0f;
+            l_run[t]              = l_run[t] * alpha + warp_sum(p);
+            m_run[t]              = m_new;
+
+#pragma unroll
+            for (int r = 0; r < 8; ++r) o[t][r] *= alpha;
+            for (int key = 0; key < valid; ++key) {
+                const float pk = __shfl_sync(kFullWarpMask, p, key);
+                if (pk == 0.0f) continue;
+                const int slot           = s_rank[t * kBlocksPerChunk + (key >> 2)] * kIdxBlock +
+                                           (key & (kIdxBlock - 1));
+                const unsigned char* row = svr + slot * kQ4_0HeadBytes;
+                const float* scale       = s_scale + slot * kQ4_0HeadBlocks;
+                const unsigned char* qs  = row + 2 + (lane & 15);
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int packed = static_cast<int>(qs[r * kQ4_0BlockBytes]);
+                    const int nibble = (lane & 16) ? ((packed >> 4) & 0x0f) : (packed & 0x0f);
+                    o[t][r] = __fmaf_rn(pk, static_cast<float>(nibble - 8) * scale[r], o[t][r]);
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const std::int64_t unit =
+                (static_cast<std::int64_t>(t) * kQsaKvHeads + kv_head) * splits + split;
+            part_ml[(unit * kRows + warp) * 2]     = m_run[t];
+            part_ml[(unit * kRows + warp) * 2 + 1] = l_run[t];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const std::int64_t unit =
+            (static_cast<std::int64_t>(t) * kQsaKvHeads + kv_head) * splits + split;
+        float* dst = part_o + unit * kRows * kD + warp * kD;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) dst[lane + kWarpSize * r] = o[t][r];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Prefill attention (T > qsa_attention_splits limit): one workgroup per (token, KV head), 32 keys
 // per chunk, 8 waves, FP32 everywhere.
 //   Q.K: wave w dequantizes Q4_0 block w of every key (lane = key) and accumulates that 32-dim
@@ -834,6 +1090,35 @@ bool union_enabled() {
     const char* value = std::getenv("QWR_QSA_UNION");
     return value != nullptr && std::atoi(value) != 0;
 }
+
+// Token-grouped verify attention is opt-in (QWR_W12_CITADEL_MTP=1 or QWR_W12_CM1_QSA_GDN_T4=1).
+bool group_enabled() {
+    const char* citadel = std::getenv("QWR_W12_CITADEL_MTP");
+    const char* squad   = std::getenv("QWR_W12_CM1_QSA_GDN_T4");
+    return (citadel != nullptr && std::atoi(citadel) != 0) ||
+           (squad != nullptr && std::atoi(squad) != 0);
+}
+
+// Split count of the grouped kernel: one workgroup per (KV head, partial), so the partials alone fill
+// the compute units and each covers ~3 chunks of a 64K sparse row.
+std::int32_t grouped_splits() {
+    const std::int32_t want = (cached_compute_units() + kQsaKvHeads - 1) / kQsaKvHeads;
+    return std::clamp(want, 1, kMaxSplits);
+}
+
+template <int T, bool StoreF32>
+void launch_grouped(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* qkv,
+                    std::int32_t gate_ld, const std::int32_t* positions,
+                    const std::int32_t* selected, const std::int32_t* counts, std::int32_t splits,
+                    float* part_o, float* part_ml, void* out, hipStream_t stream) {
+    qsa_attention_verify_kernel<T, StoreF32>
+        <<<dim3(static_cast<unsigned>(splits), kQsaKvHeads), dim3(kAttnThreads), 0, stream>>>(
+            cache, q, qkv, gate_ld, positions, selected, counts, splits, part_o, part_ml, out);
+    qsa_attention_merge_kernel<StoreF32>
+        <<<dim3(static_cast<unsigned>(T * kQsaHeads)), dim3(kMergeThreads), 0, stream>>>(
+            part_o, part_ml, splits, qkv, gate_ld, cache.hadamard, out);
+}
+
 template <KvFormat Format, bool StoreF32>
 void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* qkv,
             std::int32_t gate_ld, const std::int32_t* positions,
@@ -841,6 +1126,24 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
             int32_t splits, float* part_o, float* part_ml, unsigned char* stage,
             std::int32_t* slot_of, void* out, hipStream_t stream) {
     if (splits > 1) {
+        if constexpr (Format == KvFormat::Q4_0) {
+            if (tokens >= 2 && tokens <= kGroupTokens && group_enabled()) {
+                switch (tokens) {
+                case 2:
+                    launch_grouped<2, StoreF32>(cache, q, qkv, gate_ld, positions, selected,
+                                                counts, splits, part_o, part_ml, out, stream);
+                    return;
+                case 3:
+                    launch_grouped<3, StoreF32>(cache, q, qkv, gate_ld, positions, selected,
+                                                counts, splits, part_o, part_ml, out, stream);
+                    return;
+                default:
+                    launch_grouped<4, StoreF32>(cache, q, qkv, gate_ld, positions, selected,
+                                                counts, splits, part_o, part_ml, out, stream);
+                    return;
+                }
+            }
+        }
         const bool use_union = Format == KvFormat::Q4_0 && stage != nullptr && slot_of != nullptr &&
                                tokens >= 2 && tokens <= kUnionMaxTokens && union_enabled();
         if (use_union) {
@@ -902,7 +1205,10 @@ void attention_impl(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bf
                     void* workspace, std::size_t workspace_bytes, void* out,
                     hipStream_t stream) {
     if (tokens <= 0) return;
-    const int32_t splits = qsa_attention_splits(tokens);
+    int32_t splits = qsa_attention_splits(tokens);
+    if (cache.format == KvFormat::Q4_0 && tokens >= 2 && tokens <= kGroupTokens && group_enabled()) {
+        splits = grouped_splits();
+    }
     float* part_o        = nullptr;
     float* part_ml       = nullptr;
     unsigned char* stage  = nullptr;
@@ -944,7 +1250,11 @@ std::int32_t qsa_attention_splits(std::int32_t tokens) {
 std::size_t qsa_attention_workspace_bytes(std::int32_t max_tokens) {
     std::size_t bytes = 0;
     for (int32_t t = 1; t <= std::min(max_tokens, kSplitTokenLimit); ++t) {
-        const std::size_t split = split_workspace_bytes(t, qsa_attention_splits(t));
+        int32_t splits = qsa_attention_splits(t);
+        // The grouped verify path needs one partial per (KV head, ~3 chunks); size for the larger of
+        // the two independent of the runtime flag so the workspace never depends on it.
+        if (t >= 2 && t <= kGroupTokens) splits = std::max(splits, grouped_splits());
+        const std::size_t split = split_workspace_bytes(t, splits);
         const bool union_capable = t >= 2 && t <= kUnionMaxTokens;
         const std::size_t total =
             align16(split) + (union_capable ? union_workspace_bytes() : std::size_t(0));

@@ -173,6 +173,32 @@ bool asc_moe_t3_fast_enabled() {
     return env;
 }
 
+// QWR_W12_CITADEL_MTP / QWR_W12_CM1_MOE_SUB6MS (default OFF): CITADEL II pass over the T = 2..4
+// verify MoE, on top of the asc_moe_t3_fast champion body. The champion left two things on the
+// table that are pure scheduling, not arithmetic:
+//   * the activation rows of a masked token are loaded inline at the dot, i.e. *after* the tile
+//     decode, so every k tile pays an L1/L2 round trip that nothing covers. Here the N live rows
+//     of the tile are staged into VGPRs *before* the decode, so the ~2 x 47 decode ALU ops sit
+//     between the load and its consumer;
+//   * the token loop is a `break` chain (`for s < ns`), which pins the live-slot count to a
+//     runtime value: no load can be hoisted across the token guard and the compiler cannot batch
+//     the row loads. Here the CTA's uniform live-slot count selects one of four branchless,
+//     fully unrolled dot widths, and each width gets a prefetch window sized to the dot work it
+//     leaves (a single live row leaves ~4x less dot per tile, so it wants a deeper window).
+// Slot order, kt order, the per-accumulator fdot2 order and the ascending slice sum are
+// untouched, so every partial plane and every winner epilogue value is bit-identical to the
+// champion path. Only the T = 2..4 fused verify kernel is served; unset/0 leaves the master
+// dispatch (and every other width) byte for byte as it is.
+bool cm1_moe_sub6ms_enabled() {
+    static const bool env = [] {
+        const char* m = std::getenv("QWR_W12_CITADEL_MTP");
+        if (m != nullptr && m[0] != '\0' && std::atoi(m) != 0) return true;
+        const char* v = std::getenv("QWR_W12_CM1_MOE_SUB6MS");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
 // ------------------------------------------------------- w6-moe-t1-bw: bandwidth-first T=1 pass
 // QWR_MOE_T1_BW (default off, T = 1 only) replaces rot_up + up_fused_decode_kernel with one pass
 // whose grid is one CTA per (unique expert, 128-column block, k slice) and whose k range is a
@@ -665,6 +691,270 @@ __device__ __forceinline__ void down_strip_loop(const std::uint32_t* __restrict_
 }
 
 
+// ------------------------------------- cm1 sub-6ms: staged activation rows (QWR_W12_CITADEL_MTP)
+// The deployed T = 2..4 body reads each masked token's activation pair immediately before the
+// fdot2 that consumes it, inside a `for (s < ns) { ... }` chain, so the row load cannot be hoisted
+// above the tile decode and the dot stalls on it once per k tile. These helpers split the row load
+// out of the dot: the strip body stages the N live rows of tile kt into VGPRs first, then decodes
+// the tile, then runs a branchless 8 x N fdot2 stream. N is the CTA's uniform live-slot count.
+template <int N>
+__device__ __forceinline__ void load_up_rows(const __half2* __restrict__ xg,
+                                             const __half2* __restrict__ xu,
+                                             const std::int32_t (&roff)[N], int step,
+                                             __half2 (&ga)[N], __half2 (&gb)[N],
+                                             __half2 (&ua)[N], __half2 (&ub)[N]) {
+#pragma unroll
+    for (int s = 0; s < N; ++s) {
+        const __half2* pg = xg + roff[s] + step;
+        const __half2* pu = xu + roff[s] + step;
+        ga[s]             = pg[0];
+        gb[s]             = pg[4];
+        ua[s]             = pu[0];
+        ub[s]             = pu[4];
+    }
+}
+
+template <int Tokens, int N>
+__device__ __forceinline__ void moe_dot_up_batch(const __half2 (&fg)[4], const __half2 (&fu)[4],
+                                                 const __half2 (&ga)[N], const __half2 (&gb)[N],
+                                                 const __half2 (&ua)[N], const __half2 (&ub)[N],
+                                                 float (&acc_g)[Tokens][2],
+                                                 float (&acc_u)[Tokens][2]) {
+#pragma unroll
+    for (int s = 0; s < N; ++s) {
+        acc_g[s][0] = __builtin_amdgcn_fdot2(fg[0], ga[s], acc_g[s][0], false);
+        acc_g[s][0] = __builtin_amdgcn_fdot2(fg[1], gb[s], acc_g[s][0], false);
+        acc_g[s][1] = __builtin_amdgcn_fdot2(fg[2], ga[s], acc_g[s][1], false);
+        acc_g[s][1] = __builtin_amdgcn_fdot2(fg[3], gb[s], acc_g[s][1], false);
+        acc_u[s][0] = __builtin_amdgcn_fdot2(fu[0], ua[s], acc_u[s][0], false);
+        acc_u[s][0] = __builtin_amdgcn_fdot2(fu[1], ub[s], acc_u[s][0], false);
+        acc_u[s][1] = __builtin_amdgcn_fdot2(fu[2], ua[s], acc_u[s][1], false);
+        acc_u[s][1] = __builtin_amdgcn_fdot2(fu[3], ub[s], acc_u[s][1], false);
+    }
+}
+
+template <int N>
+__device__ __forceinline__ void load_down_rows(const __half2* __restrict__ xd,
+                                               const std::int32_t (&roff)[N], int step,
+                                               __half2 (&xa)[N], __half2 (&xb)[N]) {
+#pragma unroll
+    for (int s = 0; s < N; ++s) {
+        const __half2* p = xd + roff[s] + step;
+        xa[s]            = p[0];
+        xb[s]            = p[4];
+    }
+}
+
+template <int Tokens, int N>
+__device__ __forceinline__ void moe_dot_down_batch(const __half2 (&f)[4], const __half2 (&xa)[N],
+                                                   const __half2 (&xb)[N], float (&acc)[Tokens][2]) {
+#pragma unroll
+    for (int s = 0; s < N; ++s) {
+        acc[s][0] = __builtin_amdgcn_fdot2(f[0], xa[s], acc[s][0], false);
+        acc[s][0] = __builtin_amdgcn_fdot2(f[1], xb[s], acc[s][0], false);
+        acc[s][1] = __builtin_amdgcn_fdot2(f[2], xa[s], acc[s][1], false);
+        acc[s][1] = __builtin_amdgcn_fdot2(f[3], xb[s], acc[s][1], false);
+    }
+}
+
+// Strip body with the staged rows (same strip addressing, same rolling window, same kt order as
+// the champion `Fast` arm; only the position of the row load and the dot width change).
+template <int bits, int Tokens, int N, int Depth>
+__device__ __forceinline__ void up_strip_cm1(const std::uint32_t* __restrict__ pg,
+                                             const std::uint32_t* __restrict__ pu,
+                                             const __half* __restrict__ xg,
+                                             const __half* __restrict__ xu, int k,
+                                             const std::int32_t (&slots)[Tokens], int kt_begin,
+                                             int kt_end, int lane, float (&acc_g)[Tokens][2],
+                                             float (&acc_u)[Tokens][2]) {
+    static_assert(bits <= 4, "cm1 strip: two-word field form only");
+    static_assert(N >= 1 && N <= Tokens, "cm1 strip: dot width must fit the slot array");
+    constexpr int W = 8 * bits;
+    constexpr int S = kExl3TrellisStripTiles * W;
+    constexpr int D = Depth;
+    const int a     = lane & 3;
+    const int avail = kt_end - kt_begin;
+    std::int32_t i0, i1, sh;
+    exl3::lane_field_geom<bits>(lane, i0, i1, sh);
+    std::int32_t roff[N];
+#pragma unroll
+    for (int s = 0; s < N; ++s) roff[s] = slots[s] * (k >> 1) + a;
+    const __half2* xg2       = reinterpret_cast<const __half2*>(xg);
+    const __half2* xu2       = reinterpret_cast<const __half2*>(xu);
+    const std::uint32_t* p0g = pg + i0;
+    const std::uint32_t* p1g = pg + i1;
+    const std::uint32_t* p0u = pu + i0;
+    const std::uint32_t* p1u = pu + i1;
+    u32 cg0[D], cg1[D], cu0[D], cu1[D];
+#pragma unroll
+    for (int d = 0; d < D; ++d) {
+        const int kd        = d < avail ? d : avail - 1;
+        const std::size_t o = static_cast<std::size_t>(kd) * S;
+        cg0[d]              = p0g[o];
+        cg1[d]              = p1g[o];
+        cu0[d]              = p0u[o];
+        cu1[d]              = p1u[o];
+    }
+    int kt = kt_begin;
+    for (; kt + D <= kt_end; kt += D) {
+        const int lim = kt_end - 1 - kt;
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            __half2 ga[N], gb[N], ua[N], ub[N];
+            load_up_rows(xg2, xu2, roff, (kt + d) * 8, ga, gb, ua, ub);
+            const int pd        = (D + d) <= lim ? (D + d) : lim;
+            const std::size_t o = static_cast<std::size_t>(pd) * S;
+            const u32 ng0       = p0g[o];
+            const u32 ng1       = p1g[o];
+            const u32 nu0       = p0u[o];
+            const u32 nu1       = p1u[o];
+            __half2 fg[4], fu[4];
+            exl3::lane_frags_pair<bits>(cg0[d], cg1[d], sh, fg);
+            exl3::lane_frags_pair<bits>(cu0[d], cu1[d], sh, fu);
+            moe_dot_up_batch<Tokens, N>(fg, fu, ga, gb, ua, ub, acc_g, acc_u);
+            cg0[d] = ng0;
+            cg1[d] = ng1;
+            cu0[d] = nu0;
+            cu1[d] = nu1;
+        }
+        p0g += D * S;
+        p1g += D * S;
+        p0u += D * S;
+        p1u += D * S;
+    }
+    for (; kt < kt_end; ++kt) {
+        __half2 ga[N], gb[N], ua[N], ub[N];
+        load_up_rows(xg2, xu2, roff, kt * 8, ga, gb, ua, ub);
+        __half2 fg[4], fu[4];
+        exl3::lane_frags_pair<bits>(p0g[0], p1g[0], sh, fg);
+        exl3::lane_frags_pair<bits>(p0u[0], p1u[0], sh, fu);
+        moe_dot_up_batch<Tokens, N>(fg, fu, ga, gb, ua, ub, acc_g, acc_u);
+        p0g += S;
+        p1g += S;
+        p0u += S;
+        p1u += S;
+    }
+}
+
+template <int bits, int Tokens, int N, int Depth>
+__device__ __forceinline__ void down_strip_cm1(const std::uint32_t* __restrict__ pd,
+                                               const __half* __restrict__ xd, int k,
+                                               const std::int32_t (&slots)[Tokens], int kt_begin,
+                                               int kt_end, int lane, float (&acc)[Tokens][2]) {
+    static_assert(bits <= 4, "cm1 strip: two-word field form only");
+    static_assert(N >= 1 && N <= Tokens, "cm1 strip: dot width must fit the slot array");
+    constexpr int W = 8 * bits;
+    constexpr int S = kExl3TrellisStripTiles * W;
+    constexpr int D = Depth;
+    const int a     = lane & 3;
+    const int avail = kt_end - kt_begin;
+    std::int32_t i0, i1, sh;
+    exl3::lane_field_geom<bits>(lane, i0, i1, sh);
+    std::int32_t roff[N];
+#pragma unroll
+    for (int s = 0; s < N; ++s) roff[s] = slots[s] * (k >> 1) + a;
+    const __half2* xd2       = reinterpret_cast<const __half2*>(xd);
+    const std::uint32_t* p0  = pd + i0;
+    const std::uint32_t* p1  = pd + i1;
+    u32 c0[D], c1[D];
+#pragma unroll
+    for (int d = 0; d < D; ++d) {
+        const int kd        = d < avail ? d : avail - 1;
+        const std::size_t o = static_cast<std::size_t>(kd) * S;
+        c0[d]               = p0[o];
+        c1[d]               = p1[o];
+    }
+    int kt = kt_begin;
+    for (; kt + D <= kt_end; kt += D) {
+        const int lim = kt_end - 1 - kt;
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            __half2 xa[N], xb[N];
+            load_down_rows(xd2, roff, (kt + d) * 8, xa, xb);
+            const int pf        = (D + d) <= lim ? (D + d) : lim;
+            const std::size_t o = static_cast<std::size_t>(pf) * S;
+            const u32 n0        = p0[o];
+            const u32 n1        = p1[o];
+            __half2 f[4];
+            exl3::lane_frags_pair<bits>(c0[d], c1[d], sh, f);
+            moe_dot_down_batch<Tokens, N>(f, xa, xb, acc);
+            c0[d] = n0;
+            c1[d] = n1;
+        }
+        p0 += D * S;
+        p1 += D * S;
+    }
+    for (; kt < kt_end; ++kt) {
+        __half2 xa[N], xb[N];
+        load_down_rows(xd2, roff, kt * 8, xa, xb);
+        __half2 f[4];
+        exl3::lane_frags_pair<bits>(p0[0], p1[0], sh, f);
+        moe_dot_down_batch<Tokens, N>(f, xa, xb, acc);
+        p0 += S;
+        p1 += S;
+    }
+}
+
+// The CTA's live-slot count is uniform, so one arm is picked per CTA and the dot loop it runs is
+// fully unrolled and branchless. Depth shrinks as the number of dotted rows grows: a single live
+// row leaves ~4x less dot per decoded tile, so it needs the wider window to keep the stream full.
+template <int bits, int Tokens>
+__device__ __forceinline__ void up_strip_cm1_dispatch(const std::uint32_t* __restrict__ pg,
+                                                      const std::uint32_t* __restrict__ pu,
+                                                      const __half* __restrict__ xg,
+                                                      const __half* __restrict__ xu, int k,
+                                                      const std::int32_t (&slots)[Tokens], int ns,
+                                                      int kt_begin, int kt_end, int lane,
+                                                      float (&acc_g)[Tokens][2],
+                                                      float (&acc_u)[Tokens][2]) {
+    static_assert(Tokens >= 2, "cm1 dispatch: T = 2..4 only");
+    if constexpr (Tokens == 2) {
+        if (ns <= 1) {
+            up_strip_cm1<bits, Tokens, 1, 8>(pg, pu, xg, xu, k, slots, kt_begin, kt_end, lane,
+                                             acc_g, acc_u);
+        } else {
+            up_strip_cm1<bits, Tokens, 2, 8>(pg, pu, xg, xu, k, slots, kt_begin, kt_end, lane,
+                                             acc_g, acc_u);
+        }
+    } else if (ns <= 1) {
+        up_strip_cm1<bits, Tokens, 1, 8>(pg, pu, xg, xu, k, slots, kt_begin, kt_end, lane, acc_g,
+                                         acc_u);
+    } else if (ns == 2) {
+        up_strip_cm1<bits, Tokens, 2, 8>(pg, pu, xg, xu, k, slots, kt_begin, kt_end, lane, acc_g,
+                                         acc_u);
+    } else if (ns == 3) {
+        up_strip_cm1<bits, Tokens, 3, 4>(pg, pu, xg, xu, k, slots, kt_begin, kt_end, lane, acc_g,
+                                         acc_u);
+    } else {
+        up_strip_cm1<bits, Tokens, 4, 4>(pg, pu, xg, xu, k, slots, kt_begin, kt_end, lane, acc_g,
+                                         acc_u);
+    }
+}
+
+template <int bits, int Tokens>
+__device__ __forceinline__ void down_strip_cm1_dispatch(const std::uint32_t* __restrict__ pd,
+                                                        const __half* __restrict__ xd, int k,
+                                                        const std::int32_t (&slots)[Tokens], int ns,
+                                                        int kt_begin, int kt_end, int lane,
+                                                        float (&acc)[Tokens][2]) {
+    static_assert(Tokens >= 2, "cm1 dispatch: T = 2..4 only");
+    if constexpr (Tokens == 2) {
+        if (ns <= 1) {
+            down_strip_cm1<bits, Tokens, 1, 8>(pd, xd, k, slots, kt_begin, kt_end, lane, acc);
+        } else {
+            down_strip_cm1<bits, Tokens, 2, 8>(pd, xd, k, slots, kt_begin, kt_end, lane, acc);
+        }
+    } else if (ns <= 1) {
+        down_strip_cm1<bits, Tokens, 1, 8>(pd, xd, k, slots, kt_begin, kt_end, lane, acc);
+    } else if (ns == 2) {
+        down_strip_cm1<bits, Tokens, 2, 8>(pd, xd, k, slots, kt_begin, kt_end, lane, acc);
+    } else if (ns == 3) {
+        down_strip_cm1<bits, Tokens, 3, 4>(pd, xd, k, slots, kt_begin, kt_end, lane, acc);
+    } else {
+        down_strip_cm1<bits, Tokens, 4, 4>(pd, xd, k, slots, kt_begin, kt_end, lane, acc);
+    }
+}
+
 // The masked slots of one unique expert, in token order (top-k never repeats an expert).
 template <int Tokens>
 __device__ __forceinline__ int mask_slots(const std::uint64_t* __restrict__ mask,
@@ -1064,7 +1354,7 @@ __global__ __launch_bounds__(kThreads) void down_decode_kernel(
 // up_reduce_kernel uses), runs H128 / svh / SwiGLU, writes the bf16 act value the split path
 // writes, then keeps that value in registers for the down-input rotation and writes the fp16
 // rotation xr_dn[slot][col]. No act is read back from global memory.
-template <int bits, int Tokens, bool Repack, bool Deep, bool Fast>
+template <int bits, int Tokens, bool Repack, bool Deep, bool Fast, bool Cm1 = false>
 __global__ __launch_bounds__(kThreads) void up_fused_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -1121,9 +1411,17 @@ __global__ __launch_bounds__(kThreads) void up_fused_decode_kernel(
         const std::size_t b =
             (static_cast<std::size_t>(colblk) * static_cast<std::size_t>(kt_total) + kt_begin) * S +
             static_cast<std::size_t>(warp) * W;
-        up_strip_loop<bits, Tokens, (Deep ? (Tokens <= 2 ? 4 : 3) : (Tokens == 1 ? 4 : 2)), Fast>(
-            reinterpret_cast<const u32*>(tg) + b, reinterpret_cast<const u32*>(tu) + b, xg, xu, k,
-            slots, ns, kt_begin, kt_end, lane, acc_g, acc_u);
+        if constexpr (Cm1 && bits <= 4 && Tokens >= 2) {
+            // QWR_W12_CITADEL_MTP: live-slot-specialised, load-staged strip body (see
+            // up_strip_cm1_dispatch). The partial planes and the winner's sums are unchanged.
+            up_strip_cm1_dispatch<bits, Tokens>(reinterpret_cast<const u32*>(tg) + b,
+                                                reinterpret_cast<const u32*>(tu) + b, xg, xu, k,
+                                                slots, ns, kt_begin, kt_end, lane, acc_g, acc_u);
+        } else {
+            up_strip_loop<bits, Tokens, (Deep ? (Tokens <= 2 ? 4 : 3) : (Tokens == 1 ? 4 : 2)), Fast>(
+                reinterpret_cast<const u32*>(tg) + b, reinterpret_cast<const u32*>(tu) + b, xg, xu, k,
+                slots, ns, kt_begin, kt_end, lane, acc_g, acc_u);
+        }
     } else {
     for (int kt = kt_begin; kt < kt_end; ++kt) {
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
@@ -1204,9 +1502,18 @@ __global__ __launch_bounds__(kThreads) void up_fused_decode_kernel(
     // Publish the winner flag to the block and make every lane's subsequent partial reads an
     // acquire (the device-scope fence invalidates the L1, so the winner cannot observe a stale
     // line written by another slice CTA).
-    __threadfence();
-    __syncthreads();
-    if (!sWin || warp >= sCnt) return;
+    if constexpr (Cm1) {
+        // The barrier alone publishes sWin (block-scope LDS ordering); the acquire fence is only
+        // needed by the CTA that reads another slice's partials, and only once it knows it won, so
+        // the `slices - 1` losing CTAs of every group skip the device-scope invalidate.
+        __syncthreads();
+        if (!sWin || warp >= sCnt) return;
+        __threadfence();
+    } else {
+        __threadfence();
+        __syncthreads();
+        if (!sWin || warp >= sCnt) return;
+    }
 
     const std::int32_t slot = sSlot[warp];
     const std::int32_t n    = ex.gate.n;
@@ -1253,7 +1560,7 @@ __global__ __launch_bounds__(kThreads) void up_fused_decode_kernel(
 // down_decode_kernel<..., Partial=true> with the reduce folded into the last k-slice CTA. The
 // winner sums the `slices` planes in ascending order and runs the same H128 / svh epilogue
 // down_reduce_kernel runs, writing yrot[slot][col].
-template <int bits, int Tokens, bool Repack, bool Deep, bool Fast>
+template <int bits, int Tokens, bool Repack, bool Deep, bool Fast, bool Cm1 = false>
 __global__ __launch_bounds__(kThreads) void down_fused_decode_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -1305,8 +1612,16 @@ __global__ __launch_bounds__(kThreads) void down_fused_decode_kernel(
         const std::size_t b =
             (static_cast<std::size_t>(colblk) * static_cast<std::size_t>(kt_total) + kt_begin) * S +
             static_cast<std::size_t>(warp) * W;
-        down_strip_loop<bits, Tokens, kT4Depth, Fast>(reinterpret_cast<const u32*>(td) + b, xd, k,
-                                                     slots, ns, kt_begin, kt_end, lane, acc);
+        if constexpr (Cm1 && bits <= 4 && Tokens >= 2) {
+            // QWR_W12_CITADEL_MTP: live-slot-specialised, load-staged strip body (see
+            // down_strip_cm1_dispatch). The partial planes and the winner's sums are unchanged.
+            down_strip_cm1_dispatch<bits, Tokens>(reinterpret_cast<const u32*>(td) + b, xd, k, slots,
+                                                  ns, kt_begin, kt_end, lane, acc);
+        } else {
+            down_strip_loop<bits, Tokens, kT4Depth, Fast>(reinterpret_cast<const u32*>(td) + b, xd,
+                                                         k, slots, ns, kt_begin, kt_end, lane,
+                                                         acc);
+        }
     } else {
     for (int kt = kt_begin; kt < kt_end; ++kt) {
         const std::size_t off = (static_cast<std::size_t>(kt) * ntiles + ntile) * (8 * bits);
@@ -1365,9 +1680,15 @@ __global__ __launch_bounds__(kThreads) void down_fused_decode_kernel(
     // Publish the winner flag to the block and make every lane's subsequent partial reads an
     // acquire (the device-scope fence invalidates the L1, so the winner cannot observe a stale
     // line written by another slice CTA).
-    __threadfence();
-    __syncthreads();
-    if (!sWin || warp >= sCnt) return;
+    if constexpr (Cm1) {
+        __syncthreads();
+        if (!sWin || warp >= sCnt) return;
+        __threadfence();
+    } else {
+        __threadfence();
+        __syncthreads();
+        if (!sWin || warp >= sCnt) return;
+    }
 
     const std::int32_t slot = sSlot[warp];
     const std::int32_t n    = ex.down.n;
@@ -3027,18 +3348,18 @@ void launch_down_partial(std::int32_t tokens, int slices, std::int32_t kt_per_sl
 
 // Fused small-MoE (QWR_MOE_FUSE_T1) launchers. The grid is the split kernel's grid, so the GEMV
 // occupancy and slice cover are unchanged; only the reduce/epilogue moved into the kernel.
-template <int bits, int Tokens, bool Deep, bool Fast = false>
+template <int bits, int Tokens, bool Deep, bool Fast = false, bool Cm1 = false>
 void launch_up_fused_small(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
                            std::int32_t slices, std::int32_t kt_per_slice, bool repack,
                            hipStream_t stream) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
     if (repack) {
-        up_fused_decode_kernel<bits, Tokens, true, Deep, Fast><<<g, kThreads, 0, stream>>>(
+        up_fused_decode_kernel<bits, Tokens, true, Deep, Fast, Cm1><<<g, kThreads, 0, stream>>>(
             ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice,
             ws.fuse_ctr, ws.xr_dn, slices);
         return;
     }
-    up_fused_decode_kernel<bits, Tokens, false, Deep, Fast><<<g, kThreads, 0, stream>>>(
+    up_fused_decode_kernel<bits, Tokens, false, Deep, Fast, Cm1><<<g, kThreads, 0, stream>>>(
         ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice,
         ws.fuse_ctr, ws.xr_dn, slices);
 }
@@ -3057,10 +3378,16 @@ void launch_up_fused_dispatch(std::int32_t tokens, std::int32_t slices,
     // QWR_W12_ASC_MOE_T3_FAST: the T = 2..4 verify stream with the row-offset dot and the
     // four-tile window. Default OFF, so the arms below are unreachable without the flag.
     const bool fast = asc_moe_t3_fast_enabled() && tokens >= 2 && tokens <= 4;
+    // QWR_W12_CITADEL_MTP: live-slot-specialised staged-row body (see up_strip_cm1_dispatch).
+    // It owns the same grid and the same partial layout, so only the loop body changes.
+    const bool cm1 = cm1_moe_sub6ms_enabled() && tokens >= 2 && tokens <= 4;
     if (tokens <= 1) {
         launch_up_fused_small<bits, 1, false>(ex, ws, nslots, slices, kt_per_slice, repack, stream);
     } else if (tokens <= 2) {
-        if (fast) {
+        if (cm1) {
+            launch_up_fused_small<bits, 2, true, false, true>(ex, ws, nslots, slices, kt_per_slice,
+                                                              repack, stream);
+        } else if (fast) {
             launch_up_fused_small<bits, 2, true, true>(ex, ws, nslots, slices, kt_per_slice, repack,
                                                        stream);
         } else if (deep) {
@@ -3071,7 +3398,10 @@ void launch_up_fused_dispatch(std::int32_t tokens, std::int32_t slices,
                                                   stream);
         }
     } else if (tokens <= 4) {
-        if (fast) {
+        if (cm1) {
+            launch_up_fused_small<bits, 4, true, false, true>(ex, ws, nslots, slices, kt_per_slice,
+                                                              repack, stream);
+        } else if (fast) {
             launch_up_fused_small<bits, 4, true, true>(ex, ws, nslots, slices, kt_per_slice, repack,
                                                        stream);
         } else if (deep) {
@@ -3088,18 +3418,18 @@ void launch_up_fused_dispatch(std::int32_t tokens, std::int32_t slices,
     }
 }
 
-template <int bits, int Tokens, bool Deep, bool Fast = false>
+template <int bits, int Tokens, bool Deep, bool Fast = false, bool Cm1 = false>
 void launch_down_fused_small(const Exl3Experts& ex, const Exl3MoeWorkspace& ws,
                              std::int32_t nslots, std::int32_t slices, std::int32_t kt_per_slice,
                              bool repack, hipStream_t stream) {
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
     if (repack) {
-        down_fused_decode_kernel<bits, Tokens, true, Deep, Fast><<<g, kThreads, 0, stream>>>(
+        down_fused_decode_kernel<bits, Tokens, true, Deep, Fast, Cm1><<<g, kThreads, 0, stream>>>(
             ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot, ws.down_part, kt_per_slice,
             ws.fuse_ctr + kFuseUpCtr, slices);
         return;
     }
-    down_fused_decode_kernel<bits, Tokens, false, Deep, Fast><<<g, kThreads, 0, stream>>>(
+    down_fused_decode_kernel<bits, Tokens, false, Deep, Fast, Cm1><<<g, kThreads, 0, stream>>>(
         ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot, ws.down_part, kt_per_slice,
         ws.fuse_ctr + kFuseUpCtr, slices);
 }
@@ -3112,11 +3442,15 @@ void launch_down_fused_dispatch(std::int32_t tokens, std::int32_t slices,
     const bool deep = tokens >= 2 && tokens <= 4 &&
                       (mb_moe_dedup_enabled() || verify_t4_deep_enabled());
     const bool fast = asc_moe_t3_fast_enabled() && tokens >= 2 && tokens <= 4;
+    const bool cm1  = cm1_moe_sub6ms_enabled() && tokens >= 2 && tokens <= 4;
     if (tokens <= 1) {
         launch_down_fused_small<bits, 1, false>(ex, ws, nslots, slices, kt_per_slice, repack,
                                                 stream);
     } else if (tokens <= 2) {
-        if (fast) {
+        if (cm1) {
+            launch_down_fused_small<bits, 2, true, false, true>(ex, ws, nslots, slices, kt_per_slice,
+                                                                repack, stream);
+        } else if (fast) {
             launch_down_fused_small<bits, 2, true, true>(ex, ws, nslots, slices, kt_per_slice,
                                                          repack, stream);
         } else if (deep) {
@@ -3127,7 +3461,10 @@ void launch_down_fused_dispatch(std::int32_t tokens, std::int32_t slices,
                                                     stream);
         }
     } else if (tokens <= 4) {
-        if (fast) {
+        if (cm1) {
+            launch_down_fused_small<bits, 4, true, false, true>(ex, ws, nslots, slices, kt_per_slice,
+                                                                repack, stream);
+        } else if (fast) {
             launch_down_fused_small<bits, 4, true, true>(ex, ws, nslots, slices, kt_per_slice,
                                                          repack, stream);
         } else if (deep) {
@@ -3532,8 +3869,11 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
     // w4-moefuse-b: fused small-MoE pass (QWR_MOE_FUSE_T1). Same split-K grid and GEMV; the last
     // slice CTA of each (unique expert, 128-column tile) runs the reduce + SwiGLU + down-input
     // rotation, so no up_reduce / rot_down launch and no act read. QWR_W12_MB_MOE_DEDUP widens it
-    // to M = 5..8 with the Tokens = 8 unroll.
-    if ((fuse_t1_enabled() || mb_moe_dedup_enabled()) && fuse_t1_shape_ok(ex, M) && split_k) {
+    // to M = 5..8 with the Tokens = 8 unroll. QWR_W12_CITADEL_MTP serves its own T = 2..4 body
+    // inside this same fused kernel, so it also opens the pass when neither of those is set.
+    const bool cm1_open = cm1_moe_sub6ms_enabled() && M >= 2 && M <= kFuseMaxTokens;
+    if ((fuse_t1_enabled() || mb_moe_dedup_enabled() || cm1_open) && fuse_t1_shape_ok(ex, M) &&
+        split_k) {
         require(ws.up_part != nullptr && ws.xr_dn != nullptr && ws.fuse_ctr != nullptr,
                 "moe_up_decode: fused path workspace missing");
         const std::int32_t kt_per_slice = up_kt / up_s;

@@ -9,6 +9,7 @@
 #include "kernels/head/sampling_device.cuh"
 #include "kernels/head/sampling_workspace.h"
 
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -544,6 +545,260 @@ __global__ __launch_bounds__(kThreads) void greedy_draft_advance_kernel(
     if (dist) dist->n = 0;
 }
 
+// ---------------------------------------------------------------------------------------------
+// QWR_W12_CM1_POLSKI_MALL: tiled MTP draft selector.
+//
+// The deployed selector is one 1024-thread CTA per draft slot: the whole draft-head domain (the
+// shortlist prefix, or a widened multilingual band) is scanned by a single CU while the rest of the
+// chip idles. The tiled variant splits the domain across up to cm1::kTilesMax CTAs, keeps the exact
+// warp-bitonic top-20 selection, and lets the last arriving CTA of the launch run the
+// normalize/min-p/top-p/draw tail. `sampling_warp_merge_top20[_from32]` is a pure selection network
+// whose key already carries the (value, id) total order, so the selected support does not depend on
+// the visit order: the drafted token and the exported q are identical to the single-CTA route.
+//
+// The one semantic difference is opt-in and only reachable through an id remap: penalties and
+// tie-breaks are evaluated in *global* id space (id_map[i]), which is what a two-band multilingual
+// shortlist needs (a compact band of high Polish BPE ids scored as if it sat in the full 248K head).
+// id_map == nullptr keeps the local-id keys of the default route byte for byte.
+namespace cm1 {
+
+constexpr int kTilesMax  = 64;
+constexpr int kTileItems = 512;  // scan quantum used to size the tile count
+constexpr int kThreads   = 256;
+constexpr int kWarps     = kThreads / 32;
+constexpr int kBits      = 128;             // logits per warp per vector step (4 per lane)
+constexpr int kStep      = kThreads * 4;    // logits per block per vector step
+constexpr int kSlots     = 8;
+constexpr int kCap       = kernels::kSamplerCandidateCap;  // 20
+
+struct Stage {
+    unsigned long long keys[kSlots][kTilesMax][kCap];  // per-tile top-20, value/id key order
+    std::int32_t arrivals[kSlots];                     // tiles finished per slot
+};
+
+}  // namespace cm1
+
+// One Stage is ~82 KiB of module .bss: no runtime allocation, so the graph capture never sees a
+// malloc. Values are reused by the next launch only after this launch's finalizer resets them.
+__device__ cm1::Stage g_cm1_draft_stage;
+
+// QWR_W12_CM1_POLSKI_MALL=1 (or the squad-wide QWR_W12_CITADEL_MTP=1) arms the tiled draft selector.
+// Cached once per process: the value must be stable across a HIP-graph capture.
+bool cm1_polski_mall_enabled() {
+    static const bool on = [] {
+        const char* a = std::getenv("QWR_W12_CM1_POLSKI_MALL");
+        const char* b = std::getenv("QWR_W12_CITADEL_MTP");
+        const bool on_a = a != nullptr && std::atoi(a) != 0;
+        const bool on_b = b != nullptr && std::atoi(b) != 0;
+        return on_a || on_b;
+    }();
+    return on;
+}
+
+__global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
+    const float* __restrict__ logits, int32_t vocab, const int32_t* __restrict__ id_map,
+    const float* __restrict__ src_hidden, float* __restrict__ dst_hidden,
+    StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
+    const kernels::SamplingConfig* __restrict__ cfg,
+    const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
+    int32_t slot, int32_t num_tiles, int32_t tile_len) {
+    kernels::pdl_wait();
+    kernels::pdl_trigger();
+    logits = kernels::pdl_coherent(logits);
+    const int tid   = int(threadIdx.x);
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int tile  = int(blockIdx.x);
+    const int vslot = (slot >= 0 && slot < cm1::kSlots) ? int(slot) : 0;
+    if (tile == 0 && src_hidden != nullptr && dst_hidden != nullptr) {
+        // Same staging copy the single-CTA selector performs; one CTA is enough for 8192 floats.
+        const float4* s4 = reinterpret_cast<const float4*>(src_hidden);
+        float4* d4       = reinterpret_cast<float4*>(dst_hidden);
+        for (int i = tid; i < dims::kStreamHidden / 4; i += cm1::kThreads) d4[i] = s4[i];
+    }
+    const kernels::SamplingConfig c = *cfg;
+    const std::int32_t* counts      = c.token_counts;
+    const bool greedy               = !(c.temperature > 0.0f);
+    const int cap                   = greedy ? 1 : cm1::kCap;
+    const int t_begin               = tile * tile_len;
+    const int t_end                 = min(vocab, t_begin + tile_len);
+    // Global id of a local draft-head column: the identity unless a shortlist remap is installed.
+    auto gid = [&](int i) { return id_map != nullptr ? static_cast<int>(id_map[i]) : i; };
+    auto adjg = [&](float raw, int g) {
+        if (counts == nullptr) { return raw; }
+        const int cc = counts[g];
+        if (cc <= 0) { return raw; }
+        return raw - (c.presence_penalty + c.frequency_penalty * float(cc));
+    };
+
+    unsigned long long top = 0ull;
+    if (greedy) {
+        // Defensive greedy branch (the host routes a zero-temperature config to the greedy kernel):
+        // per-tile block max, merged across tiles by the finalizer.
+        __shared__ unsigned long long red[cm1::kWarps];
+        unsigned long long best = 0ull;
+        for (int i = t_begin + tid; i < t_end; i += cm1::kThreads) {
+            const int g                  = gid(i);
+            const unsigned long long key = order_key(adjg(logits[i], g), g);
+            if (key > best) best = key;
+        }
+        best = kernels::sampling_block_max_key(best, red);
+        if (tid == 0) g_cm1_draft_stage.keys[vslot][tile][0] = best;
+    } else {
+        // Vectorized scan: four logits per lane per step (16 B per lane, 512 B per warp
+        // instruction) instead of one, so the whole band is read in a quarter of the issues. Every
+        // step covers one aligned 128-element chunk, so a short tile vectorizes too; the <= 130
+        // element remainder goes through the warp-strided scalar tail.
+        const int span      = t_end > t_begin ? (t_end - t_begin) : 0;
+        const int vfull_end = t_begin + (((span & ~3) / cm1::kBits) * cm1::kBits);
+        for (int v = t_begin + warp * cm1::kBits; v + cm1::kBits <= vfull_end; v += cm1::kStep) {
+            const int i          = v + lane * 4;
+            const float4 raw     = *reinterpret_cast<const float4*>(logits + i);
+            const int g0         = gid(i + 0);
+            const int g1         = gid(i + 1);
+            const int g2         = gid(i + 2);
+            const int g3         = gid(i + 3);
+            top = kernels::sampling_warp_merge_top20_from32(
+                top, kernels::sampling_sort_key(adjg(raw.x, g0), g0), cap, lane);
+            top = kernels::sampling_warp_merge_top20_from32(
+                top, kernels::sampling_sort_key(adjg(raw.y, g1), g1), cap, lane);
+            top = kernels::sampling_warp_merge_top20_from32(
+                top, kernels::sampling_sort_key(adjg(raw.z, g2), g2), cap, lane);
+            top = kernels::sampling_warp_merge_top20_from32(
+                top, kernels::sampling_sort_key(adjg(raw.w, g3), g3), cap, lane);
+        }
+        for (int chunk = vfull_end + warp * 32; chunk < t_end; chunk += cm1::kThreads) {
+            const int i            = chunk + lane;
+            unsigned long long key = 0ull;
+            if (i < t_end) {
+                const int g = gid(i);
+                key         = kernels::sampling_sort_key(adjg(logits[i], g), g);
+            }
+            top = kernels::sampling_warp_merge_top20_from32(top, key, cap, lane);
+        }
+        __shared__ unsigned long long sh[cm1::kWarps][cm1::kCap];
+        if (lane < cm1::kCap) sh[warp][lane] = top;
+        __syncthreads();
+        if (warp == 0) {
+            unsigned long long merged = (lane < cm1::kCap) ? sh[0][lane] : 0ull;
+            for (int w = 1; w < cm1::kWarps; ++w) {
+                const unsigned long long cand = (lane < cm1::kCap) ? sh[w][lane] : 0ull;
+                merged = kernels::sampling_warp_merge_top20(merged, cand, lane);
+            }
+            if (lane < cap) g_cm1_draft_stage.keys[vslot][tile][lane] = merged;
+        }
+    }
+
+    // Every CTA of the launch arrives exactly once, so the counter always reaches num_tiles.
+    __threadfence();
+    __syncthreads();
+    __shared__ int is_final;
+    if (tid == 0) {
+        is_final = (atomicAdd(&g_cm1_draft_stage.arrivals[vslot], 1) == num_tiles - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (is_final == 0) { return; }
+
+    if (greedy) {
+        __shared__ unsigned long long red2[cm1::kWarps];
+        unsigned long long best =
+            (tid < num_tiles) ? g_cm1_draft_stage.keys[vslot][tid][0] : 0ull;
+        best = kernels::sampling_block_max_key(best, red2);
+        if (tid == 0) {
+            const int32_t picked    = key_id(best);
+            out->mtp_drafts[slot]   = picked;
+            scratch->ar_token[slot] = picked;
+            if (dist != nullptr) {
+                dist->n        = 1;
+                dist->ids[0]   = picked;
+                dist->probs[0] = 1.0f;
+            }
+            g_cm1_draft_stage.arrivals[vslot] = 0;
+        }
+        return;
+    }
+
+    // Cross-tile merge of the per-tile top-20 lists (eight warps, then one warp merges the eight
+    // partials), then the exact sampler tail.
+    __shared__ float sval[cm1::kCap];
+    __shared__ std::int32_t sidx[cm1::kCap];
+    __shared__ unsigned long long fsh[cm1::kWarps][cm1::kCap];
+    {
+        unsigned long long part = 0ull;
+        for (int t = warp; t < num_tiles; t += cm1::kWarps) {
+            const unsigned long long cand =
+                (lane < cm1::kCap) ? g_cm1_draft_stage.keys[vslot][t][lane] : 0ull;
+            part = kernels::sampling_warp_merge_top20(part, cand, lane);
+        }
+        if (lane < cm1::kCap) fsh[warp][lane] = part;
+        __syncthreads();
+        if (warp == 0) {
+            unsigned long long merged = (lane < cm1::kCap) ? fsh[0][lane] : 0ull;
+            for (int w = 1; w < cm1::kWarps; ++w) {
+                const unsigned long long cand = (lane < cm1::kCap) ? fsh[w][lane] : 0ull;
+                merged = kernels::sampling_warp_merge_top20(merged, cand, lane);
+            }
+            if (lane < cm1::kCap) {
+                sval[lane] = kernels::sampling_key_float(merged);
+                sidx[lane] = kernels::sampling_key_index(merged);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid != 0) { return; }
+
+    // --- identical to the single-CTA selector's tail from `constexpr int K = 20` onwards ---
+    constexpr int K = cm1::kCap;
+    float mx        = sval[0];
+    for (int k = 1; k < K; ++k) mx = fmaxf(mx, sval[k]);
+    const float inv_t = 1.0f / c.temperature;
+    float probs[K];
+    float z = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        probs[k] = __expf((sval[k] - mx) * inv_t);
+        z += probs[k];
+    }
+    float maxp = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        probs[k] /= z;
+        maxp = fmaxf(maxp, probs[k]);
+    }
+    int n = K;
+    if (c.min_p > 0.0f) {
+        while (n > 1 && probs[n - 1] < c.min_p * maxp) --n;
+    }
+    if (c.top_p < 1.0f) {
+        float cum = 0.0f;
+        int keep  = 1;
+        for (int k = 0; k < n; ++k) {
+            cum += probs[k];
+            keep = k + 1;
+            if (cum >= c.top_p) break;
+        }
+        n = keep;
+    }
+    float sum = 0.0f;
+    for (int k = 0; k < n; ++k) sum += probs[k];
+    const float u = uniform01(c.seed, *position, kernels::kSamplePurposeDraft);
+    float cdf     = 0.0f;
+    int pick      = n - 1;
+    for (int k = 0; k < n; ++k) {
+        cdf += probs[k] / sum;
+        if (u < cdf) { pick = k; break; }
+    }
+    const int32_t picked    = sidx[pick];
+    out->mtp_drafts[slot]   = picked;
+    scratch->ar_token[slot] = picked;
+    if (dist) {
+        dist->n = n;
+        for (int k = 0; k < n; ++k) {
+            dist->ids[k]   = sidx[k];  // already a global id under the remap contract
+            dist->probs[k] = probs[k] / sum;
+        }
+    }
+    g_cm1_draft_stage.arrivals[vslot] = 0;
+}
+
 // ---- sampled T=1 ------------------------------------------------------------------------------
 // One source of truth for the counter RNG: the plain sampler and the matched-support residual
 // sampler both call spec_uniform01 (same seed ^ position<<32 ^ purpose hash, 24-bit draw).
@@ -986,6 +1241,25 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
     }();
     if (config != nullptr && position != nullptr &&
         (force_sampled || step_spec_sampled_enabled())) {
+        // QWR_W12_CM1_POLSKI_MALL: tiled scan (up to 64 CTAs + in-kernel finalize) instead of one
+        // 1024-thread CTA. Requires a 16 B-aligned row so the float4 scan is legal; tile_len is
+        // rounded up to a multiple of four so every vector step starts aligned. Same selection and
+        // same tail math, so the drafted token and q are unchanged; default path untouched.
+        if (cm1_polski_mall_enabled() && logits != nullptr && vocab > 0 &&
+            (reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u) {
+            int ntiles = (vocab + cm1::kTileItems - 1) / cm1::kTileItems;
+            if (ntiles < 1) ntiles = 1;
+            if (ntiles > cm1::kTilesMax) ntiles = cm1::kTilesMax;
+            int tile_len = (vocab + ntiles - 1) / ntiles;
+            tile_len     = ((tile_len + 3) / 4) * 4;
+            ntiles       = (vocab + tile_len - 1) / tile_len;
+            if (ntiles > cm1::kTilesMax) ntiles = cm1::kTilesMax;
+            sampled_draft_scan_kernel<<<unsigned(ntiles), cm1::kThreads, 0, s>>>(
+                logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
+                dist, slot, ntiles, tile_len);
+            QWR_HIP_CHECK(hipGetLastError());
+            return;
+        }
         sampled_draft_advance_kernel<<<1, kThreads, 0, s>>>(
             logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position, dist,
             slot, moon_tree16);

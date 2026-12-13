@@ -9,6 +9,7 @@
 #include "kernels/head/head.h"
 #include "kernels/head/sampling_device.cuh"
 
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -438,6 +439,222 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// QWR_W12_CM1_POLSKI_MALL: one-launch exact verifier.
+//
+// The deployed route is two launches per round: a 64-tile partial top-20 scan per logit column and
+// a per-column finalize CTA that re-merges the tile lists, normalizes the truncated target, and
+// lets the last column run the accept walk. That drains a ~5 wave grid and then re-launches a
+// 1-CTA-per-column grid for a merge whose input is 5 KiB of partial keys.
+//
+// This kernel keeps every piece of the math (same warp-bitonic selection, same
+// spec_normalize_support_matched, same walk) but closes the loop in place: each CTA writes its tile
+// list, the last arriving CTA of that column performs the cross-tile merge and normalization, and
+// the last column to finish runs the accept walk. Column state lives in module .bss (no allocation,
+// graph-capture safe) and is reset by the CTA that consumes it, so a subsequent launch starts from
+// zero. Logits are read as float4 (16 B per lane, 512 B per warp instruction) instead of scalar, so
+// the 248K-wide scan issues a quarter of the memory instructions. Selection is order-insensitive and
+// the tail is literally the shared helper code, so target tokens, licensed tokens and the emitted
+// stream are identical to the two-launch route.
+__device__ std::int32_t g_cm1_spec_arrive[kSamplerMaxColumns];
+__device__ std::int32_t g_cm1_spec_done;
+
+__launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_fused_kernel(
+    const float* logits, const std::int32_t* target_tokens, const std::int32_t* drafts,
+    const std::int32_t* current_extent, std::int32_t* length, std::int32_t* anchor,
+    std::int32_t* licensed_tokens, std::int32_t* licensed_count, std::int32_t* accepted,
+    const SamplingConfig* config, std::int32_t token_domain, std::int32_t physical_rows,
+    std::int32_t k, std::int32_t num_tiles, std::int32_t exact, std::int32_t target_support,
+    std::uint64_t rng_seed, std::int32_t use_seed, std::int32_t proposal_cap,
+    std::int32_t validate_proposal, SamplingWorkspace workspace,
+    const DraftDistribution* draft_dist, const std::int32_t* draft_kind) {
+    const int col  = static_cast<int>(blockIdx.y);
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    int extent     = *current_extent;
+    extent         = extent < 0 ? 0 : (extent > k ? k : extent);
+    if (col > extent) { return; }
+    const SamplingConfig cfg = *config;
+    const bool greedy        = !(cfg.temperature > 0.0f);
+    const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    if (greedy && !penalties) {
+        // Same shortcut the deployed route takes: no logit scan at all, column 0 walks the head's
+        // target tokens against the drafts. Kept verbatim so `target_tokens` stays authoritative.
+        if (col == 0 && tid == 0) {
+            int a = 0;
+            while (a < extent && target_tokens[a] == drafts[a]) ++a;
+            speculative_store_accept_result(drafts, k, a, target_tokens[a], length, anchor,
+                                            licensed_tokens, licensed_count, accepted, cfg);
+        }
+        return;
+    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int cap =
+        greedy ? 1
+               : (exact ? min(target_support, token_domain) : sampling_candidate_cap(cfg, token_domain));
+    // Merge/store widths. A penalised greedy column only needs the max, so the tile list is written
+    // one lane wide and merged with a plain block max; the sampled routes store the full cap.
+    const int mw = greedy ? kSamplerCandidateCap : cap;
+    const int sw = greedy ? 1 : cap;
+
+    const float* row = logits + static_cast<std::int64_t>(col) * physical_rows;
+    int tile_len     = (token_domain + num_tiles - 1) / num_tiles;
+    tile_len         = (tile_len + 3) & ~3;  // every vector step starts 16 B aligned
+    const int t_begin = tile * tile_len;
+    const int t_end   = min(token_domain, t_begin + tile_len);
+    const int span    = t_end > t_begin ? (t_end - t_begin) : 0;
+    const int vfull   = t_begin + (((span & ~3) / 128) * 128);
+
+    __shared__ unsigned long long sh[kSamplerBlock / 32][kSamplerCandidateCap];
+    __shared__ unsigned long long red[kSamplerBlock / 32];
+    __shared__ float cand_val[kSamplerCandidateCap];
+    __shared__ int cand_idx[kSamplerCandidateCap];
+    __shared__ float prob[kSamplerCandidateCap];
+    __shared__ int n_support;
+    __shared__ int is_final;
+
+    // Scan this tile and reduce it to its own top-`mw` list.
+    {
+        unsigned long long top = 0ull;
+        for (int v = t_begin + warp * 128; v + 128 <= vfull; v += kSamplerBlock * 4) {
+            const int i      = v + lane * 4;
+            const float4 raw = *reinterpret_cast<const float4*>(row + i);
+            const float a0 = penalties ? (exact ? spec_adjusted_logit_exact(raw.x, i + 0, cfg, drafts, col)
+                                                : sampling_adjusted_logit(raw.x, i + 0, cfg, drafts, col))
+                                       : raw.x;
+            const float a1 = penalties ? (exact ? spec_adjusted_logit_exact(raw.y, i + 1, cfg, drafts, col)
+                                                : sampling_adjusted_logit(raw.y, i + 1, cfg, drafts, col))
+                                       : raw.y;
+            const float a2 = penalties ? (exact ? spec_adjusted_logit_exact(raw.z, i + 2, cfg, drafts, col)
+                                                : sampling_adjusted_logit(raw.z, i + 2, cfg, drafts, col))
+                                       : raw.z;
+            const float a3 = penalties ? (exact ? spec_adjusted_logit_exact(raw.w, i + 3, cfg, drafts, col)
+                                                : sampling_adjusted_logit(raw.w, i + 3, cfg, drafts, col))
+                                       : raw.w;
+            top = sampling_warp_merge_top20_from32(top, sampling_sort_key(a0, i + 0), mw, lane);
+            top = sampling_warp_merge_top20_from32(top, sampling_sort_key(a1, i + 1), mw, lane);
+            top = sampling_warp_merge_top20_from32(top, sampling_sort_key(a2, i + 2), mw, lane);
+            top = sampling_warp_merge_top20_from32(top, sampling_sort_key(a3, i + 3), mw, lane);
+        }
+        for (int chunk = vfull + warp * 32; chunk < t_end; chunk += kSamplerBlock) {
+            const int i            = chunk + lane;
+            unsigned long long key = 0ull;
+            if (i < t_end) {
+                const float raw = row[i];
+                const float adj =
+                    penalties ? (exact ? spec_adjusted_logit_exact(raw, i, cfg, drafts, col)
+                                       : sampling_adjusted_logit(raw, i, cfg, drafts, col))
+                              : raw;
+                key = sampling_sort_key(adj, i);
+            }
+            top = sampling_warp_merge_top20_from32(top, key, mw, lane);
+        }
+        if (lane < kSamplerCandidateCap) sh[warp][lane] = top;
+        __syncthreads();
+        if (warp == 0) {
+            unsigned long long merged = (lane < kSamplerCandidateCap) ? sh[0][lane] : 0ull;
+#pragma unroll
+            for (int w = 1; w < kSamplerBlock / 32; ++w) {
+                const unsigned long long cand =
+                    (lane < kSamplerCandidateCap) ? sh[w][lane] : 0ull;
+                merged = sampling_warp_merge_top20(merged, cand, lane);
+            }
+            if (lane < sw) {
+                workspace.partial_keys[sampling_partial_offset(workspace, col, tile, lane)] = merged;
+            }
+        }
+    }
+
+    // Every CTA of the launch arrives exactly once (empty tail tiles included), so the column
+    // counter always reaches num_tiles and no column is ever left un-finalized.
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        is_final = (atomicAdd(&g_cm1_spec_arrive[col], 1) == num_tiles - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (is_final == 0) { return; }
+
+    if (greedy) {
+        unsigned long long best =
+            (tid < num_tiles) ? workspace.partial_keys[sampling_partial_offset(workspace, col, tid, 0)]
+                              : 0ull;
+        best = sampling_block_max_key(best, red);
+        if (tid == 0) {
+            workspace.dist_idx[sampling_dist_offset(col, 0)] = sampling_key_index(best);
+            workspace.dist_support[col]                      = 1;
+            g_cm1_spec_arrive[col]                           = 0;
+            __threadfence();
+            const int done_cols = atomicAdd(&g_cm1_spec_done, 1) + 1;
+            if (done_cols == extent + 1) {
+                __threadfence();
+                int a     = 0;
+                int tstar = 0;
+                for (int i = 0; i <= extent; ++i) {
+                    const int selected = workspace.dist_idx[sampling_dist_offset(i, 0)];
+                    if (i < extent && selected == drafts[i]) {
+                        a = i + 1;
+                        continue;
+                    }
+                    tstar = selected;
+                    break;
+                }
+                speculative_store_accept_result(drafts, k, a, tstar, length, anchor,
+                                                licensed_tokens, licensed_count, accepted, cfg);
+                g_cm1_spec_done = 0;
+            }
+        }
+        return;
+    }
+
+    unsigned long long top20 = 0ull;
+    for (int t = warp; t < num_tiles; t += kSamplerBlock / 32) {
+        const unsigned long long cand =
+            (lane < cap) ? workspace.partial_keys[sampling_partial_offset(workspace, col, t, lane)]
+                         : 0ull;
+        top20 = sampling_warp_merge_top20(top20, cand, lane);
+    }
+    if (lane < kSamplerCandidateCap) sh[warp][lane] = top20;
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long merged = (lane < kSamplerCandidateCap) ? sh[0][lane] : 0ull;
+#pragma unroll
+        for (int w = 1; w < kSamplerBlock / 32; ++w) {
+            const unsigned long long cand = (lane < kSamplerCandidateCap) ? sh[w][lane] : 0ull;
+            merged                        = sampling_warp_merge_top20(merged, cand, lane);
+        }
+        if (lane < cap) {
+            cand_val[lane] = sampling_key_float(merged);
+            cand_idx[lane] = sampling_key_index(merged);
+        }
+    }
+    __syncthreads();
+    if (exact) {
+        spec_normalize_support_matched(cfg, cand_val, prob, &n_support, cap);
+    } else {
+        sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
+    }
+    if (tid != 0) { return; }
+    workspace.dist_support[col] = n_support;
+    for (int j = 0; j < n_support; ++j) {
+        const int off            = sampling_dist_offset(col, j);
+        workspace.dist_idx[off]  = cand_idx[j];
+        workspace.dist_prob[off] = prob[j];
+    }
+    g_cm1_spec_arrive[col] = 0;
+    __threadfence();
+    const int done_cols = atomicAdd(&g_cm1_spec_done, 1) + 1;
+    if (done_cols == extent + 1) {
+        __threadfence();
+        speculative_accept_walk(drafts, extent, k, exact != 0, cfg, workspace, draft_dist,
+                                draft_kind, *length, rng_seed, use_seed != 0, proposal_cap,
+                                validate_proposal != 0, length, anchor, licensed_tokens,
+                                licensed_count, accepted);
+        g_cm1_spec_done = 0;
+    }
+}
+
 void check_drafts(std::int32_t token_domain, std::int32_t k, const char* what) {
     if (k < 1 || token_domain > dims::kVocab || !sampler_route_ok(token_domain, k + 1)) {
         throw std::invalid_argument(std::string(what) +
@@ -450,6 +667,19 @@ void check_drafts(std::int32_t token_domain, std::int32_t k, const char* what) {
 bool spec_sampled_enabled() {
     const char* env = std::getenv("QWR_SPEC_SAMPLED");
     return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
+// QWR_W12_CM1_POLSKI_MALL=1 (or the squad-wide QWR_W12_CITADEL_MTP=1) arms the one-launch verifier.
+// Cached once: the value must be stable inside a HIP-graph capture.
+bool cm1_mall_enabled() {
+    static const bool on = [] {
+        const char* a   = std::getenv("QWR_W12_CM1_POLSKI_MALL");
+        const char* b   = std::getenv("QWR_W12_CITADEL_MTP");
+        const bool on_a = a != nullptr && std::atoi(a) != 0;
+        const bool on_b = b != nullptr && std::atoi(b) != 0;
+        return on_a || on_b;
+    }();
+    return on;
 }
 
 }  // namespace
@@ -513,6 +743,20 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
     const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
     const SamplingWorkspace scratch   = layout.bind(workspace);
     const dim3 partial_grid(static_cast<unsigned int>(num_tiles), static_cast<unsigned int>(cols));
+    // QWR_W12_CM1_POLSKI_MALL: fold the tile scan, the per-column merge, the exact target
+    // normalization and the accept walk into one launch (see the fused kernel). The float4 scan
+    // needs a 16 B-aligned row base and a row width that is a multiple of four, so anything else
+    // keeps the two-launch route.
+    if (cm1_mall_enabled() && (token_domain % 4) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u) {
+        speculative_sampling_fused_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
+            logits, target_tokens, drafts, current_extent, length, anchor, licensed_tokens,
+            licensed_count, accepted, config, token_domain, token_domain, k, num_tiles,
+            exact ? 1 : 0, target_support, rng_seed, use_seed, proposal_cap, validate_q, scratch,
+            draft_dist, draft_kind);
+        QWR_HIP_CHECK(hipGetLastError());
+        return;
+    }
     // `logits` is [k+1][token_domain] row-major for this API: the caller may pass a compact
     // token_domain-wide matrix (tests do), and production passes token_domain == dims::kVocab so
     // the physical row width is unchanged there. Striding by dims::kVocab unconditionally made

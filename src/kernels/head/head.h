@@ -190,6 +190,19 @@ void speculative_prepare_verify_inputs(const std::int32_t* anchor, const std::in
 // `logits + i * token_domain`. Production passes token_domain == dims::kVocab, so the layout is
 // bit-identical to the deployed [T][kVocab] logits buffer; callers (and tests) may pass a compact
 // token_domain-wide matrix without every column past the first reading outside it.
+//
+// Opt-in accelerator (default OFF, both flags, value != 0):
+//   QWR_W12_CM1_POLSKI_MALL=1 / QWR_W12_CITADEL_MTP=1
+// fuses the partial top-20 scan, the per-column merge, the exact target normalization and the accept
+// walk into a single launch with a float4 logit scan. The math is the deployed math (same keys, same
+// spec_normalize_support_matched, same walk); only the launch shape and the load width change, so
+// the emitted marginal and the token stream are unchanged. The default path is untouched.
+//
+// Multilingual two-band draft shortlists: a draft head that scores a compact band of high Polish BPE
+// ids (which sit above a prefix-clipped QWR_DRAFT_VOCAB) can still be verified losslessly, because
+// this verifier always re-ranks the full token_domain == dims::kVocab row. The draft selector must
+// then score in *global* id space: pass the same `id_map` (shortlist column -> global id) used by
+// sample_drafts, so penalties and the (value, id) tie-break are the ones the target uses.
 void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         const std::int32_t* drafts, const std::int32_t* current_extent,
                         std::int32_t k, std::int32_t token_domain, const SamplingConfig* config,

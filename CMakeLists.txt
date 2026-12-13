@@ -32,6 +32,18 @@ option(QWR_BUILD_BENCH "Build qwengine-rocm-bench" OFF)
 option(QWR_ENABLE_LOOP "Build recurrent-depth loop support" OFF)
 option(QWR_BUILD_STUBS  "Build Wave-1 stub targets for not-yet-landed directories" ON)
 
+# CITADEL III / Order III: opt-in ISA turbo. Default OFF keeps the -O3 baseline
+# byte-for-byte in behaviour (no -march, no extra device flags) so 0/96 parity
+# and the prefill gate are untouched unless requested with -DQWR_RDNA3_TURBO=ON.
+option(QWR_RDNA3_TURBO
+  "Opt-in gfx1101 host/device ISA turbo: -march=native + RDNA3 LLVM-23 peepholes (arithmetic-neutral)" OFF)
+set(QWR_HOST_MARCH "native" CACHE STRING
+  "Host -march/-mtune value used when QWR_RDNA3_TURBO=ON (native | x86-64-v3 | ...)")
+set(QWR_RDNA3_EXTRA_HOST_FLAGS "" CACHE STRING
+  "Extra host compiler flags appended when QWR_RDNA3_TURBO=ON (space separated)")
+set(QWR_RDNA3_EXTRA_DEVICE_FLAGS "" CACHE STRING
+  "Extra HIP/device compiler flags appended when QWR_RDNA3_TURBO=ON (space separated)")
+
 if(CMAKE_GENERATOR MATCHES "Ninja")
   set_property(GLOBAL PROPERTY JOB_POOLS qwr_link=1)
   set(CMAKE_JOB_POOL_LINK qwr_link)
@@ -54,4 +66,5 @@ if(QWR_BUILD_TESTS)
 endif()
 
 message(STATUS "qwengine-rocm: build type ${CMAKE_BUILD_TYPE}, HIP arch ${CMAKE_HIP_ARCHITECTURES}")
+message(STATUS "qwengine-rocm: QWR_RDNA3_TURBO=${QWR_RDNA3_TURBO} (host -march=${QWR_HOST_MARCH})")
 message(STATUS "qwengine-rocm: third-party root ${QWR_THIRD_PARTY}")

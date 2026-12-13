@@ -20,6 +20,73 @@ set(QWR_CXX_FLAGS
   -Wno-missing-field-initializers
   -Wno-unused-but-set-variable)
 
+# ---------------------------------------------------------------------------
+# QWR_RDNA3_TURBO (opt-in, default OFF): ISA-level turbo for gfx1101 + host.
+#
+# Arithmetic-neutral by construction. Nothing here permits reassociation or
+# approximate math (-ffast-math / -funsafe-math-optimizations are never passed),
+# and -ffp-contract=off keeps the FMA-free rounding of the plain -O3 build
+# (baseline has no x86 FMA enabled, so no contraction happens today either).
+# Result: the 0/96 golden token stream is unchanged.
+#
+# Host: -march/-mtune=<QWR_HOST_MARCH>. On this box that is AVX2/BMI2/FMA seen
+#       by PLE hashing, router/CPU dispatch and the serving path.
+# Device (AMD clang 23.0.0git, gfx1101/wave32): instruction-selection and
+#       scheduling peepholes only --
+#         -amdgpu-enable-vopd          RDNA3 VALU dual-issue packing
+#         -amdgpu-enable-merge-m0      merge/hoist M0 register inits
+#         -amdgpu-remove-redundant-endcf
+#         -amdgpu-scalarize-global-loads  provably-uniform loads -> s_load
+#       All five names verified present in this clang via
+#       `clang++ -cc1 -mllvm -help-hidden`.
+# Deliberately rejected: -amdgpu-waves-per-eu (occupancy/VGPR spill cliff on
+# kernels whose register pressure is already tuned), -amdgpu-kernarg-preload
+# (changes kernel-descriptor metadata + launch path for ~0 gain), and every
+# flag that can touch FP32 rounding.
+# ---------------------------------------------------------------------------
+if(QWR_RDNA3_TURBO)
+  # NOTE on plumbing: clang needs one "-mllvm" per backend option and one
+  # "-Xarch_host" per host-only flag, but target_compile_options() de-duplicates
+  # identical options. Going through it would collapse the repeats and leave
+  # "-amdgpu-...=true" as a bare unknown clang argument. CMAKE_HIP_FLAGS is a
+  # raw command-line string, so the pairs survive verbatim; QWR_CXX_FLAGS stays
+  # a normal list because all of its tokens are unique.
+  set(_qwr_hip_turbo "")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    list(APPEND QWR_CXX_FLAGS -march=${QWR_HOST_MARCH} -mtune=${QWR_HOST_MARCH})
+    # A HIP TU is compiled by two cc1 passes; -Xarch_host keeps the host ISA
+    # flags out of the amdgcn pass (the device never sees -march=native).
+    string(APPEND _qwr_hip_turbo " -Xarch_host -march=${QWR_HOST_MARCH}")
+  else()
+    message(WARNING "qwr: QWR_RDNA3_TURBO host -march=${QWR_HOST_MARCH} skipped on "
+      "'${CMAKE_SYSTEM_PROCESSOR}' (x86-64 only)")
+  endif()
+  list(APPEND QWR_CXX_FLAGS -ffp-contract=off)
+  string(APPEND _qwr_hip_turbo " -Xarch_host -ffp-contract=off")
+
+  # gfx1101 / LLVM 23 device peepholes (see block comment above).
+  string(APPEND _qwr_hip_turbo " -mllvm -amdgpu-enable-vopd=true")
+  string(APPEND _qwr_hip_turbo " -mllvm -amdgpu-enable-merge-m0=true")
+  string(APPEND _qwr_hip_turbo " -mllvm -amdgpu-remove-redundant-endcf=true")
+  string(APPEND _qwr_hip_turbo " -mllvm -amdgpu-scalarize-global-loads=true")
+
+  # Per-build A/B escape hatches: space-separated, no blank space inside a flag.
+  if(QWR_RDNA3_EXTRA_HOST_FLAGS)
+    separate_arguments(_qwr_host_extra NATIVE_COMMAND "${QWR_RDNA3_EXTRA_HOST_FLAGS}")
+    list(APPEND QWR_CXX_FLAGS ${_qwr_host_extra})
+    foreach(_qwr_f IN LISTS _qwr_host_extra)
+      string(APPEND _qwr_hip_turbo " -Xarch_host ${_qwr_f}")
+    endforeach()
+  endif()
+  if(QWR_RDNA3_EXTRA_DEVICE_FLAGS)
+    string(APPEND _qwr_hip_turbo " ${QWR_RDNA3_EXTRA_DEVICE_FLAGS}")
+  endif()
+
+  set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS}${_qwr_hip_turbo}")
+  message(STATUS "qwr: QWR_RDNA3_TURBO=ON  host=-march=${QWR_HOST_MARCH} fp-contract=off  "
+    "dev=[vopd,m0,endcf,scalar-loads]")
+endif()
+
 function(qwr_hip_target target)
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:${QWR_HIP_FLAGS}>)
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${QWR_CXX_FLAGS}>)

@@ -869,6 +869,38 @@ bool mtp_fc_rows_supported(std::int32_t groups, std::int32_t streams);
 void mtp_fc_rows(Bf16* out, const Bf16* x, std::int32_t groups, std::int32_t streams, const Bf16* w,
                  std::int32_t n, std::int32_t k, hipStream_t s);
 
+namespace {
+
+// QWR_W12_CITADEL_PREFILL / QWR_W12_CP1_MTP_PREFILL (default OFF; either variable enables it):
+// the two MTP merge projections are dense BF16 [2048][2048] matrices applied to T rows
+// (fc_embedding, `streams` = 1) resp. T*kStreams rows (fc_hidden, `streams` = 4). They reach
+// launch_float's gemv fallback because gemm_float_wmma only covers the StoreF32 epilogue, and
+// gemv_float_kernel re-reads the whole 8 MiB matrix once per row: a 512-token prefill chunk paid
+// 512 + 4*512 = 2560 sweeps (~20 GiB of weight traffic) inside a single MTP layer, which is the
+// measured +93 ms MTP-on prefill penalty (1,635 -> 1,259 tok/s). mtp_fc_rows already keeps one
+// accumulator per row `group` so one weight pass feeds every row of a launch, with the same
+// lane-strided accumulation order and the same warp_sum tree as gemv_float_kernel, so its output
+// is bit-identical per row. Its template caps a launch at kMtpFcMaxGroup = 8 groups, so walk the
+// chunk in 8-group slices (the same slice-the-chunk shape dflash_context_materialize already
+// uses for its 512-row prefill chunk). Traffic drops from 2560 sweeps to 512/8*2 = 128 sweeps.
+constexpr std::int32_t kMtpFcGroupCap = 8;
+
+bool mtp_fc_rows_chunked(Bf16* out, const Bf16* x, std::int32_t tokens, std::int32_t streams,
+                         const Bf16* w, std::int32_t n, std::int32_t k, hipStream_t s) {
+    if (tokens <= 0 || !mtp_fc_rows_supported(kMtpFcGroupCap, streams)) return false;
+    // One token owns `streams` rows of the weight input and of the output.
+    const std::size_t rows = static_cast<std::size_t>(streams);
+    for (std::int32_t t0 = 0; t0 < tokens; t0 += kMtpFcGroupCap) {
+        const std::int32_t g = std::min(kMtpFcGroupCap, tokens - t0);
+        const std::size_t row0 = static_cast<std::size_t>(t0) * rows;
+        mtp_fc_rows(out + row0 * static_cast<std::size_t>(n),
+                    x + row0 * static_cast<std::size_t>(k), g, streams, w, n, k, s);
+    }
+    return true;
+}
+
+}  // namespace
+
 void Forward::mtp_merge(const Exl3MtpWeights& m, const float* x_src, const StepIo& io,
                         hipStream_t s) {
     Workspace& ws        = *ctx_.ws;
@@ -892,14 +924,31 @@ void Forward::mtp_merge(const Exl3MtpWeights& m, const float* x_src, const StepI
     }();
     const bool fused = inf_mtpgraph && mtp_fc_rows_supported(T, 1) &&
                        mtp_fc_rows_supported(T, dims::kStreams);
-    if (fused) {
+    // QWR_W12_CITADEL_PREFILL / QWR_W12_CP1_MTP_PREFILL (default OFF): a wide prefill chunk keeps
+    // one weight sweep per 8 rows instead of one sweep per row. Only T > kMtpFcGroupCap changes:
+    // the decode / verify widths (T <= 8) keep their historical launches untouched.
+    static const bool citadel_prefill = [] {
+        const char* a = std::getenv("QWR_W12_CITADEL_PREFILL");
+        const char* b = std::getenv("QWR_W12_CP1_MTP_PREFILL");
+        return (a != nullptr && std::atoi(a) != 0) || (b != nullptr && std::atoi(b) != 0);
+    }();
+    const bool chunked = citadel_prefill && T > kMtpFcGroupCap &&
+                         mtp_fc_rows_supported(kMtpFcGroupCap, 1) &&
+                         mtp_fc_rows_supported(kMtpFcGroupCap, dims::kStreams);
+    if (chunked && mtp_fc_rows_chunked(ws.mtp_e, ws.emb_n, T, 1, m.fc_embedding.data,
+                                        dims::kHidden, dims::kHidden, s)) {
+        // bit-identical fused sweep over the chunk
+    } else if (fused) {
         mtp_fc_rows(ws.mtp_e, ws.emb_n, T, 1, m.fc_embedding.data, dims::kHidden, dims::kHidden, s);
     } else {
         linear(bf16_weight(m.fc_embedding, dims::kHidden, dims::kHidden), ws.emb_n, T,
                k::linear_store_bf16(ws.mtp_e), s);
     }
     k::rmsnorm_bf16(x_src, T, dims::kStreamHidden, m.hnorm.data, ws.hid_n, s);
-    if (fused) {
+    if (chunked && mtp_fc_rows_chunked(ws.mtp_h, ws.hid_n, T, dims::kStreams, m.fc_hidden.data,
+                                        dims::kHidden, dims::kHidden, s)) {
+        // bit-identical fused sweep over the chunk
+    } else if (fused) {
         mtp_fc_rows(ws.mtp_h, ws.hid_n, T, dims::kStreams, m.fc_hidden.data, dims::kHidden,
                     dims::kHidden, s);
     } else {
