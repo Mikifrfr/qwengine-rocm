@@ -586,8 +586,27 @@ void Engine::Impl::process(RequestState& rq) {
     try {
         const auto t_prefill = Clock::now();
         model::PrefillHooks hooks;
+        // An appended turn diverges before the final chat-template suffix.
+        // Keep one extra full-chunk boundary near the tail. SessionStore still
+        // checks the actual common prefix (including MTP lookahead), and the
+        // runtime consumes the same chunk shapes as a cold prefill.
+        static const bool tail_cache = [] {
+            const char* v = std::getenv("QWR_ASTRA_TAIL");
+            return v && std::atoi(v) != 0;
+        }();
+        const auto chunk = rt_->options().prefill_chunk;
+        const bool cache_tail = tail_cache && rq.prompt.allow_prefix_reuse &&
+                                rq.options.execution.allow_prefix_reuse &&
+                                n >= engine::kSnapshotInterval && chunk > 0 &&
+                                engine::kSnapshotInterval % chunk == 0;
+        // Leave at least 32 tokens for the closing template and one-token lookahead.
+        const auto tail = cache_tail ? ((n - 32) / chunk) * chunk : -1;
         hooks.after_chunk = [&](std::int32_t position) {
-            if (position < n && position % engine::kSnapshotInterval == 0) sessions_->take(*rt_);
+            if (position < n && (position % engine::kSnapshotInterval == 0 || position == tail))
+                sessions_->take(*rt_);
+            if (tail_cache && n >= 32768 && (position % 8192 == 0 || position == n))
+                spdlog::info("[astra.prefill] position={} total={} reused={} seconds={:.3f}",
+                             position, n, reused, seconds_between(t_prefill, Clock::now()));
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
