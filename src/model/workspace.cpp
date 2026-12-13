@@ -137,6 +137,12 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
             // X_mtp is first written.
             w.X_mtp = reinterpret_cast<float*>(at(off));
         }
+    } else if (o.has_mtp) {
+        w.emb_n = c.take<hip_bfloat16>(T * dims::kHidden);
+        w.mtp_e = c.take<hip_bfloat16>(T * dims::kHidden);
+        w.hid_n = c.take<hip_bfloat16>(T * dims::kStreamHidden);
+        w.mtp_h = c.take<hip_bfloat16>(T * dims::kStreamHidden);
+        w.X_mtp = c.take<float>(T * dims::kStreamHidden);
     }
 
     const std::size_t mixer_base = c.off;

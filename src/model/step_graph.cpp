@@ -112,13 +112,25 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     // so the step body must never touch host memory. finish() copies the two floats after the
     // stream sync, outside the graph.
     draft_stats_dev_ = reinterpret_cast<float*>(b + l.stats);
-    host_         = MappedHostBuffer(align_up(sizeof(StepInDev)) + sizeof(StepOutDev));
+    stats_mapped_ = [] {
+        const char* v = std::getenv("QWR_W12_SUP1_STEPMAPPED");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    host_         = MappedHostBuffer(align_up(sizeof(StepInDev)) + sizeof(StepOutDev) +
+                                     (stats_mapped_ ? std::size_t(16) : std::size_t(0)));
     in_host_      = static_cast<StepInDev*>(host_.data());
     out_host_     = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.data()) +
                                               align_up(sizeof(StepInDev)));
     in_mapped_    = static_cast<const StepInDev*>(host_.device_ptr());
     out_mapped_   = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.device_ptr()) +
                                                 align_up(sizeof(StepInDev)));
+    if (stats_mapped_) {
+        const std::size_t stats_off = align_up(sizeof(StepInDev)) + sizeof(StepOutDev);
+        draft_stats_host_ =
+            reinterpret_cast<float*>(static_cast<unsigned char*>(host_.data()) + stats_off);
+        draft_stats_mapped_ =
+            reinterpret_cast<float*>(static_cast<unsigned char*>(host_.device_ptr()) + stats_off);
+    }
     // DFlash keeps the QWR_SPEC_SAMPLED gate; MTP is already opt-in via QWR_MTP and must verify
     // its drafts exactly at temperature > 0 so the emitted marginal stays the target p.
     sampled_spec_gate_  = (dflash_ && step_spec_sampled_enabled()) || mtp_;
@@ -146,6 +158,15 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
             return enabled("QWR_SPEC_T1_SAMPLER") || enabled("QWR_SAMPLER_FAST");
         }();
         sampler_fast_ = sampler_fast;
+    }
+    {
+        // QWR_SUP_FORK=1 (default OFF): pre-create the fold fork/join events. They must exist before
+        // the first capture (creating an event inside a captured body is not capture-legal), and the
+        // aux stream they pair with is the pre-created non-blocking one from ModelRuntime.
+        if (env_flag("QWR_SUP_FORK") && rt_.forward().context().aux_stream != nullptr) {
+            QWR_HIP_CHECK(hipEventCreateWithFlags(&fold_fork_, hipEventDisableTiming));
+            QWR_HIP_CHECK(hipEventCreateWithFlags(&fold_join_, hipEventDisableTiming));
+        }
     }
     set_sampling(k::SamplingConfig{});
 }
@@ -357,6 +378,7 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
     const auto t0 = now();
+    hipStream_t fold_bg = nullptr;
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     StepIo io;
     io.T               = T;
@@ -421,10 +443,21 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
             step_greedy_verify_accept(ws.logits, T, dims::kVocab, in_dev_, out_dev_, scratch_,
                                       st.gdn_control(), config_dev_, false, s);
         }
-        const hipStream_t bg = draft ? fwd.fork_background(s) : nullptr;
-        k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
-                    bg ? bg_fold_ctas_ : 0);
-        k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
+        // QWR_SUP_FORK=1 (default OFF): the GDN fold and the PLE conv fold replay the verify round's
+        // recorded columns into the state pool / conv state and touch nothing the MTP draft block
+        // below reads (the MTP layer is QSA, its cache is a separate state bank), so they run
+        // concurrently on the aux stream while the draft block runs here. Fork/join are event nodes
+        // of the same captured HIP graph; the join is at the end of the step, after enqueue_mtp.
+        hipStream_t aux = fwd.context().aux_stream;
+        if (draft && fold_fork_ != nullptr && fold_join_ != nullptr && aux != nullptr) {
+            QWR_HIP_CHECK(hipEventRecord(fold_fork_, s));
+            QWR_HIP_CHECK(hipStreamWaitEvent(aux, fold_fork_, 0));
+            fold_bg = aux;
+        }
+        const hipStream_t fbs = fold_bg != nullptr ? fold_bg : s;
+        k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, fbs,
+                    fold_bg ? bg_fold_ctas_ : 0);
+        k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, fbs);
     }
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
     const auto t3 = now();
@@ -453,8 +486,15 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         std::printf("[prof step%02d] layers=%.2f mixhead=%.2f accept=%.2f dflash=%.2f\n", T,
                     ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4));
     }
+    if (fold_bg != nullptr) {
+        QWR_HIP_CHECK(hipEventRecord(fold_join_, fold_bg));
+        QWR_HIP_CHECK(hipStreamWaitEvent(s, fold_join_, 0));
+    }
     fwd.join_background(s);
     step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
+    if (draft && sampled_dflash_ && draft_stats_mapped_ != nullptr) {
+        step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
+    }
 }
 
 StepResult StepRunner::finish(double seconds, bool draft) {
@@ -471,12 +511,17 @@ StepResult StepRunner::finish(double seconds, bool draft) {
     if (logit_diagnostics_)
         std::memcpy(r.target_gap, out_host_->target_gap, sizeof(float) * std::size_t(r.count));
     if (sampled_dflash_ && draft) {
-        // The stats were produced on the device (graph-capturable); the caller already synchronized
-        // the stream before finish(), so this two-float copy never lands inside the graph.
-        QWR_HIP_CHECK(hipMemcpy(&draft_confidence_, draft_stats_dev_, sizeof(float),
-                                hipMemcpyDeviceToHost));
-        QWR_HIP_CHECK(
-            hipMemcpy(&draft_entropy_, draft_stats_dev_ + 1, sizeof(float), hipMemcpyDeviceToHost));
+        if (draft_stats_host_ != nullptr) {
+            draft_confidence_  = draft_stats_host_[0];
+            draft_entropy_     = draft_stats_host_[1];
+        } else {
+            // The stats were produced on the device (graph-capturable); the caller already synchronized
+            // the stream before finish(), so this two-float copy never lands inside the graph.
+            QWR_HIP_CHECK(hipMemcpy(&draft_confidence_, draft_stats_dev_, sizeof(float),
+                                    hipMemcpyDeviceToHost));
+            QWR_HIP_CHECK(
+                hipMemcpy(&draft_entropy_, draft_stats_dev_ + 1, sizeof(float), hipMemcpyDeviceToHost));
+        }
         r.draft_confidence = draft_confidence_;
         r.draft_entropy    = draft_entropy_;
     }
@@ -527,6 +572,9 @@ StepResult StepRunner::first_token(std::int32_t length) {
         }
     }
     step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
+    if (draft && sampled_dflash_ && draft_stats_mapped_ != nullptr) {
+        step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
+    }
     QWR_HIP_CHECK(hipStreamSynchronize(s));
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return finish(secs, draft);

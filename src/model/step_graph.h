@@ -125,6 +125,12 @@ private:
     bool sampler_fast_ = false;  // QWR_SPEC_T1_SAMPLER=1 / QWR_SAMPLER_FAST=1 (token-identical)
     bool sampled_      = false;  // host-side temperature > 0 of the current SamplingConfig
     int32_t bg_fold_ctas_ = 128;
+    // QWR_SUP_FORK=1 (default OFF): the verify-round GDN/PLE folds are data-independent of the MTP
+    // K-draft block, so they run on the aux stream while the draft block runs on the step stream.
+    // The events are pre-created in the constructor (never inside a captured body: on WDDM a
+    // creation during capture defeats graph capture).
+    hipEvent_t fold_fork_ = nullptr;
+    hipEvent_t fold_join_ = nullptr;
     DeviceBuffer dev_;
     MappedHostBuffer host_;
     StepInDev* in_dev_           = nullptr;
@@ -141,6 +147,9 @@ private:
     // Device-side draft confidence/entropy: written inside the (captured) step, copied to these
     // host scalars in finish() after the stream sync.
     float* draft_stats_dev_      = nullptr;
+    float* draft_stats_host_     = nullptr;
+    float* draft_stats_mapped_   = nullptr;
+    bool stats_mapped_           = false;
     float draft_confidence_      = 0.0f;
     float draft_entropy_         = 0.0f;
     std::array<std::int32_t, kStepMaxTokens> last_mtp_{};

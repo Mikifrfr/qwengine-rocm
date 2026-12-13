@@ -227,6 +227,37 @@ bool ov2_trellis_moe_enabled() {
     return env;
 }
 
+// QWR_SUP_MOE_ONESHOT (default OFF): ORDER III ATOMIC pass over the T = 2..4 verify MoE. The routed
+// expert GEMV is not short of arithmetic, it is short of *DRAM request efficiency*: the strip
+// reader walks one 16-column tile per warp with two scalar dword loads per lane, so a warp issues
+// 64 four-byte requests for the 96-192 bytes of one tile and every k tile is a separate
+// narrow request stream. The expert pass therefore streams at a fraction of the dense GEMV rate in
+// the very same EXL3 format. Here the CTA stops reading the strip as scattered lane fields and
+// stages whole kt chunks into LDS first:
+//   * for a fixed 128-column block the strip is contiguous per kt (kExl3TrellisStripTiles tiles of
+//     8*bits words), so four kt tiles = one 3-8 KB contiguous span per projection. The CTA fills
+//     that span with uint4 loads (16 B per lane, fully coalesced), one span per projection per
+//     chunk, and double-buffers the next chunk behind the current chunk's decode+dot;
+//   * decoding then reads its two field words out of LDS, where the 32 lanes of a warp hit 24-32
+//     distinct words (broadcast/2-way at worst), so the per-tile decode cost is unchanged while
+//     the DRAM side sees 16 B/lane bursts instead of 4 B/lane;
+//   * the rolling prefetch window disappears (its 4 x D VGPRs go away), so the kernel keeps a
+//     small register footprint and the staged activation rows of the Citadel II body are reused
+//     verbatim (load_up_rows / moe_dot_up_batch / lane_frags_fast).
+// Every partial plane, every winner epilogue value and the slice geometry are the deployed ones:
+// same kt order, same slot order, same per-accumulator fdot2 order, same ascending slice sum, same
+// up_s slices, so the output is bit-identical to the split/fused path. The flag also asks the down
+// pass for the Citadel II staged body (bit-identical, see down_strip_cm1_dispatch), so the whole
+// T = 2..4 MoE tail stays on one arithmetic path. M = 2..4 only, strip layout only, bits <= 4 only;
+// unset/0 leaves every dispatch byte for byte as master has it.
+bool sup_moe_oneshot_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_SUP_MOE_ONESHOT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
 // ------------------------------------------------------- w6-moe-t1-bw: bandwidth-first T=1 pass
 // QWR_MOE_T1_BW (default off, T = 1 only) replaces rot_up + up_fused_decode_kernel with one pass
 // whose grid is one CTA per (unique expert, 128-column block, k slice) and whose k range is a
@@ -1992,6 +2023,254 @@ __global__ __launch_bounds__(kThreads) void down_fused_decode_kernel(
     for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
 }
 
+// ------------------------------------- sup oneshot: LDS-staged wide-load strip (QWR_SUP_MOE_ONESHOT)
+// One kt chunk is kSupChunkKt consecutive k tiles of the 128-column block: their strip words are
+// contiguous (kExl3TrellisStripTiles * 8 * bits per kt), so the CTA fetches the span with uint4
+// loads and decodes the eight warp tiles out of LDS. Same decode (lane_frags_fast), same staged
+// activation rows and same fdot2 order as the Citadel II body, so every partial is bit-identical.
+constexpr int kSupChunkKt = 4;
+constexpr int kSupStripWords(int bits) { return kExl3TrellisStripTiles * 8 * bits; }
+
+// Copy one chunk of the gate/up strip (kSupChunkKt kt tiles = contiguous kSupChunkKt * kS words
+// from each projection) into the staged LDS buffer with 16-byte per-lane loads. Every tile of the
+// strip layout sits on a 16-byte boundary (exl3_trellis.cuh) and a chunk span is a whole number of
+// tiles, so the uint4 form is naturally aligned.
+template <int bits>
+__device__ __forceinline__ void up_oneshot_fetch(std::uint32_t (&sdst_gate)[kSupChunkKt][kSupStripWords(bits)],
+                                                 std::uint32_t (&sdst_up)[kSupChunkKt][kSupStripWords(bits)],
+                                                 const std::uint32_t* __restrict__ gs,
+                                                 const std::uint32_t* __restrict__ us, int tid) {
+    constexpr int kS   = kSupStripWords(bits);
+    constexpr int kVec = (kSupChunkKt * kS) / 4;
+    static_assert((kSupChunkKt * kS) % 4 == 0, "up_oneshot: uint4 fill");
+    uint4* gd = reinterpret_cast<uint4*>(&sdst_gate[0][0]);
+    uint4* ud = reinterpret_cast<uint4*>(&sdst_up[0][0]);
+    for (int i = tid; i < kVec; i += kThreads) {
+        gd[i] = reinterpret_cast<const uint4*>(gs)[i];
+        ud[i] = reinterpret_cast<const uint4*>(us)[i];
+    }
+}
+
+template <int bits, int Tokens, int N>
+__device__ __forceinline__ void up_oneshot_arm(const std::uint32_t (&sg)[kSupChunkKt][kSupStripWords(bits)],
+                                               const std::uint32_t (&su)[kSupChunkKt][kSupStripWords(bits)],
+                                               int wofs, const __half2* __restrict__ xg2,
+                                               const __half2* __restrict__ xu2,
+                                               const std::int32_t (&slots)[Tokens], int k, int a,
+                                               int i0, int i1, int sh, int step0,
+                                               float (&acc_g)[Tokens][2],
+                                               float (&acc_u)[Tokens][2]) {
+    std::int32_t roff[N];
+#pragma unroll
+    for (int s = 0; s < N; ++s) roff[s] = slots[s] * (k >> 1) + a;
+#pragma unroll
+    for (int t = 0; t < kSupChunkKt; ++t) {
+        __half2 ga[N], gb[N], ua[N], ub[N];
+        load_up_rows(xg2, xu2, roff, step0 + t * 8, ga, gb, ua, ub);
+        __half2 fg[4], fu[4];
+        exl3::lane_frags_fast<bits>(sg[t][wofs + i0], sg[t][wofs + i1], sh, fg);
+        exl3::lane_frags_fast<bits>(su[t][wofs + i0], su[t][wofs + i1], sh, fu);
+        moe_dot_up_batch<Tokens, N>(fg, fu, ga, gb, ua, ub, acc_g, acc_u);
+    }
+}
+
+// up_fused_decode_kernel with the strip reader replaced by the LDS-staged wide-load pipeline. The
+// partial planes, the last-arrival counter and the winner epilogue are the deployed code.
+template <int bits, int Tokens>
+__global__ __launch_bounds__(kThreads) void up_oneshot_decode_kernel(
+    const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
+    const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
+    const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act,
+    float* __restrict__ part, std::int32_t kt_per_slice, std::uint32_t* __restrict__ ctr,
+    std::uint16_t* __restrict__ xr_dn, std::int32_t slices) {
+    static_assert(Tokens <= kFuseDedupTokens, "up_oneshot: M <= 8");
+    static_assert(bits >= 1 && bits <= 4, "up_oneshot: strip-v1 field reader only");
+    constexpr int kS   = kSupStripWords(bits);
+    constexpr int kKtc = kSupChunkKt;
+    __shared__ std::uint32_t sT[2][2][kKtc][kS];  // [gate|up][buffer][kt in chunk][strip words]
+    __shared__ std::int32_t sSlot[kWarps];
+    __shared__ std::int32_t sCnt;
+    __shared__ std::int32_t sWin;
+
+    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int col0 = static_cast<int>(blockIdx.x) * 128;
+    const std::int32_t e = uniq[blockIdx.y];
+    const std::uint64_t* mask =
+        uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
+    std::int32_t slots[Tokens];
+    const int cnt = mask_slots<Tokens>(mask, slots);
+    if (cnt == 0) return;
+
+    const int k        = ex.gate.k;
+    const int kt_total = k / 16;
+    const std::uint16_t* tg =
+        ex.gate.trellis + static_cast<std::size_t>(e) * ex.gate_trellis_stride;
+    const std::uint16_t* tu = ex.up.trellis + static_cast<std::size_t>(e) * ex.up_trellis_stride;
+    const __half* xg        = reinterpret_cast<const __half*>(xr);
+    const __half* xu = reinterpret_cast<const __half*>(xr) + static_cast<std::size_t>(nslots + 1) * k;
+    const int g      = lane >> 2;
+    const int a      = lane & 3;
+
+    const int slice    = static_cast<int>(blockIdx.z);
+    const int kt_begin = slice * kt_per_slice;
+    const int kt_end   = std::min(kt_total, kt_begin + kt_per_slice);
+    if (kt_begin >= kt_end) return;
+    const int ns = cnt;
+
+    float acc_g[Tokens][2];
+    float acc_u[Tokens][2];
+#pragma unroll
+    for (int i = 0; i < Tokens; ++i) {
+        acc_g[i][0] = acc_g[i][1] = acc_u[i][0] = acc_u[i][1] = 0.0f;
+    }
+
+    const int colblk         = col0 >> 7;
+    const std::uint32_t* tgu = reinterpret_cast<const std::uint32_t*>(tg);
+    const std::uint32_t* tuu = reinterpret_cast<const std::uint32_t*>(tu);
+    const std::size_t sbase = static_cast<std::size_t>(colblk) *
+                              static_cast<std::size_t>(kt_total) * static_cast<std::size_t>(kS);
+    std::int32_t i0, i1, sh;
+    exl3::lane_field_geom2<bits>(lane, i0, i1, sh);
+    const __half2* xg2 = reinterpret_cast<const __half2*>(xg);
+    const __half2* xu2 = reinterpret_cast<const __half2*>(xu);
+    constexpr int W    = 8 * bits;
+
+    int kt  = kt_begin;
+    int buf = 0;
+    up_oneshot_fetch<bits>(sT[0][0], sT[1][0],
+                           tgu + sbase + static_cast<std::size_t>(kt_begin) * kS,
+                           tuu + sbase + static_cast<std::size_t>(kt_begin) * kS, tid);
+    __syncthreads();
+    const int wofs = warp * W;
+    for (;;) {
+        const int nxt   = kt + kKtc;
+        const bool more = nxt < kt_end;
+        if (more) {
+            up_oneshot_fetch<bits>(sT[0][buf ^ 1], sT[1][buf ^ 1],
+                                   tgu + sbase + static_cast<std::size_t>(nxt) * kS,
+                                   tuu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
+        }
+        if (ns <= 1) {
+            up_oneshot_arm<bits, Tokens, 1>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k, a, i0,
+                                            i1, sh, kt * 8, acc_g, acc_u);
+        } else if (ns == 2) {
+            up_oneshot_arm<bits, Tokens, 2>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k, a, i0,
+                                            i1, sh, kt * 8, acc_g, acc_u);
+        } else if constexpr (Tokens >= 4) {
+            if (ns == 3) {
+                up_oneshot_arm<bits, Tokens, 3>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k,
+                                                a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            } else {
+                up_oneshot_arm<bits, Tokens, 4>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k,
+                                                a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            }
+        }
+        if (!more) break;
+        __syncthreads();
+        buf ^= 1;
+        kt = nxt;
+    }
+
+#pragma unroll
+    for (int s = 0; s < Tokens; ++s) {
+        acc_g[s][0] += __shfl_xor(acc_g[s][0], 1);
+        acc_g[s][0] += __shfl_xor(acc_g[s][0], 2);
+        acc_g[s][1] += __shfl_xor(acc_g[s][1], 1);
+        acc_g[s][1] += __shfl_xor(acc_g[s][1], 2);
+        acc_u[s][0] += __shfl_xor(acc_u[s][0], 1);
+        acc_u[s][0] += __shfl_xor(acc_u[s][0], 2);
+        acc_u[s][1] += __shfl_xor(acc_u[s][1], 1);
+        acc_u[s][1] += __shfl_xor(acc_u[s][1], 2);
+    }
+    if (a == 0) {
+        const std::int32_t n = ex.gate.n;
+        const std::size_t slice_stride =
+            static_cast<std::size_t>(kPartSlots) * static_cast<std::size_t>(n);
+        const std::size_t plane_stride = static_cast<std::size_t>(kUpSlicesMax) * slice_stride;
+        const int col                  = (col0 >> 4) * 16 + warp * 16 + g;
+        for (int s = 0; s < cnt; ++s) {
+            float* pg = part +
+                        (static_cast<std::size_t>(slice) * kPartSlots +
+                         static_cast<std::size_t>(slots[s])) *
+                            static_cast<std::size_t>(n) +
+                        col;
+            pg[0] = acc_g[s][0];
+            pg[8] = acc_g[s][1];
+            pg += plane_stride;
+            pg[0] = acc_u[s][0];
+            pg[8] = acc_u[s][1];
+        }
+    }
+    __threadfence();
+    __syncthreads();
+
+    if (tid == 0) {
+        const unsigned last = static_cast<unsigned>(slices) - 1u;
+        const unsigned old  = atomicInc(reinterpret_cast<unsigned*>(ctr) +
+                                           static_cast<std::size_t>(blockIdx.y) * kUpTiles +
+                                           static_cast<std::size_t>(blockIdx.x),
+                                       last);
+        sWin = old == last ? 1 : 0;
+        std::int32_t n = 0;
+        if (sWin) {
+            for (int t = 0; t < Tokens; ++t) {
+                const u32 km = mask_byte(mask, t);
+                if (km != 0u) sSlot[n++] = t * kTopK + (__ffs(static_cast<int>(km)) - 1);
+            }
+        }
+        sCnt = n;
+    }
+    // Same winner publication as the Citadel II body: the barrier publishes sWin, and only the CTA
+    // that actually won pays the device-scope invalidate before reading another slice's plane.
+    __syncthreads();
+    if (!sWin || warp >= sCnt) return;
+    __threadfence();
+
+    const std::int32_t slot = sSlot[warp];
+    const std::int32_t n    = ex.gate.n;
+    const std::size_t slice_stride =
+        static_cast<std::size_t>(kPartSlots) * static_cast<std::size_t>(n);
+    const float* pg = part + static_cast<std::size_t>(slot) * n + col0 + lane * 4;
+    const float* pu = pg + static_cast<std::size_t>(kUpSlicesMax) * slice_stride;
+    float vg[4], vu[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) vg[i] = vu[i] = 0.0f;
+    for (int s = 0; s < slices; ++s) {
+        const float* gs = pg + static_cast<std::size_t>(s) * slice_stride;
+        const float* us = pu + static_cast<std::size_t>(s) * slice_stride;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vg[i] += gs[i];
+            vu[i] += us[i];
+        }
+    }
+    exl3::had128_wave_scaled(vg, lane);
+    exl3::had128_wave_scaled(vu, lane);
+
+    const __half* svg = ex.gate.svh + static_cast<std::size_t>(e) * ex.gate_svh_stride + col0;
+    const __half* svu = ex.up.svh + static_cast<std::size_t>(e) * ex.up_svh_stride + col0;
+    const __half* sud = ex.down.suh + static_cast<std::size_t>(e) * ex.down_suh_stride + col0;
+    std::uint16_t* row = act + static_cast<std::size_t>(slot) * n + col0;
+    __half* xd         = reinterpret_cast<__half*>(xr_dn +
+                                           static_cast<std::size_t>(slot) * ex.down.k + col0);
+    float vr[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c      = lane * 4 + i;
+        const float gv   = vg[i] * __half2float(svg[c]);
+        const float uv   = vu[i] * __half2float(svu[c]);
+        const std::uint16_t act_bits = bf16_bits_of(silu(gv) * uv);
+        row[c]           = act_bits;
+        vr[i]            = bf16_to_float_d(bf16_dev_from_bits(act_bits)) * __half2float(sud[c]);
+    }
+    exl3::had128_wave_scaled(vr, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) xd[lane * 4 + i] = __float2half_rn(vr[i]);
+}
+
 // ------------------------------------------------------- w6-moe-t1-bw: T = 1 bandwidth-first pass
 // The gate/up dot against the in-block rotated activation chunk (the split kernel's per-lane dot
 // order verbatim, so the partials are bit-identical for the same slice geometry).
@@ -3668,7 +3947,12 @@ void launch_up_fused_dispatch(std::int32_t tokens, std::int32_t slices,
     // two-window reader (see up_strip_ov2_dispatch), so the flag is never a no-op when the
     // Citadel flags are unset.
     const bool ov2 = ov2_trellis_moe_enabled() && tokens >= 2 && tokens <= 4;
-    const bool cm1 = (cm1_moe_sub6ms_enabled() || ov2) && tokens >= 2 && tokens <= 4;
+    // QWR_SUP_MOE_ONESHOT also selects the Citadel II staged body, so the projection the oneshot
+    // up pass does not own (the down half, and the up fallback) still runs the deep-window staged
+    // strip instead of the two-tile master window. The body is bit-identical (same kt/slot/fdot2
+    // and ascending-slice order), so this cannot move a single partial plane.
+    const bool cm1 = (cm1_moe_sub6ms_enabled() || ov2 || sup_moe_oneshot_enabled()) &&
+                     tokens >= 2 && tokens <= 4;
     if (tokens <= 1) {
         launch_up_fused_small<bits, 1, false>(ex, ws, nslots, slices, kt_per_slice, repack, stream);
     } else if (tokens <= 2) {
@@ -3716,6 +4000,30 @@ void launch_up_fused_dispatch(std::int32_t tokens, std::int32_t slices,
     }
 }
 
+// QWR_SUP_MOE_ONESHOT launcher: same grid and slice geometry as the fused verify pass, only the
+// strip reader changes (LDS-staged wide loads). kt_per_slice must be a multiple of the chunk so no
+// CTA leaves a partially staged tail behind; the host guard enforces it.
+template <int bits, int Tokens>
+void launch_up_oneshot(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                       std::int32_t slices, std::int32_t kt_per_slice, hipStream_t stream) {
+    const dim3 g(kUpTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
+    up_oneshot_decode_kernel<bits, Tokens><<<g, kThreads, 0, stream>>>(
+        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice,
+        ws.fuse_ctr, ws.xr_dn, slices);
+}
+
+template <int bits>
+void launch_up_oneshot_dispatch(std::int32_t tokens, std::int32_t slices,
+                                std::int32_t kt_per_slice, const Exl3Experts& ex,
+                                const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                                hipStream_t stream) {
+    if (tokens <= 2) {
+        launch_up_oneshot<bits, 2>(ex, ws, nslots, slices, kt_per_slice, stream);
+    } else {
+        launch_up_oneshot<bits, 4>(ex, ws, nslots, slices, kt_per_slice, stream);
+    }
+}
+
 template <int bits, int Tokens, bool Deep, bool Fast = false, bool Cm1 = false, bool Ov2 = false>
 void launch_down_fused_small(const Exl3Experts& ex, const Exl3MoeWorkspace& ws,
                              std::int32_t nslots, std::int32_t slices, std::int32_t kt_per_slice,
@@ -3744,7 +4052,10 @@ void launch_down_fused_dispatch(std::int32_t tokens, std::int32_t slices,
     // QWR_W12_OV2_TRELLIS_MOE selects the Citadel II staged body on its own and swaps its decode
     // for the two-window reader (see down_strip_ov2_dispatch).
     const bool ov2  = ov2_trellis_moe_enabled() && tokens >= 2 && tokens <= 4;
-    const bool cm1  = (cm1_moe_sub6ms_enabled() || ov2) && tokens >= 2 && tokens <= 4;
+    // QWR_SUP_MOE_ONESHOT selects the same staged body for the down projection (bit-identical
+    // kt/slot/fdot2 and ascending-slice order), so the MoE tail runs one arithmetic path.
+    const bool cm1  = (cm1_moe_sub6ms_enabled() || ov2 || sup_moe_oneshot_enabled()) &&
+                      tokens >= 2 && tokens <= 4;
     if (tokens <= 1) {
         launch_down_fused_small<bits, 1, false>(ex, ws, nslots, slices, kt_per_slice, repack,
                                                 stream);
@@ -4186,6 +4497,26 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
     // to M = 5..8 with the Tokens = 8 unroll. QWR_W12_CITADEL_MTP serves its own T = 2..4 body
     // inside this same fused kernel, so it also opens the pass when neither of those is set.
     const bool cm1_open = cm1_moe_sub6ms_enabled() && M >= 2 && M <= kFuseMaxTokens;
+    // QWR_SUP_MOE_ONESHOT: LDS-staged wide-load oneshot up pass (see up_oneshot_decode_kernel).
+    // Same grid, slice count and partial layout as the fused verify pass, so it publishes the same
+    // last-arrival winners and hands the down/combine tail the same workspace (g_fuse_up_ran).
+    const bool sup_open = sup_moe_oneshot_enabled() && M >= 2 && M <= kFuseMaxTokens && repack &&
+                          (up_kt % (kSupChunkKt * up_s)) == 0 && fuse_t1_shape_ok(ex, M) &&
+                          ws.up_part != nullptr && ws.xr_dn != nullptr && ws.fuse_ctr != nullptr;
+    if (sup_open && split_k) {
+        const std::int32_t kt_per_slice = up_kt / up_s;
+        switch (ex.gate.k_bits) {
+        case 1: launch_up_oneshot_dispatch<1>(M, up_s, kt_per_slice, ex, ws, nslots, stream); break;
+        case 2: launch_up_oneshot_dispatch<2>(M, up_s, kt_per_slice, ex, ws, nslots, stream); break;
+        case 3: launch_up_oneshot_dispatch<3>(M, up_s, kt_per_slice, ex, ws, nslots, stream); break;
+        default: launch_up_oneshot_dispatch<4>(M, up_s, kt_per_slice, ex, ws, nslots, stream); break;
+        }
+        if (hipGetLastError() != hipSuccess) {
+            throw std::runtime_error("exl3_moe_up_decode: oneshot launch failed");
+        }
+        g_fuse_up_ran = true;
+        return;
+    }
     if ((fuse_t1_enabled() || mb_moe_dedup_enabled() || cm1_open) && fuse_t1_shape_ok(ex, M) &&
         split_k) {
         require(ws.up_part != nullptr && ws.xr_dn != nullptr && ws.fuse_ctr != nullptr,
