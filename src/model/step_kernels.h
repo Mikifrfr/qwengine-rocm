@@ -587,7 +587,7 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
                                std::int32_t slot, hipStream_t s,
                                const kernels::SamplingConfig* config = nullptr,
                                const std::int32_t* position = nullptr,
-                               bool force_sampled = false);
+                               bool force_sampled = false, bool pair_root = false);
 
 // Sampled T=1 decode (temperature > 0): top-20 exact, min-p/top-p, counter RNG. One workgroup.
 void step_sample(const float* logits, std::int32_t vocab, const kernels::SamplingConfig* config,

@@ -498,9 +498,14 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
     // so the master path stays byte-for-byte identical.
     const k::SamplingConfig* dcfg =
         (draft_temp_ != 1.0f || draft_topk_ != 20) ? draft_config_dev_ : config_dev_;
+    static const bool pair = [] {
+        const char* v = std::getenv("QWR_ASTRA_PAIR");
+        return v && std::atoi(v) == 1;
+    }();
     step_greedy_draft_advance(ws.logits, dv, nullptr, src_hidden, dst_hidden, out_dev_,
                               scratch_, dist, slot, s, dcfg, position,
-                              /*force_sampled=*/true);
+                              /*force_sampled=*/true,
+                              pair && slot == 0 && tree4_ && sampled_dflash_ && mtp_k_ == 3);
 }
 
 void StepRunner::enqueue_sampled_accept(std::int32_t T, hipStream_t s) {

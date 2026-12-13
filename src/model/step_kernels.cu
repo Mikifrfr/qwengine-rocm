@@ -222,11 +222,17 @@ __global__ void tree4_sibling_sample_kernel(const kernels::DraftDistribution* q0
                                             const std::int32_t* exclude_id,
                                             const std::int32_t* position,
                                             const kernels::SamplingConfig* config,
-                                            std::int32_t* out_id) {
+                                            std::int32_t* out_id, bool pair) {
     if (threadIdx.x != 0) return;
     const kernels::DraftDistribution& d = *q0;
     const int n  = d.n < kernels::kDraftSupport ? d.n : kernels::kDraftSupport;
     const int ex = *exclude_id;
+    // ids[1] is the raw runner-up only for a tagged point mass. It is
+    // outside the support and never participates in q normalization.
+    if (pair && n == 1 && d.probs[1] == -1.f) {
+        *out_id = d.ids[1];
+        return;
+    }
     int pick     = n > 0 ? d.ids[0] : ex;
     float mass   = 0.0f;
     for (int j = 0; j < n; ++j) {
@@ -551,6 +557,7 @@ __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
             dist->n        = 1;
             dist->ids[0]   = picked;
             dist->probs[0] = 1.0f;
+            dist->probs[1] = 0.f;
         }
         return;
     }
@@ -680,6 +687,7 @@ __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
     scratch->ar_token[slot] = picked;
     if (dist) {
         dist->n = n;
+        if (n == 1) dist->probs[1] = 0.f;
         for (int k = 0; k < n; ++k) {
             const int32_t kr = ids[k];
             dist->ids[k]     = id_map ? id_map[kr] : kr;
@@ -775,7 +783,7 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
     const kernels::SamplingConfig* __restrict__ cfg,
     const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
-    int32_t slot, int32_t num_tiles, int32_t tile_len, int32_t mode) {
+    int32_t slot, int32_t num_tiles, int32_t tile_len, int32_t mode, bool pair_root) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     logits = kernels::pdl_coherent(logits);
@@ -894,6 +902,7 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
                 dist->n        = 1;
                 dist->ids[0]   = picked;
                 dist->probs[0] = 1.0f;
+                dist->probs[1] = 0.f;
             }
             g_cm1_draft_stage.arrivals[vslot] = 0;
         }
@@ -929,6 +938,19 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     __syncthreads();
     if (tid != 0) { return; }
 
+    // The branch-B verifier currently reuses A's sparse index and has no
+    // penalty overlay. Restrict this experiment to the dense, unpenalized path.
+    if (pair_root && dist && *position < 2044 && c.presence_penalty == 0.f &&
+        c.frequency_penalty == 0.f && sidx[1] >= 0 && sidx[1] < vocab) {
+        out->mtp_drafts[slot] = scratch->ar_token[slot] = sidx[0];
+        dist->n = 1;
+        dist->ids[0] = sidx[0];
+        dist->probs[0] = 1.f;
+        dist->ids[1] = sidx[1];
+        dist->probs[1] = -1.f;
+        g_cm1_draft_stage.arrivals[vslot] = 0;
+        return;
+    }
     // --- identical to the single-CTA selector's tail from `constexpr int K = 20` onwards ---
     constexpr int K = cm1::kCap;
     float mx        = sval[0];
@@ -973,6 +995,7 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     scratch->ar_token[slot] = picked;
     if (dist) {
         dist->n = n;
+        if (n == 1) dist->probs[1] = 0.f;
         for (int k = 0; k < n; ++k) {
             dist->ids[k]   = sidx[k];  // already a global id under the remap contract
             dist->probs[k] = probs[k] / sum;
@@ -1401,7 +1424,11 @@ void step_tree4_sibling_sample(const kernels::DraftDistribution* q0,
                                const std::int32_t* exclude_id, const std::int32_t* position,
                                const kernels::SamplingConfig* config, std::int32_t* out_id,
                                hipStream_t s) {
-    tree4_sibling_sample_kernel<<<1, 32, 0, s>>>(q0, exclude_id, position, config, out_id);
+    static const bool pair = [] {
+        const char* v = std::getenv("QWR_ASTRA_PAIR");
+        return v && std::atoi(v) == 1;
+    }();
+    tree4_sibling_sample_kernel<<<1, 32, 0, s>>>(q0, exclude_id, position, config, out_id, pair);
     QWR_HIP_CHECK(hipGetLastError());
 }
 
@@ -1457,7 +1484,7 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
                                const float* src_hidden, float* dst_hidden, StepOutDev* out,
                                StepScratch* scratch, kernels::DraftDistribution* dist, int32_t slot,
                                hipStream_t s, const kernels::SamplingConfig* config,
-                               const std::int32_t* position, bool force_sampled) {
+                               const std::int32_t* position, bool force_sampled, bool pair_root) {
     // `config` is DEVICE memory (the kernel copies it), so the host must not inspect its fields;
     // the kernel's own temperature check handles the greedy case defensively.
     // QWR_W12_MOON_TREE16=1 replaces the draft sampler's 20 serial full-vocab top-20 scans with one
@@ -1491,11 +1518,11 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
             if (ntiles > cm1::kTilesMax) ntiles = cm1::kTilesMax;
             sampled_draft_scan_kernel<<<unsigned(ntiles), cm1::kThreads, 0, s>>>(
                 logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
-                dist, slot, ntiles, tile_len, /*mode=*/1);
+                dist, slot, ntiles, tile_len, /*mode=*/1, false);
             QWR_HIP_CHECK(hipGetLastError());
             sampled_draft_scan_kernel<<<1u, cm1::kThreads, 0, s>>>(
                 logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
-                dist, slot, ntiles, tile_len, /*mode=*/2);
+                dist, slot, ntiles, tile_len, /*mode=*/2, pair_root);
             QWR_HIP_CHECK(hipGetLastError());
             return;
         }

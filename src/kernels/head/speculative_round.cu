@@ -232,7 +232,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     SamplingWorkspace workspace) {
     const int col  = static_cast<int>(blockIdx.y);
     const int tile = static_cast<int>(blockIdx.x);
-    int extent     = *current_extent;
+    // A fixed-width tree supplies no dynamic extent. Its base position
+    // can be zero and must never suppress either continuation column.
+    int extent     = current_extent ? *current_extent : k;
     extent         = extent < 0 ? 0 : (extent > k ? k : extent);
     if (col > extent) { return; }
     const SamplingConfig cfg = *config;
@@ -840,7 +842,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree4_finalize
     std::int32_t* anchor, std::int32_t* licensed_tokens, std::int32_t* licensed_count,
     std::int32_t* accepted, std::int32_t* branch_mode, const SamplingConfig* config,
     std::int32_t cols, std::int32_t num_tiles, std::int32_t cap, std::uint64_t rng_seed,
-    std::int32_t use_seed, SamplingWorkspace workspace, const DraftDistribution* qpair) {
+    std::int32_t use_seed, SamplingWorkspace workspace, const DraftDistribution* qpair,
+    bool pair_enabled) {
     const int tid            = static_cast<int>(threadIdx.x);
     const int warp           = tid >> 5;
     const int lane           = tid & 31;
@@ -932,7 +935,12 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree4_finalize
     if (q0_valid) {
         const float pa = p_at(0, da);
         const float u0 = spec_uniform(seed, L, kSamplePurposeDecode);
-        if (u0 * qa < pa) {
+        // Two deterministic guesses. Draw from the full target exactly once,
+        // then route to a precomputed child only on an actual match.
+        const bool pair = pair_enabled && q0.n == 1 && q0.probs[1] == -1.f &&
+                          db == q0.ids[1];
+        const int root = pair ? spec_pick_bonus(sh_idx[0], sh_prob[0], sh_n[0], u0) : -1;
+        if (pair ? root == da : u0 * qa < pa) {
             // Branch A: d0_a accepted, continue the chain from p1/q1 exactly like the 3-wide walk.
             const DraftDistribution& q1 = qpair[1];
             const int q1n               = q1.n < kDraftSupport ? q1.n : kDraftSupport;
@@ -956,6 +964,14 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree4_finalize
                     term = tree4_pick_residual(sh_idx[1], sh_prob[1], qx, n1, ur1,
                                                sh_idx[1][n1 - 1]);
                 }
+            }
+        } else if (pair) {
+            term = root;
+            if (root == db && cfg.presence_penalty == 0.f && cfg.frequency_penalty == 0.f) {
+                a = 1;
+                branch = 1;
+                term = spec_pick_bonus(sh_idx[3], sh_prob[3], sh_n[3],
+                                       spec_uniform(seed, L + 1, kSamplePurposeDecode));
             }
         } else {
             // Branch B: conditional first-token target p0' = norm(max(0, p0 - q0)) against the
@@ -1135,6 +1151,10 @@ void speculative_accept_tree4(const float* logits, const std::int32_t* drafts,
         const char* v = std::getenv("QWR_SUP7_TREE4_FAST");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
+    static const bool pair_enabled = [] {
+        const char* v = std::getenv("QWR_ASTRA_PAIR");
+        return v && std::atoi(v) == 1;
+    }();
     if (tree4_fast && (token_domain % 4) == 0 &&
         (reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u) {
         speculative_tree4_partial_f4_kernel<<<dim3(static_cast<unsigned int>(num_tiles), 4u),
@@ -1144,7 +1164,8 @@ void speculative_accept_tree4(const float* logits, const std::int32_t* drafts,
     } else {
         const dim3 grid3(static_cast<unsigned int>(num_tiles), 3u);
         speculative_sampling_partial_topk_kernel<<<grid3, kSamplerBlock, 0, stream>>>(
-            logits, drafts, base_position, config, token_domain, token_domain, 3, num_tiles, 1,
+            logits, drafts, pair_enabled ? nullptr : base_position, config,
+            token_domain, token_domain, 3, num_tiles, 1,
             target_support, scratch);
         QWR_HIP_CHECK(hipGetLastError());
         SamplingWorkspace scratch3 = scratch;
@@ -1158,7 +1179,7 @@ void speculative_accept_tree4(const float* logits, const std::int32_t* drafts,
     }
     speculative_tree4_finalize_kernel<<<1, kSamplerGroupBlock, 0, stream>>>(
         drafts, base_position, length, anchor, licensed_tokens, licensed_count, accepted,
-        branch_mode, config, kCols, num_tiles, cap, rng_seed, use_seed, scratch, qpair);
+        branch_mode, config, kCols, num_tiles, cap, rng_seed, use_seed, scratch, qpair, pair_enabled);
     QWR_HIP_CHECK(hipGetLastError());
 }
 

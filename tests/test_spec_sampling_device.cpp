@@ -306,6 +306,68 @@ void test_union_and_residual() {
     check_hip(hipFree(d_p), "hipFree p");
 }
 
+void test_astra_pair() {
+    namespace k = qwr::kernels;
+    constexpr int vocab = 16384, trials = 512;
+    std::vector<float> logits(vocab * 4, -100.f);
+    logits[11] = 1.f;
+    logits[12] = .7f;
+    logits[13] = .3f;
+    logits[vocab + 14] = 1.f;
+    logits[2*vocab + 15] = 1.f;
+    logits[3*vocab + 16] = 1.f;
+    struct Batch {
+        int draft[3] = {11, 14, 12};
+        DraftDistribution q[2]{};
+        SamplingConfig cfg = config(1.f, 20, .95f, .15f);
+        struct Row {
+            int pos, len, plain, tokens[4], anchor, count, accepted, branch;
+        } rows[trials]{};
+    } host;
+    for (int j = 0; j < 2; ++j) {
+        host.q[j].n = 1;
+        host.q[j].probs[0] = 1.f;
+        host.q[j].ids[0] = host.draft[j];
+    }
+    host.q[0].ids[1] = 12;
+    host.q[0].probs[1] = -1.f;
+    for (int j = 0; j < trials; ++j) host.rows[j].pos = host.rows[j].len = j;
+    Batch* d = nullptr;
+    float* l = nullptr;
+    void* ws = nullptr;
+    const auto bytes = k::sampling_workspace_bytes(vocab, 4);
+    check_hip(hipMalloc(&ws, bytes), "pair ws");
+    check_hip(hipMalloc(&d, sizeof(host)), "pair batch");
+    check_hip(hipMalloc(&l, logits.size()*4), "pair logits");
+    check_hip(hipMemcpy(d, &host, sizeof(host), hipMemcpyHostToDevice), "upload pair");
+    check_hip(hipMemcpy(l, logits.data(), logits.size()*4, hipMemcpyHostToDevice), "logits");
+    for (int j = 0; j < trials; ++j) {
+        auto* r = &d->rows[j];
+        k::sample_plain_topk(l, vocab, &d->cfg, &r->pos, k::kSamplePurposeDecode,
+                             &r->plain, ws, bytes, nullptr);
+        k::speculative_accept_tree4(l, d->draft, &r->pos, vocab, &d->cfg, &r->len,
+                                    &r->anchor, r->tokens, &r->count, &r->accepted,
+                                    &r->branch, ws, bytes, nullptr, d->q);
+    }
+    check_hip(hipMemcpy(&host, d, sizeof(host), hipMemcpyDeviceToHost), "download pair");
+    int coverage[3]{};
+    for (const auto& r : host.rows) {
+        require(r.plain >= 11 && r.plain <= 13 && r.tokens[0] == r.plain, "pair root");
+        ++coverage[r.plain-11];
+        require(r.count == 14-r.plain && r.accepted == r.count-1 && r.len == r.pos+r.count,
+                "pair count");
+        require(r.branch == (r.plain == 12) && r.anchor == r.tokens[r.count-1], "pair commit");
+        if (r.plain == 11) require(r.tokens[1] == 14 && r.anchor == 15, "pair A");
+        if (r.plain == 12) require(r.anchor == 16, "pair B");
+    }
+    for (int n : coverage) require(n > 0, "missing branch");
+    std::cout << "  matched plain T1 draws, A/B/miss " << coverage[0] << "/" << coverage[1]
+              << "/" << coverage[2] << "\n";
+    check_hip(hipFree(d), "free pair");
+    check_hip(hipFree(l), "free logits");
+    check_hip(hipFree(ws), "free ws");
+}
+
 }  // namespace
 
 int main() {
@@ -317,6 +379,8 @@ int main() {
         return 0;
     }
     try {
+        const char* pair = std::getenv("QWR_ASTRA_PAIR");
+        if (pair && std::atoi(pair) == 1) test_astra_pair();
         test_build_support();
         std::cout << "  device support build matches host reference\n";
         test_union_and_residual();
