@@ -135,6 +135,9 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
         }
     }
     const DevLayout l = dev_layout();
+    const char* audit = std::getenv("QWR_ASTRA_AUDIT");
+    if (audit && std::atoi(audit) != 0 && mtp_ && tree4_)
+        audit_ = DeviceBuffer(6ull * dims::kVocab * sizeof(float));
     const char* trace = std::getenv("QWR_ASTRA_CLOCK");
     if (trace && std::atoi(trace) != 0) {
         int device = 0;
@@ -405,6 +408,46 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     }
 }
 
+// Diagnostic sampled runs only. Snapshot before the next projection reuses ws.logits.
+// Four target rows plus the root and continuation proposals share this buffer.
+void StepRunner::audit_copy(const float* logits, int row, int n, hipStream_t s) {
+    if (audit_.p)
+        QWR_HIP_CHECK(hipMemcpyAsync(static_cast<float*>(audit_.p) + row * dims::kVocab,
+                                     logits, n * sizeof(float), hipMemcpyDeviceToDevice, s));
+}
+
+void StepRunner::audit_dump(int T, bool draft) {
+    if (!audit_.p || !sampled_dflash_ || T > 4) return;
+    std::vector<float> v(6 * dims::kVocab);
+    QWR_HIP_CHECK(hipMemcpy(v.data(), audit_.p, v.size() * sizeof(float), hipMemcpyDeviceToHost));
+    std::fprintf(stderr, "[audit] %d %d %d %d", in_host_->positions[0], T,
+                 out_host_->accepted, out_host_->anchor);
+    for (int r = 0; r < 6; ++r) {
+        if (r >= T && r < 4) continue;
+        if (r >= 4 && (!draft || r - 4 >= mtp_k_)) continue;
+        const int n = r < 4 ? dims::kVocab : audit_cols_[r - 4];
+        const float* p = v.data() + r * dims::kVocab;
+        std::uint64_t h = 14695981039346656037ull;
+        int top[20] = {};
+        int used = 0;
+        for (int i = 0; i < n; ++i) {
+            std::uint32_t bits;
+            std::memcpy(&bits, p + i, sizeof(bits));
+            h = (h ^ bits) * 1099511628211ull;
+            if (used == 20 && p[i] <= p[top[19]]) continue;
+            int j = used < 20 ? used++ : 19;
+            while (j > 0 && p[i] > p[top[j - 1]]) {
+                top[j] = top[j - 1];
+                --j;
+            }
+            top[j] = i;
+        }
+        std::fprintf(stderr, " | %d %d %016llx", r, n, static_cast<unsigned long long>(h));
+        for (int i : top) std::fprintf(stderr, " %d %.9g", i, p[i]);
+    }
+    std::fputc('\n', stderr);
+}
+
 void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t slot,
                                    k::DraftDistribution* dist, hipStream_t s,
                                    const float* src_hidden, float* dst_hidden) {
@@ -432,6 +475,10 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
                           ws.linear_ws, ws.linear_ws_bytes, s);
     } else {
         fwd.lm_head(ws.mix_bf16, 1, ws.logits, s);
+    }
+    if (audit_.p && slot < 2) {
+        audit_cols_[slot] = dv;
+        audit_copy(ws.logits, 4 + slot, dv, s);
     }
     if (raw_greedy_) {
         // Deterministic draft: the kernel copies the previous MTP hidden into x_ar_ so the next
@@ -526,6 +573,7 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         fwd.lm_head(ws.mix_bf16, T, ws.logits, s);
     }
     tick(2, s);
+    if (sampled_dflash_ && T <= 4) audit_copy(ws.logits, 0, T * dims::kVocab, s);
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
     const auto t2 = now();
     bool transition_done = false;
@@ -718,6 +766,7 @@ StepResult StepRunner::first_token(std::int32_t length) {
     const float* x_last = ws.X + std::size_t(rows - 1) * dims::kStreamHidden;
     fwd.final_mixer_auto(x_last, 1, ws.mix_bf16, s);
     fwd.lm_head(ws.mix_bf16, 1, ws.logits, s);
+    if (sampled_dflash_) audit_copy(ws.logits, 0, dims::kVocab, s);
     if (logit_diagnostics_) step_logit_gaps(ws.logits, 1, out_dev_, s);
     step_sample(ws.logits, dims::kVocab, config_dev_, in_dev_->positions, k::kSamplePurposePrefill,
                 &out_dev_->licensed[0], s);
@@ -749,6 +798,7 @@ StepResult StepRunner::first_token(std::int32_t length) {
     }
     QWR_HIP_CHECK(hipStreamSynchronize(s));
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    audit_dump(1, draft_mtp);
     return finish(secs, draft);
 }
 
@@ -858,6 +908,7 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     QWR_HIP_CHECK(hipStreamSynchronize(s));
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     StepResult r      = finish(secs, draft);
+    audit_dump(T, draft);
     if (ticks_.p && T >= 2 && mtp_ && sampled_dflash_ && draft) {
         auto* a = static_cast<const std::uint64_t*>(trace_.data());
         std::fprintf(stderr, "[astra] %d %d %.6f", T, ticks_per_ms_, secs * 1e3);

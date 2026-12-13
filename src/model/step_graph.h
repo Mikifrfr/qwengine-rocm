@@ -145,6 +145,10 @@ private:
     MappedHostBuffer host_;
     DeviceBuffer ticks_;
     MappedHostBuffer trace_;
+    DeviceBuffer audit_;
+    int audit_cols_[2] = {};
+    void audit_copy(const float* logits, int row, int n, hipStream_t s);
+    void audit_dump(int T, bool draft);
     int ticks_per_ms_ = 0;
     void tick(int i, hipStream_t s) {
         if (ticks_.p) step_tick(static_cast<std::uint64_t*>(ticks_.p) + i, s);
