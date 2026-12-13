@@ -874,6 +874,16 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     mark(0);
     // QWR_ROUTER_BF16 binds the router as BF16; the T=1 wide kernel keeps the exact per-lane
     // order, so its logits are bit-identical to the f32 path with either weight format.
+    // The SUP6 shared expert only reads mix_bf16 and its own weights.
+    // Its partial output is first consumed by down_combine. No overlap
+    // for other shared paths, which can alias the generic linear scratch.
+    static const bool dual = [] {
+        const char* v = std::getenv("QWR_ASTRA_DUAL");
+        return v && std::atoi(v) == 1 && !std::getenv("QWR_DEBUG_GR");
+    }();
+    const bool ready = dual && T == 4 && io.pass == Pass::Verify && !prof_on &&
+                       ctx_.bg_stream && ctx_.bg_stream != s && bg_fork_ && bg_join_;
+    if (ready) check(hipEventRecord(bg_fork_, s), "shared input ready");
     const bool router_bf16 = w.router_bf16.valid();
     const QWeight router_w =
         router_bf16 ? bf16_weight(w.router_bf16, dims::kExperts, dims::kHidden)
@@ -928,13 +938,17 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
          (shexp_bw_tn_env && (io.pass == Pass::Decode || io.pass == Pass::Verify) && T >= 1 &&
           T <= 4));
     std::int32_t shared_t1_dn_slices = 0;
+    const bool overlap = shexp_sup6 && ready;
     if (shexp_sup6) {
         if (!gate_fused) k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
         mark(2);
+        const auto shared_stream = overlap ? ctx_.bg_stream : s;
+        if (overlap) check(hipStreamWaitEvent(shared_stream, bg_fork_, 0), "shared wait input");
         shared_t1_dn_slices = k::exl3_shared_sup6_pre(
             reinterpret_cast<const Bf16*>(ws.mix_bf16), T, exl3_view(w.shared_gate_w),
             exl3_view(w.shared_up_w), exl3_view(w.shared_down_w), ws.shared_h, ws.exl3_shared_t1,
-            s);
+            shared_stream);
+        if (overlap) check(hipEventRecord(bg_join_, shared_stream), "shared output ready");
         mark(3);
         mark(4);
         mark(5);
@@ -1005,6 +1019,7 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     } else {
         k::exl3_moe_up_decode(xq, T, ex, ws.exl3_moe, s);
         const bool fold_shared = shexp_bw || shexp_sup6;
+        if (overlap) check(hipStreamWaitEvent(s, bg_join_, 0), "combine wait shared");
         k::exl3_moe_down_combine_decode(
             T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s,
             fold_shared ? ws.exl3_shared_t1.part_down : nullptr, shared_t1_dn_slices,
