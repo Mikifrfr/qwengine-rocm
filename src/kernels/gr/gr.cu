@@ -741,7 +741,7 @@ static __global__ void __launch_bounds__(kGrThreads)
 // out_had(down) + gr_inject_bf16 + gr_split_exl3 + rot_rows(up): one 256-thread block per token.
 // Warps 0-1 own the two 128-wide chunks of the 256-row down output (sum over slices, H128, svh,
 // silu, BF16 round, then the up rotate of their own chunk), warps 4-7 own the four inject rows.
-template <bool Vec>
+template <bool Vec, bool Independent = false>
 static __global__ void __launch_bounds__(256)
     gr_split_exl3_rot_kernel(const float* __restrict__ part, int slices,
                              const __half* __restrict__ svh,
@@ -750,16 +750,18 @@ static __global__ void __launch_bounds__(256)
                              float* __restrict__ lo, hip_bfloat16* __restrict__ lo_bf16,
                              float* __restrict__ inj_raw, float* __restrict__ inj,
                              std::uint16_t* __restrict__ xr_up) {
-    __shared__ hip_bfloat16 sxn[kWidth];
+    __shared__ hip_bfloat16 sxn[Independent ? 1 : kWidth];
     const int t      = static_cast<int>(blockIdx.x);
     const int tokens = static_cast<int>(gridDim.x);
     const int tid    = static_cast<int>(threadIdx.x);
     const int lane   = tid & 31;
-    const int warp   = tid >> 5;
+    const int warp   = Independent ? int(blockIdx.y) + (blockIdx.y >= 2 ? 2 : 0) : tid >> 5;
 
     const hip_bfloat16* xrow = xn + static_cast<std::int64_t>(t) * kWidth;
-    for (int i = tid; i < kWidth; i += 256) sxn[i] = xrow[i];
-    __syncthreads();
+    if constexpr (!Independent) {
+        for (int i = tid; i < kWidth; i += 256) sxn[i] = xrow[i];
+        __syncthreads();
+    }
 
     if (warp < kLowRank / 128) {
         const int chunk = warp * 128;
@@ -826,8 +828,17 @@ static __global__ void __launch_bounds__(256)
         const int s                             = warp - 4;
         const hip_bfloat16* w                   = inject + static_cast<std::int64_t>(s) * kWidth;
         float acc                               = 0.0f;
-        for (int i = lane; i < kWidth; i += 32) {
-            acc = fmaf(bf16_to_float_d(sxn[i]), bf16_to_float_d(w[i]), acc);
+        if constexpr (Independent) {
+            // Same 256 FMAs per lane in the same order. Broadcast the hot
+            // activation from cache, without a 16 KiB LDS fill or CTA barrier.
+#pragma unroll 32
+            for (int i = lane; i < kWidth; i += 32) {
+                acc = fmaf(bf16_to_float_d(xrow[i]), bf16_to_float_d(w[i]), acc);
+            }
+        } else {
+            for (int i = lane; i < kWidth; i += 32) {
+                acc = fmaf(bf16_to_float_d(sxn[i]), bf16_to_float_d(w[i]), acc);
+            }
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
@@ -1113,7 +1124,14 @@ void gr_split_exl3_rot(const float* part, std::int32_t slices, const __half* svh
     float* lo_w      = gr_nowrite ? nullptr : lo;
     hip_bfloat16* lb = gr_nowrite ? nullptr : lo_bf16;
     float* ir_w      = gr_nowrite ? nullptr : inj_raw;
-    if (ov2_gr_rows(tokens)) {
+    static const bool independent = [] {
+        const char* v = std::getenv("QWR_ASTRA_GR");
+        return v && std::atoi(v) == 1;
+    }();
+    if (independent && !ov2_gr_rows(tokens)) {
+        gr_split_exl3_rot_kernel<false,true><<<dim3(tokens,6), 32, 0, stream>>>(
+            part, slices, svh, inject, Xn_bf16, up_suh, lo_w, lb, ir_w, inj, xr_up);
+    } else if (ov2_gr_rows(tokens)) {
         gr_split_exl3_rot_kernel<true><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
             part, slices, svh, inject, Xn_bf16, up_suh, lo_w, lb, ir_w, inj, xr_up);
     } else {
