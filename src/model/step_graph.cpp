@@ -366,7 +366,20 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
     // QWR_W12_MOON_SHORTHEAD: the draft head scores only the shortlist prefix, and the draft
     // sampler below is told that same domain. q is therefore normalized over the shortlist ids the
     // verifier receives, and the target p is still the full-head distribution: exact.
-    const std::int32_t dv = draft_vocab_ > 0 ? draft_vocab_ : dims::kVocab;
+    // Both root siblings use q0, while q1 only matters on acceptance of branch A.
+    // Move draft columns to the root without widening the target or reallocating
+    // logits. The sampler must see exactly the columns written by this launch.
+    static const int root_cols = [] {
+        const char* v = std::getenv("QWR_ASTRA_ROOT_COLS");
+        if (!v) return 0;
+        char* end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        return *end == '\0' && n >= 128 && n < dims::kVocab && n % 128 == 0
+                   ? static_cast<int>(n) : 0;
+    }();
+    const bool widen_root = slot == 0 && tree4_ && sampled_dflash_ && draft_vocab_ > 0 &&
+                            root_cols > draft_vocab_;
+    const std::int32_t dv = widen_root ? root_cols : (draft_vocab_ > 0 ? draft_vocab_ : dims::kVocab);
     if (draft_vocab_ > 0) {
         lm_head_shortlist(rt_.exl3_weights().lm_head(), ws.mix_bf16, 1, dv, ws.logits,
                           ws.linear_ws, ws.linear_ws_bytes, s);
