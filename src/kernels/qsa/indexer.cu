@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
 
@@ -256,6 +257,89 @@ __global__ __launch_bounds__(kScoreThreads) void indexer_score_kernel(
 }
 
 // ---------------------------------------------------------------------------------------------
+// QWR_ASTRA_INDEX=4: reuse a key across four prefill queries. Scratch is
+// borrowed from the first 64 rows of the existing 256-row score workspace.
+// The persistent key layout, decode path and radix selector stay unchanged.
+__global__ void transpose_index_keys(const hip_bfloat16* keys, unsigned* out,
+                                     int blocks, int ld) {
+    __shared__ unsigned tile[32][65];
+    int tid = threadIdx.x;
+    int base = blockIdx.x * 32;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int i = j * 256 + tid;
+        int b = base + (i >> 6);
+        unsigned word = 0;
+        if (b < blocks)
+            __builtin_memcpy(&word, keys + b * kIdxDim + (i & 63) * 2, sizeof(word));
+        tile[i >> 6][i & 63] = word;
+    }
+    __syncthreads();
+    int b = base + (tid & 31);
+    if (b >= blocks) return;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int pair = j * 8 + (tid >> 5);
+        out[pair * ld + b] = tile[tid & 31][pair];
+    }
+}
+
+template<int Rows>
+__global__ __launch_bounds__(128) void score_prefill_tile(
+    const hip_bfloat16* __restrict__ q, const unsigned* __restrict__ keys,
+    const int* __restrict__ pos, int count, int blocks, float* scores, int ld) {
+    static_assert(kIdxDim == 128 && kIdxHeads == 4);
+    __shared__ float4 queries[Rows][kIdxDim];
+    int t = blockIdx.y * Rows;
+    int lane = threadIdx.x;
+    int b = blockIdx.x * 128 + lane;
+    int nb[Rows];
+    int limit = 0;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        nb[r] = t+r < count ? min(blocks, (pos[t+r] + 1) / kIdxBlock) : 0;
+        limit = max(limit, nb[r]);
+    }
+    if (limit <= kIdxTopBlocks || blockIdx.x * 128 >= limit) return;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const auto* p = q + min(t+r, count-1) * 512 + lane;
+        queries[r][lane] = make_float4(bf16_to_float(p[0]), bf16_to_float(p[128]),
+                                       bf16_to_float(p[256]), bf16_to_float(p[384]));
+    }
+    __syncthreads();
+    if (b >= limit) return;
+    float4 a[Rows] = {};
+    // Maintain the exact 128 dependent FP32 FMAs per head. The four heads
+    // and consecutive queries are independent instruction streams.
+#pragma unroll 4
+    for (int j = 0; j < 64; ++j) {
+        unsigned word = keys[j * ld + b];
+#pragma unroll
+        for (int d = 0; d < 2; ++d) {
+            float k = __uint_as_float(d ? (word & 0xffff0000u) : (word << 16));
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                float4 v = queries[r][j * 2 + d];
+                a[r].x = __fmaf_rn(v.x, k, a[r].x);
+                a[r].y = __fmaf_rn(v.y, k, a[r].y);
+                a[r].z = __fmaf_rn(v.z, k, a[r].z);
+                a[r].w = __fmaf_rn(v.w, k, a[r].w);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        if (b < nb[r] && nb[r] > kIdxTopBlocks) {
+            float sum = __fadd_rn(0.f, fmaxf(a[r].x, 0.f));
+            sum = __fadd_rn(sum, fmaxf(a[r].y, 0.f));
+            sum = __fadd_rn(sum, fmaxf(a[r].z, 0.f));
+            sum = __fadd_rn(sum, fmaxf(a[r].w, 0.f));
+            scores[(t+r) * ld + b] = __fdiv_rn(sum, kScoreDivisor);
+        }
+    }
+}
+
 // Select: one workgroup per query; exact top-512 of the (score, -block id) keys, emitted ascending.
 // A single workgroup walking ~25K scores several times is instruction bound, so the common path
 // touches every score once: 512 evenly spaced samples give a conservative threshold t (the r-th
@@ -619,9 +703,29 @@ void indexer_score_topk(const hip_bfloat16* q_idx, const hip_bfloat16* block_key
     auto* scores          = static_cast<float*>(workspace);
     const int ld          = score_ld(max_blocks);
     const int total_tiles = (max_blocks + kScoreTileBlocks - 1) / kScoreTileBlocks;
-    for (int begin = 0; begin < tokens; begin += kQueryChunk) {
-        const int chunk = std::min(kQueryChunk, tokens - begin);
-        if (need_scores) {
+    static const int rows = [] {
+        const char* v = std::getenv("QWR_ASTRA_INDEX");
+        return v ? std::atoi(v) : 0;
+    }();
+    const bool tiled = need_scores && tokens >= 128 && (rows == 4 || rows == 2);
+    const int step = tiled ? std::min(kQueryChunk, tokens) - 64 : kQueryChunk;
+    auto* transposed = static_cast<unsigned*>(workspace);
+    if (tiled) {
+        transpose_index_keys<<<(max_blocks+31)/32, 256, 0, stream>>>(block_keys, transposed, max_blocks, ld);
+        scores += 64 * ld;
+    }
+    for (int begin = 0; begin < tokens; begin += step) {
+        const int chunk = std::min(step, tokens - begin);
+        if (tiled) {
+            dim3 grid(total_tiles, (chunk + rows - 1) / rows);
+            const auto* q = q_idx + static_cast<std::int64_t>(begin) * kIdxHeads * kIdxDim;
+            if (rows == 4)
+                score_prefill_tile<4><<<grid, 128, 0, stream>>>(q, transposed, positions + begin,
+                                                               chunk, max_blocks, scores, ld);
+            else
+                score_prefill_tile<2><<<grid, 128, 0, stream>>>(q, transposed, positions + begin,
+                                                               chunk, max_blocks, scores, ld);
+        } else if (need_scores) {
             const int tiles_per_cta = chunk <= 8 ? 2 : 8;
             const dim3 grid(static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
                             static_cast<unsigned>(chunk));

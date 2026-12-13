@@ -720,17 +720,17 @@ void test_indexer_prepare() {
     require(ring_ok, "indexer prepare: ring holds the batch's raw keys");
 }
 
-void test_indexer() {
-    const std::int32_t tokens = 4;
+void test_indexer(std::int32_t tokens = 4) {
     Rng rng;
-    const int blocks = 1024;
+    const int blocks = tokens == 4 ? 1024 : 1031;
     std::vector<float> qf(static_cast<std::size_t>(tokens) * 4 * 128);
     std::vector<float> kf(static_cast<std::size_t>(blocks) * 128);
     rng.fill(qf);
     rng.fill(kf);
     const std::vector<qsa_bf16> q_idx = to_bf16(qf);
     const std::vector<qsa_bf16> keys  = to_bf16(kf);
-    std::vector<std::int32_t> positions = {4092, 4093, 4094, 4095};
+    std::vector<std::int32_t> positions(tokens);
+    for (int i = 0; i < tokens; ++i) positions[i] = 4 * blocks - tokens + i;
 
     DevBuffer q_dev(q_idx.size() * sizeof(qsa_bf16));
     DevBuffer k_dev(keys.size() * sizeof(qsa_bf16));
@@ -779,7 +779,8 @@ void test_indexer() {
 
     // ---- dense (nb <= 512): every block is selected, scores are not computed.
     {
-        std::vector<std::int32_t> dense_positions = {100, 101, 102, 103};
+        std::vector<std::int32_t> dense_positions(tokens);
+        for (int i = 0; i < tokens; ++i) dense_positions[i] = 100 + i;
         pos_dev.upload(dense_positions.data(), dense_positions.size() * sizeof(std::int32_t));
         run();
         for (std::int32_t t = 0; t < tokens; ++t) {
@@ -804,7 +805,7 @@ void test_indexer() {
         pos_dev.upload(positions.data(), positions.size() * sizeof(std::int32_t));
         run();
         bool identity = true;
-        for (int i = 0; i < 512; ++i) identity &= selected[i] == i;
+        for (int i = 0; i < 512 * tokens; ++i) identity &= selected[i] == i % 512;
         require(identity, "indexer: exact score ties resolve to the lowest block ids");
     }
 
@@ -1298,6 +1299,51 @@ void test_loop() {
 // 8. Optional microbenchmark (QWR_QSA_BENCH=1): T=512 prefill-shaped attention plus the old vs new
 // staging path, event-timed on the same cache. Not part of the pass/fail contract.
 // =============================================================================================
+// Compare the complete selection (including radix fallback) on a long prompt.
+// The same deterministic inputs and output fingerprint are used for all variants.
+void bench_astra_index() {
+    constexpr int tokens = 512, blocks = 65536;
+    Rng rng;
+    std::vector<float> q(tokens * 512), keys(blocks * 128);
+    rng.fill(q);
+    rng.fill(keys);
+    DevBuffer query(q.size()*2), key(keys.size()*2), pos(tokens*4);
+    query.upload(to_bf16(q).data(), q.size()*2);
+    key.upload(to_bf16(keys).data(), keys.size()*2);
+    DevBuffer sel(tokens*512*4), cnt(tokens*4);
+    const auto bytes = qsa::indexer_score_workspace_bytes(tokens, blocks);
+    DevBuffer ws(bytes);
+    Stream stream;
+    std::vector<int> positions(tokens), selected(tokens*512);
+    for (int length : {16384, 65536, 131072, 196608, 262144}) {
+        for (int i = 0; i < tokens; ++i) positions[i] = length - tokens + i;
+        pos.upload(positions.data(), tokens*4);
+        auto run = [&] {
+            qsa::indexer_score_topk(query.as<qsa_bf16>(), key.as<qsa_bf16>(),
+                                    pos.as<int>(), tokens, blocks, ws.p, bytes,
+                                    sel.as<int>(), cnt.as<int>(), stream.stream);
+        };
+        for (int i = 0; i < 5; ++i) run();
+        stream.sync();
+        hipEvent_t begin, end;
+        check_hip(hipEventCreate(&begin), "event");
+        check_hip(hipEventCreate(&end), "event");
+        check_hip(hipEventRecord(begin, stream.stream), "record");
+        for (int i = 0; i < 16; ++i) run();
+        check_hip(hipEventRecord(end, stream.stream), "record");
+        check_hip(hipEventSynchronize(end), "sync");
+        float ms = 0;
+        check_hip(hipEventElapsedTime(&ms, begin, end), "elapsed");
+        check_hip(hipEventDestroy(begin), "destroy");
+        check_hip(hipEventDestroy(end), "destroy");
+        sel.download(selected.data(), selected.size()*4);
+        std::uint64_t hash = 14695981039346656037ull;
+        for (int v : selected) hash = (hash ^ static_cast<unsigned>(v)) * 1099511628211ull;
+        std::printf("astra-index length=%d ms=%.5f hash=%016llx\n", length,
+                    ms/16., static_cast<unsigned long long>(hash));
+    }
+}
+
 void bench_qsa() {
     constexpr std::int32_t kTokens = 512;
     const std::int32_t first_position = 2048;
@@ -1477,6 +1523,11 @@ int main() {
         test_qk_norm_rope();
         test_indexer_prepare();
         test_indexer();
+        if (std::getenv("QWR_ASTRA_INDEX_BENCH")) bench_astra_index();
+        if (std::getenv("QWR_ASTRA_INDEX")) {
+            test_indexer(129);
+            test_indexer(259);
+        }
         test_attention();
         test_mtp();
 #if QWR_TEST_LOOP_OPS
