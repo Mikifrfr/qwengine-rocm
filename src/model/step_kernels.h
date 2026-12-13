@@ -492,6 +492,7 @@ using SpecCandidateUnion = spec::SpecCandidateUnion;
 #undef QWR_STEP_SPEC_HD
 
 void step_copy(void* dst, const void* src, std::size_t bytes, hipStream_t s);
+void step_tick(std::uint64_t* dst, hipStream_t s);
 void step_finish_single(const StepInDev* in, StepOutDev* out, hipStream_t s);
 void step_logit_gaps(const float* logits, std::int32_t rows, StepOutDev* out, hipStream_t s);
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, hipStream_t s);

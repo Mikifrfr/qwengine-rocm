@@ -138,6 +138,12 @@ private:
     hipEvent_t fold_join_ = nullptr;
     DeviceBuffer dev_;
     MappedHostBuffer host_;
+    DeviceBuffer ticks_;
+    MappedHostBuffer trace_;
+    int ticks_per_ms_ = 0;
+    void tick(int i, hipStream_t s) {
+        if (ticks_.p) step_tick(static_cast<std::uint64_t*>(ticks_.p) + i, s);
+    }
     StepInDev* in_dev_           = nullptr;
     StepOutDev* out_dev_         = nullptr;
     StepScratch* scratch_        = nullptr;

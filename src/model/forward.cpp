@@ -916,6 +916,7 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
         exl3_linear(w.shared_down_w, ws.shared_h, T, k::linear_store_f32(ws.y_shared), s);
         mark(6);
     }
+    if (io.phase_ticks && T == 1) step_tick(io.phase_ticks + 2, s);
     debug_rms("exl3.shHidN", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
               dims::kSharedInter, true, s);
 
@@ -935,6 +936,7 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
                              ws.exl3_moe.wts, ws.exl3_moe.sh_gate, ws.exl3_moe.counts, s);
     }
     mark(7);
+    if (io.phase_ticks && T == 1) step_tick(io.phase_ticks + 3, s);
     const k::Exl3Experts ex = exl3_experts(w.experts);
     const auto* xq = reinterpret_cast<const Bf16*>(ws.mix_bf16);
     if (io.pass == Pass::Prefill) {
@@ -1135,8 +1137,11 @@ void Forward::mtp_layer_finish_single(const Exl3MtpWeights& m, float* x_inout, c
     k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, 1,
                      ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows);
     exl3_linear(w.o, ws.attn, 1, k::linear_gr_write(x_inout, ws.inj), s);
+    if (io.phase_ticks) step_tick(io.phase_ticks, s);
     exl3_gr_read(m.layer.mlp_gr, x_inout, 1, ws.mix_bf16, s);
+    if (io.phase_ticks) step_tick(io.phase_ticks + 1, s);
     exl3_moe(m.layer.moe, x_inout, io, s);
+    if (io.phase_ticks) step_tick(io.phase_ticks + 4, s);
 }
 
 void Forward::mtp_layer(const Exl3MtpWeights& m, const float* x_src, const StepIo& io,
@@ -1184,6 +1189,7 @@ void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool c
     const bool ev_on = ev_allowed && !capturing && l < 42;
     const int evb    = l * 6;
     auto ev_rec     = [&](int i) {
+        if (io.phase_ticks) step_tick(io.phase_ticks + evb + i, s);
         if (ev_on) (void)hipEventRecord(ev_profile[evb + i], s);
     };
     static double t_gr = 0.0, t_attn = 0.0, t_moe = 0.0;

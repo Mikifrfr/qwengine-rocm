@@ -50,6 +50,7 @@ struct StepIo {
     const std::int32_t* ple_history_dev = nullptr;
     std::int32_t ple_prev1         = dims::kEosToken;
     std::int32_t ple_prev2         = dims::kEosToken;
+    std::uint64_t* phase_ticks     = nullptr;
 };
 
 struct ForwardContext {

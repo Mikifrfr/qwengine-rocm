@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +19,7 @@ namespace k = qwr::kernels;
 
 namespace {
 constexpr std::size_t kAlign = 256;
+constexpr std::size_t trace_bytes = (16 + 6 * dims::kLayers) * sizeof(std::uint64_t);
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
 struct DevLayout {
@@ -113,6 +115,14 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
         }
     }
     const DevLayout l = dev_layout();
+    const char* trace = std::getenv("QWR_ASTRA_CLOCK");
+    if (trace && std::atoi(trace) != 0) {
+        int device = 0;
+        QWR_HIP_CHECK(hipGetDevice(&device));
+        QWR_HIP_CHECK(hipDeviceGetAttribute(&ticks_per_ms_, hipDeviceAttributeWallClockRate, device));
+        ticks_ = DeviceBuffer(trace_bytes);
+        trace_ = MappedHostBuffer(trace_bytes);
+    }
     dev_ = DeviceBuffer(l.total);
     dev_.fill(0);
     auto* b       = static_cast<unsigned char*>(dev_.p);
@@ -309,6 +319,7 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         const bool mtp_tree4 = tree_prod && T == 4;
         if (mtp_tree4) step_set_tree4_verify(true);
         fwd.mtp_layer_kv_prep(m, x_src, bio, s);
+        tick(5, s);
         if (mtp_tree4) {
             step_set_tree4_verify(false);
             k::qsa_commit_tree4(const_cast<k::QsaKvCache&>(rt_.state().qsa(kMtpCache).kv),
@@ -319,10 +330,13 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         StepIo single;
         single.T         = 1;
         single.positions = &scratch_->bridge_pos;
+        if (ticks_.p) single.phase_ticks = static_cast<std::uint64_t*>(ticks_.p) + 11;
         single.pass      = Pass::Decode;
         fwd.mtp_layer_finish_single(m, x_ar_, single, s);
         fwd.mtp_final_mixer(m, x_ar_, 1, ws.mix_bf16, s);
+        tick(6, s);
         draft_and_advance(&scratch_->bridge_pos, 0, &dists_->next[0], s);
+        tick(7, s);
     }
     // The tree needs only the slot-1 continuation: slot 2 is the second root-level sibling, drawn
     // from the *same* q0 the slot-0 draft came from (zero extra MTP layer calls).
@@ -335,8 +349,10 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         next.pass      = Pass::Decode;
         fwd.mtp_layer(m, x_ar_, next, s);
         fwd.mtp_final_mixer(m, ws.X_mtp, 1, ws.mix_bf16, s);
+        if (slot == 1) tick(8, s);
         draft_and_advance(&scratch_->ar_positions[slot - 1], slot, &dists_->next[slot], s,
                           ws.X_mtp, x_ar_);
+        if (slot == 1) tick(9, s);
     }
     if (tree_prod && offered >= 3) {
         step_tree4_sibling_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
@@ -440,15 +456,18 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     // positions, because step() only forces the tree when the budget allows it).
     const bool tree = tree4_ && T == 4 && sampled_dflash_ && draft;
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
+    tick(0, s);
     StepIo io;
     io.T               = T;
     io.tokens          = in_dev_->tokens;
     io.positions       = in_dev_->positions;
     io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
     io.ple_history_dev = in_dev_->ple_history;
+    if (ticks_.p) io.phase_ticks = static_cast<std::uint64_t*>(ticks_.p) + 16;
     fwd.embed(io, s);
     step_set_tree4_verify(tree);
     fwd.all_layers(io, s);
+    tick(1, s);
     step_set_tree4_verify(false);
     const auto t1 = now();
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
@@ -463,6 +482,7 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     } else {
         fwd.lm_head(ws.mix_bf16, T, ws.logits, s);
     }
+    tick(2, s);
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
     const auto t2 = now();
     bool transition_done = false;
@@ -523,6 +543,7 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         // below reads (the MTP layer is QSA, its cache is a separate state bank), so they run
         // concurrently on the aux stream while the draft block runs here. Fork/join are event nodes
         // of the same captured HIP graph; the join is at the end of the step, after enqueue_mtp.
+        tick(3, s);
         hipStream_t aux = fwd.context().aux_stream;
         if (draft && fold_fork_ != nullptr && fold_join_ != nullptr && aux != nullptr) {
             QWR_HIP_CHECK(hipEventRecord(fold_fork_, s));
@@ -551,6 +572,7 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     }
     if (kProfile) QWR_HIP_CHECK(hipStreamSynchronize(s));
     const auto t3 = now();
+    tick(4, s);
     if (dflash_) {
         fwd.dflash_context_materialize(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0, s);
         if (draft) {
@@ -581,6 +603,10 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         QWR_HIP_CHECK(hipStreamWaitEvent(s, fold_join_, 0));
     }
     fwd.join_background(s);
+    if (ticks_.p) {
+        tick(10, s);
+        step_copy(trace_.device_ptr(), ticks_.p, trace_bytes, s);
+    }
     step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
     if (draft && sampled_dflash_ && draft_stats_mapped_ != nullptr) {
         step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
@@ -758,6 +784,21 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     QWR_HIP_CHECK(hipStreamSynchronize(s));
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     StepResult r      = finish(secs, draft);
+    if (ticks_.p && T >= 2 && mtp_ && sampled_dflash_ && draft) {
+        auto* a = static_cast<const std::uint64_t*>(trace_.data());
+        std::fprintf(stderr, "[astra] %d %d %.6f", T, ticks_per_ms_, secs * 1e3);
+        auto stamp = [&](int i) { return a[mtp_k_ == 1 && (i == 8 || i == 9) ? 7 : i]; };
+        for (int i = 1; i <= 10; ++i)
+            std::fprintf(stderr, " %llu", static_cast<unsigned long long>(stamp(i) - stamp(i - 1)));
+        for (int i = 11; i <= 15; ++i)
+            std::fprintf(stderr, " %llu", static_cast<unsigned long long>(a[i] - a[i == 11 ? 5 : i - 1]));
+        for (int l = 0; l < dims::kLayers; ++l) {
+            auto* p = a + 16 + l * 6;
+            for (int i = 1; i <= 5; ++i)
+                std::fprintf(stderr, " %llu", static_cast<unsigned long long>(p[i] - p[i - 1]));
+        }
+        std::fputc('\n', stderr);
+    }
     std::int32_t processed[kStepMaxTokens];
     processed[0] = anchor;
     for (std::int32_t j = 0; j < r.accepted; ++j) processed[j + 1] = r.licensed[j];

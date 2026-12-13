@@ -14,6 +14,13 @@
 #include <stdexcept>
 
 namespace qwr::model {
+// Read the device-wide fixed-frequency timer without a host fence inside capture.
+static __global__ void tick_kernel(std::uint64_t* dst) {
+    *dst = wall_clock64();
+}
+void step_tick(std::uint64_t* dst, hipStream_t s) {
+    tick_kernel<<<1, 1, 0, s>>>(dst);
+}
 namespace {
 
 constexpr int kThreads = 1024;
