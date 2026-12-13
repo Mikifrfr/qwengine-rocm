@@ -573,13 +573,15 @@ constexpr int kCap       = kernels::kSamplerCandidateCap;  // 20
 
 struct Stage {
     unsigned long long keys[kSlots][kTilesMax][kCap];  // per-tile top-20, value/id key order
-    std::int32_t arrivals[kSlots];                     // tiles finished per slot
+    std::int32_t arrivals[kSlots];                     // tiles finished per slot (mode 0 only)
 };
 
 }  // namespace cm1
 
 // One Stage is ~82 KiB of module .bss: no runtime allocation, so the graph capture never sees a
-// malloc. Values are reused by the next launch only after this launch's finalizer resets them.
+// malloc. The sampled route runs scan (mode 1) then finalize (mode 2) with a kernel boundary between
+// them, so the sampled selection never depends on how the scan CTAs interleaved; mode 0 keeps the
+// original single-launch form and resets its arrival counter in the CTA that consumes it.
 __device__ cm1::Stage g_cm1_draft_stage;
 
 // QWR_W12_CM1_POLSKI_MALL=1 (or the squad-wide QWR_W12_CITADEL_MTP=1) arms the tiled draft selector.
@@ -601,7 +603,7 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
     const kernels::SamplingConfig* __restrict__ cfg,
     const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
-    int32_t slot, int32_t num_tiles, int32_t tile_len) {
+    int32_t slot, int32_t num_tiles, int32_t tile_len, int32_t mode) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     logits = kernels::pdl_coherent(logits);
@@ -689,12 +691,20 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
         }
     }
 
-    // Every CTA of the launch arrives exactly once, so the counter always reaches num_tiles.
+    // Phase split (see the launcher): mode 1 is the scan pump - it publishes its tile list and stops,
+    // so the lists reach the finalize across a kernel boundary and the merge cannot observe a tile
+    // that has not been written yet (the exactness defect of the single-launch sampled form). mode 2
+    // is the one-CTA finalize launch: it re-derives tile 0 identically from the same logits and then
+    // merges every published list. mode 0 keeps the original single-launch form.
+    if (mode == 1) { return; }
     __threadfence();
     __syncthreads();
     __shared__ int is_final;
     if (tid == 0) {
-        is_final = (atomicAdd(&g_cm1_draft_stage.arrivals[vslot], 1) == num_tiles - 1) ? 1 : 0;
+        is_final =
+            (mode == 2)
+                ? 1
+                : ((atomicAdd(&g_cm1_draft_stage.arrivals[vslot], 1) == num_tiles - 1) ? 1 : 0);
     }
     __syncthreads();
     if (is_final == 0) { return; }
@@ -1241,11 +1251,19 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
     }();
     if (config != nullptr && position != nullptr &&
         (force_sampled || step_spec_sampled_enabled())) {
-        // QWR_W12_CM1_POLSKI_MALL: tiled scan (up to 64 CTAs + in-kernel finalize) instead of one
-        // 1024-thread CTA. Requires a 16 B-aligned row so the float4 scan is legal; tile_len is
-        // rounded up to a multiple of four so every vector step starts aligned. Same selection and
-        // same tail math, so the drafted token and q are unchanged; default path untouched.
-        if (cm1_polski_mall_enabled() && logits != nullptr && vocab > 0 &&
+        // QWR_W12_CM1_POLSKI_MALL: tiled scan (up to 64 CTAs) instead of one 1024-thread CTA. Requires
+        // a 16 B-aligned row so the float4 scan is legal; tile_len is rounded up to a multiple of four
+        // so every vector step starts aligned. Same selection and same tail math, so the drafted token
+        // and q are unchanged; default path untouched.
+        //
+        // Sampled draws run as two launches: the scan pump publishes one top-20 list per tile and the
+        // finalize CTA (mode 2) re-merges them after a kernel boundary. That boundary is what makes
+        // the sampled support bit-identical to the deployed single-CTA selector - a same-launch
+        // cross-CTA handoff of the tile lists is only safe for the degenerate max (greedy) case.
+        // The id remap is refused here: the reference selector keys and penalises in *local* row
+        // space, and a q drawn in global-id space would no longer be the distribution the verifier
+        // accepts against (that is the sampled-mode drift this route used to cause).
+        if (cm1_polski_mall_enabled() && id_map == nullptr && logits != nullptr && vocab > 0 &&
             (reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u) {
             int ntiles = (vocab + cm1::kTileItems - 1) / cm1::kTileItems;
             if (ntiles < 1) ntiles = 1;
@@ -1256,7 +1274,11 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
             if (ntiles > cm1::kTilesMax) ntiles = cm1::kTilesMax;
             sampled_draft_scan_kernel<<<unsigned(ntiles), cm1::kThreads, 0, s>>>(
                 logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
-                dist, slot, ntiles, tile_len);
+                dist, slot, ntiles, tile_len, /*mode=*/1);
+            QWR_HIP_CHECK(hipGetLastError());
+            sampled_draft_scan_kernel<<<1u, cm1::kThreads, 0, s>>>(
+                logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
+                dist, slot, ntiles, tile_len, /*mode=*/2);
             QWR_HIP_CHECK(hipGetLastError());
             return;
         }

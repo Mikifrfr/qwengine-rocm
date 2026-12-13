@@ -29,6 +29,7 @@
 #include "core/device.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -81,6 +82,12 @@ __device__ __forceinline__ void fused_conv_scan(const hip_bfloat16* xs, const fl
 
 // Grid (kValueHeadCount, 1, kStateTiles), block (kWaveSize, kNumWarps) -- identical to
 // gdn_recurrent_record, so the state tile split is the one the fold and the decode path use.
+// `Fast` (QWR_W12_OV2_QSA_GDN=1) only changes scheduling, never arithmetic: the 16 value conv
+// channels of this tile are spread one per 8 lanes over all four waves (instead of filling warp 0)
+// so every wave scans the same number of columns, and the recurrence runs a two-step register
+// pipeline (value scalar plus scaled key/query row of the next column) so the serial chain between
+// two columns only consumes registers.
+template <bool Fast>
 static __global__ void __launch_bounds__(kThreads, 4)
     gdn_verify_fused_kernel(const hip_bfloat16* __restrict__ qkvz, const float* __restrict__ conv_w,
                             const float* __restrict__ ab, const float* __restrict__ ssm_a,
@@ -149,7 +156,18 @@ static __global__ void __launch_bounds__(kThreads, 4)
         fused_conv_scan(xs, conv_w, channel_k, history, &key_raw[0][0], kStateDim, thread,
                         record_qk ? conv_record + record_base + channel_k : nullptr, valid);
     }
-    if (thread < kBlockDv) {
+    if constexpr (Fast) {
+        // One value channel per 8 lanes: threads 0,8,...,120 own columns 0..15, so the value scan is
+        // spread evenly over the four waves instead of loading warp 0 with a third conv column.
+        if ((thread & 7) == 0) {
+            const int vcol = thread >> 3;
+            const std::int64_t channel_v = 2 * static_cast<std::int64_t>(gdn_dims::kKeyDim) +
+                                           static_cast<std::int64_t>(value_head) * kStateDim +
+                                           static_cast<std::int64_t>(tile_dv) + vcol;
+            fused_conv_scan(xs, conv_w, channel_v, history, &value_raw[0][0], kBlockDv, vcol,
+                            conv_record + record_base + channel_v, valid);
+        }
+    } else if (thread < kBlockDv) {
         const std::int64_t channel_v = 2 * static_cast<std::int64_t>(gdn_dims::kKeyDim) +
                                        static_cast<std::int64_t>(value_head) * kStateDim +
                                        static_cast<std::int64_t>(tile_dv) + thread;
@@ -202,21 +220,50 @@ static __global__ void __launch_bounds__(kThreads, 4)
     const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
     // The recurrence is serial in `token` (every step reads the state the previous one wrote), so the
     // only latency that can be hidden is the row/gate fetch of the *next* column. Hoist it: every
-    // token's key row, query row, L2 scales and gate are read one step ahead, off the critical path.
+    // token's key row, query row, L2 scales, gate and (Fast) value scalar plus its scaled key/query
+    // vectors are read one step ahead, off the critical path.
     RawQkLane key_lane   = load_raw_qk_lane(key_raw[0], dqk_base);
     RawQkLane query_lane = load_raw_qk_lane(query_raw[0], dqk_base);
     float key_factor     = key_scale[0];
     float query_factor   = query_scale[0];
     float alpha          = decay[0];
     float beta           = __uint_as_float(gate_raw[0].y);
+    [[maybe_unused]] float key_pipe[kQkPerLane];
+    [[maybe_unused]] float query_pipe[kQkPerLane];
+    [[maybe_unused]] float value_pipe = 0.0f;
+    if constexpr (Fast) {
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) key_pipe[c] = key_lane.value[c] * key_factor;
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) query_pipe[c] = query_lane.value[c] * query_factor;
+        value_pipe = bf16_to_f32(value_raw[0][local_dv + owned_row]);
+    }
 #pragma unroll 1
     for (std::int32_t token = 0; token < valid; ++token) {
-        const RawQkLane key_now   = key_lane;
-        const RawQkLane query_now = query_lane;
-        const float key_now_factor    = key_factor;
-        const float query_now_factor  = query_factor;
+        [[maybe_unused]] const RawQkLane key_now   = key_lane;
+        [[maybe_unused]] const RawQkLane query_now = query_lane;
+        [[maybe_unused]] const float key_now_factor   = key_factor;
+        [[maybe_unused]] const float query_now_factor = query_factor;
         const float alpha_now         = alpha;
         const float beta_now          = beta;
+
+        // Scaled rows of this column: precomputed by the previous iteration's prefetch (Fast) or
+        // formed here from the registers the prefetch parked.
+        float key[kQkPerLane];
+        float query[kQkPerLane];
+        float v_r;
+        if constexpr (Fast) {
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) key[c] = key_pipe[c];
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) query[c] = query_pipe[c];
+            v_r = value_pipe;
+        } else {
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) key[c] = key_now.value[c] * key_now_factor;
+            v_r = bf16_to_f32(value_raw[token][local_dv + owned_row]);
+        }
+
         if (token + 1 < valid) {
             const std::int32_t next = token + 1;
             key_lane                = load_raw_qk_lane(key_raw[next], dqk_base);
@@ -225,16 +272,20 @@ static __global__ void __launch_bounds__(kThreads, 4)
             query_factor            = query_scale[next];
             alpha                   = decay[next];
             beta                    = __uint_as_float(gate_raw[next].y);
-        }
-
-        float key[kQkPerLane];
+            if constexpr (Fast) {
 #pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) key[c] = key_now.value[c] * key_now_factor;
+                for (int c = 0; c < kQkPerLane; ++c) key_pipe[c] = key_lane.value[c] * key_factor;
+#pragma unroll
+                for (int c = 0; c < kQkPerLane; ++c) {
+                    query_pipe[c] = query_lane.value[c] * query_factor;
+                }
+                value_pipe = bf16_to_f32(value_raw[next][local_dv + owned_row]);
+            }
+        }
 
         float partial[kDvPerWarp];
         row_partials(state, key, partial);
         const float projection  = gdn_row_sums(partial, lane);
-        const float v_r         = bf16_to_f32(value_raw[token][local_dv + owned_row]);
         const float owned_delta = gdn_delta(beta_now, v_r, alpha_now, projection);
 #pragma unroll
         for (int r = 0; r < kDvPerWarp; ++r) {
@@ -245,9 +296,10 @@ static __global__ void __launch_bounds__(kThreads, 4)
             }
         }
 
-        float query[kQkPerLane];
+        if constexpr (!Fast) {
 #pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) query[c] = query_now.value[c] * query_now_factor;
+            for (int c = 0; c < kQkPerLane; ++c) query[c] = query_now.value[c] * query_now_factor;
+        }
         row_partials(state, query, partial);
         const float attn_val = gdn_row_sums(partial, lane);
         if ((lane & 7) == 0) {
@@ -290,9 +342,21 @@ void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float
             kOp, "invalid record storage");
     const dim3 grid(gdn::kValueHeadCount, 1, gdn::kStateTiles);
     const dim3 block(gdn::kWaveSize, gdn::kNumWarps, 1);
-    gdn::gdn_verify_fused_kernel<<<grid, block, 0, stream>>>(
-        qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
-        records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer, tokens);
+    // QWR_W12_OV2_QSA_GDN=1 (default OFF): same records, same FP32 order; the kernel only reschedules
+    // the conv columns over the waves and keeps one column of the recurrence pipeline in registers.
+    static const bool fast = [] {
+        const char* value = std::getenv("QWR_W12_OV2_QSA_GDN");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    if (fast) {
+        gdn::gdn_verify_fused_kernel<true><<<grid, block, 0, stream>>>(
+            qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
+            records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer, tokens);
+    } else {
+        gdn::gdn_verify_fused_kernel<false><<<grid, block, 0, stream>>>(
+            qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
+            records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer, tokens);
+    }
     QWR_HIP_CHECK(hipGetLastError());
 }
 

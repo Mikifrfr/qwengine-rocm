@@ -109,9 +109,19 @@ private:
     float temperature_      = 0.0f;
     std::int32_t mtp_k_ = 1;  // QWR_MTP_K drafts per round (1..kMtpDrafts); the verifier uses T=k+1
     // QWR_W12_MOON_SHORTHEAD=1 keeps the target verify on the full dims::kVocab head but runs the
-    // draft-only lm_head over the first `draft_vocab_` rows (QWR_DRAFT_VOCAB, default 16384, rounded
+    // draft-only lm_head over the first `draft_vocab_` rows (QWR_DRAFT_VOCAB, default 32768, rounded
     // down to 128). 0 means the master full-vocabulary draft path.
     std::int32_t draft_vocab_ = 0;
+    // QWR_MTP_DRAFT_TEMP (default 1.0): temperature *multiplier* applied to the proposal q only.
+    // The draft is drawn from that q and the verifier consumes that same q snapshot, so any draft
+    // temperature is exact (the emitted marginal stays the target p); it only changes how often p
+    // accepts. < 1 sharpens an over-flat MTP q, raising per-level acceptance for free. 1.0 keeps
+    // the master path byte-for-byte (the draft config is then the plain config).
+    float draft_temp_ = 1.0f;
+    // QWR_MTP_DRAFT_TOPK (default 20 = unchanged): proposal-side support clamp. q keeps only its
+    // top-k candidates (renormalized), which trims tail mass that the target p never accepts.
+    std::int32_t draft_topk_ = 20;
+    kernels::SamplingConfig* draft_config_dev_ = nullptr;
     bool sampler_fast_ = false;  // QWR_SPEC_T1_SAMPLER=1 / QWR_SAMPLER_FAST=1 (token-identical)
     bool sampled_      = false;  // host-side temperature > 0 of the current SamplingConfig
     int32_t bg_fold_ctas_ = 128;

@@ -411,6 +411,17 @@ bool verify_t4_enabled() {
     return env;
 }
 
+// W12 OV2 dense (QWR_W12_OV2_DENSE=1, default OFF): T = 2..4 dense GEMV with activation-load
+// staging plus the pair decode, at the D = 2 prefetch depth that does not spill. Unset or 0 leaves
+// every master launch (and the QWR_W12_VERIFYT4 / QWR_GEMV_DWORD paths) byte-for-byte untouched.
+bool ov2_dense_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWR_W12_OV2_DENSE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 // xor 1 then xor 2 over the quad, without the ds_bpermute round trip of __shfl_xor. The add tree is
 // identical (s[a] = acc[a] + acc[a^1], then t[a] = s[a] + s[a^2]), so the output is byte-identical.
 __device__ __forceinline__ float dpp_xor1(float v) {
@@ -758,6 +769,182 @@ __global__ __launch_bounds__(kGemvWarps * 32) void gemv_rows_kernel(
             for (int d = 0; d < D; ++d) {
                 const int pd        = (D + d) <= lim ? (D + d) : lim;
                 const u32* src      = tp + static_cast<std::size_t>(pd) * tile_stride;
+                uint2 An, Bn;
+                load(src, An, Bn);
+                __half2 f[4];
+                frags(A[d], B[d], f);
+                dot(kt + d, f);
+                A[d] = An;
+                B[d] = Bn;
+            }
+            tp += static_cast<std::size_t>(D) * tile_stride;
+        }
+        for (; kt < kt_end; ++kt) {
+            uint2 Av, Bv;
+            load(tp, Av, Bv);
+            __half2 f[4];
+            frags(Av, Bv, f);
+            dot(kt, f);
+            tp += tile_stride;
+        }
+    }
+
+    // Same xor 1 then xor 2 quad tree as the master path, for every row.
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        acc[t][0] += dpp_xor1(acc[t][0]);
+        acc[t][0] += dpp_xor2(acc[t][0]);
+        acc[t][1] += dpp_xor1(acc[t][1]);
+        acc[t][1] += dpp_xor2(acc[t][1]);
+    }
+    if (a != 0) return;
+
+    const int col = ntile * 16 + g;
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        float* dst = part_slice + static_cast<std::size_t>(t) * n + col;
+        dst[0]     = acc[t][0];
+        dst[8]     = acc[t][1];
+    }
+}
+
+// ------------------------------------------- W12 OV2 dense GEMV (QWR_W12_OV2_DENSE=1, T = 2..4)
+// The T = 2..4 dense decode (q/k/v/o, GDN in/out, draft head) spends most of a tile on the trellis
+// decode plus 2*Tokens dependent activation loads that the master loop issues one row at a time,
+// each pair serialized against its own fdot2 chain. This kernel keeps the master kt order, the
+// D = 2 prefetch depth (the tier that does not cost an occupancy wave) and the two-word /
+// aligned-dword pair decode of gemv_pair_kernel, and stages the 2*Tokens row fragments of a tile
+// as one load batch before the first fdot2 issues, so the row loads overlap each other and the
+// accumulate chain stops waiting on them. The per-row fdot2 order, the kt order and the xor1/xor2
+// quad tree are unchanged, so `part` is bit-identical to gemv_kernel<bits, Tokens>.
+template <int bits, int Tokens>
+__global__ __launch_bounds__(kGemvWarps * 32) void gemv_ov2_kernel(
+    const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
+    float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t kt_per_slice) {
+    static_assert(Tokens >= 2 && Tokens <= 4, "OV2 dense: rows 2..4");
+    constexpr int kWords = 8 * bits;
+    constexpr int D      = 2;  // two tiles in flight: the no-spill tier
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int ntile = static_cast<int>(blockIdx.x) * kGemvWarps + warp;
+    if (ntile * 16 >= n) return;
+
+    const int g       = lane >> 2;
+    const int a       = lane & 3;
+    const int ntiles  = n >> 4;
+    const int slice   = static_cast<int>(blockIdx.y);
+    float* part_slice = part + static_cast<std::size_t>(slice) * Tokens * n;
+
+    const int kt_total = k >> 4;
+    const int kt_begin = slice * kt_per_slice;
+    const int kt_end   = std::min(kt_total, kt_begin + kt_per_slice);
+    if (kt_begin >= kt_end) return;
+
+    float acc[Tokens][2];
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) acc[t][0] = acc[t][1] = 0.0f;
+
+    const __half* xbase = reinterpret_cast<const __half*>(xr);
+
+    // Activation staging: all 2*Tokens fragments of one k tile are loaded first (independent LDGs,
+    // one batch), then the fdot2 chain runs. Same per-row fdot2 order as gemv_kernel.
+    auto dot = [&](int kt, const __half2 (&f)[4]) {
+        const __half* xrow0 = xbase + kt * 16 + 2 * a;
+        __half2 xa[Tokens], xb[Tokens];
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const __half* xrow = xrow0 + static_cast<std::size_t>(t) * k;
+            xa[t]              = *reinterpret_cast<const __half2*>(xrow);
+            xb[t]              = *reinterpret_cast<const __half2*>(xrow + 8);
+        }
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            acc[t][0] = __builtin_amdgcn_fdot2(f[0], xa[t], acc[t][0], false);
+            acc[t][0] = __builtin_amdgcn_fdot2(f[1], xb[t], acc[t][0], false);
+            acc[t][1] = __builtin_amdgcn_fdot2(f[2], xa[t], acc[t][1], false);
+            acc[t][1] = __builtin_amdgcn_fdot2(f[3], xb[t], acc[t][1], false);
+        }
+    };
+
+    const u32* tbase = reinterpret_cast<const u32*>(trellis);
+    const std::size_t tile_stride = static_cast<std::size_t>(ntiles) * kWords;
+    const u32* tile0 =
+        tbase + (static_cast<std::size_t>(kt_begin) * ntiles + ntile) * kWords;
+    const int avail = kt_end - kt_begin;
+    const u32* last = tile0 + static_cast<std::size_t>(avail - 1) * tile_stride;
+
+    if constexpr (bits <= 4) {
+        int i0, i1, sh;
+        exl3::lane_field_geom<bits>(lane, i0, i1, sh);
+        const u32* tp = tile0;
+        u32 c0[D], c1[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            c0[d] = src[i0];
+            c1[d] = src[i1];
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;  // >= D - 1 inside the main loop
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pd   = (D + d) <= lim ? (D + d) : lim;
+                const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
+                const u32 n0   = src[i0];
+                const u32 n1   = src[i1];
+                __half2 f[4];
+                exl3::lane_frags_pair<bits>(c0[d], c1[d], sh, f);
+                dot(kt + d, f);
+                c0[d] = n0;
+                c1[d] = n1;
+            }
+            tp += static_cast<std::size_t>(D) * tile_stride;
+        }
+        for (; kt < kt_end; ++kt) {
+            __half2 f[4];
+            exl3::lane_frags_pair<bits>(tp[i0], tp[i1], sh, f);
+            dot(kt, f);
+            tp += tile_stride;
+        }
+    } else {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;
+        auto load = [&](const u32* t, uint2& av, uint2& bv) {
+            av = *reinterpret_cast<const uint2*>(t + p);
+            bv = *reinterpret_cast<const uint2*>(t + q);
+        };
+        auto frags = [&](const uint2& av, const uint2& bv, __half2 (&f)[4]) {
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            u32 fw[3];
+            dword_field_words(w0, w1, w2, qsh, fw);
+            dword_field_frags<bits>(fw, f);
+        };
+        const u32* tp = tile0;
+        uint2 A[D], B[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            load(src, A[d], B[d]);
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pd   = (D + d) <= lim ? (D + d) : lim;
+                const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
                 uint2 An, Bn;
                 load(src, An, Bn);
                 __half2 f[4];
@@ -1672,6 +1859,11 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
                      static_cast<int>(slices);
     const bool deep = deep_prefetch_enabled() && ctas <= kGemvDeepMaxCtas;
     const bool verify_t4 = verify_t4_enabled();
+    // W12 OV2 dense (QWR_W12_OV2_DENSE=1): the staged-activation + pair-decode T = 2..4 GEMV.
+    const bool ov2_dense = ov2_dense_enabled();
+#define QWR_EXL3_OV2(Tok)                                                                     \
+    gemv_ov2_kernel<bits, Tok><<<grid, kGemvWarps * 32, 0, stream>>>(xr, w.trellis, part, w.k, \
+                                                                    w.n, per)
 #define QWR_EXL3_VERIFY(Tok)                                                                  \
     gemv_rows_kernel<bits, Tok><<<grid, kGemvWarps * 32, 0, stream>>>(xr, w.trellis, part,     \
                                                                      w.k, w.n, per)
@@ -1703,13 +1895,13 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
         }
         break;
     case 2:
-        if (verify_t4) QWR_EXL3_VERIFY(2); else QWR_EXL3_GEMV(2);
+        if (ov2_dense) QWR_EXL3_OV2(2); else if (verify_t4) QWR_EXL3_VERIFY(2); else QWR_EXL3_GEMV(2);
         break;
     case 3:
-        if (verify_t4) QWR_EXL3_VERIFY(3); else QWR_EXL3_GEMV(3);
+        if (ov2_dense) QWR_EXL3_OV2(3); else if (verify_t4) QWR_EXL3_VERIFY(3); else QWR_EXL3_GEMV(3);
         break;
     case 4:
-        if (verify_t4) QWR_EXL3_VERIFY(4); else QWR_EXL3_GEMV(4);
+        if (ov2_dense) QWR_EXL3_OV2(4); else if (verify_t4) QWR_EXL3_VERIFY(4); else QWR_EXL3_GEMV(4);
         break;
     case 5: QWR_EXL3_GEMV(5); break;
     case 6: QWR_EXL3_GEMV(6); break;
@@ -1718,6 +1910,7 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
     case 7: QWR_EXL3_GEMV(8); break;
     default: QWR_EXL3_GEMV(8); break;
     }
+#undef QWR_EXL3_OV2
 #undef QWR_EXL3_VERIFY
 #undef QWR_EXL3_GEMV
 }

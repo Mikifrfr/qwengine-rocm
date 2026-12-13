@@ -101,6 +101,22 @@ bool aligned(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
 
+// QWR_W12_OV2_GR=1 (default OFF): T = 2..4 batch/vector GR path. Every kernel it selects runs the
+// same per-value FP32 expression in the same order as the master kernel it replaces (see the notes
+// at each kernel), so the decoded tokens are bit-identical. Unset or 0 leaves every master launch
+// exactly as it is.
+bool ov2_gr_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWR_W12_OV2_GR");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+bool ov2_gr_rows(std::int32_t tokens) {
+    return tokens >= 2 && tokens <= 4 && ov2_gr_enabled();
+}
+
 // Phase A: group RMSNorm of the four streams into `dst` (global FP32 for the standalone kernel or
 // the owning fused workgroup) and, when `stage` is non-null, the same values quantized into the
 // Q8_1 pair LDS blocks. Per stream: 2048 values over 1024 threads, one deterministic block sum.
@@ -283,6 +299,82 @@ static __global__ void __launch_bounds__(kGrThreads)
 }
 
 // ---------------------------------------------------------------------------------------------
+// QWR_W12_OV2_GR=1 (default OFF): two tokens per workgroup. The decode mixer re-reads the whole
+// 260-row Q4_K down matrix once per token, so at T = 2..4 the 1.06 MB weight stream is issued T
+// times from only 10-20 CTAs (the 147-338 GB/s part of the DRAM knee). This CTA stages BOTH tokens
+// of a pair (2 x 18 KiB Q8_1 pair, inside the 64 KiB LDS budget) and dots every row against both
+// before advancing, so a row's 144 B super-block is fetched once for two tokens. Each token keeps
+// its own accumulator, its own k-ascending dp4a order and the same reduce_row_16 tree, and the
+// epilogue is the same silu/sigmoid expression, so `lo`/`inj` are bit-identical to
+// gr_norm_down_kernel.
+template <bool Inject>
+static __global__ void __launch_bounds__(kGrThreads)
+    gr_norm_down_ov2_kernel(const float* __restrict__ x, const float* __restrict__ hc_norm,
+                            const BlockQ4K* __restrict__ w, int rows, int row_groups, int tokens,
+                            float* __restrict__ xn, float* __restrict__ lo,
+                            float* __restrict__ inj) {
+    __shared__ GrQ8Block s_act[2][kActBlocks];
+    __shared__ float s_red[kGrWaves];
+
+    static_assert(sizeof(s_act) + sizeof(s_red) < 64 * 1024, "gr ov2 LDS budget");
+
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int lane        = tid & (hip::kWaveSize - 1);
+    const int wave        = tid >> 5;
+    const int lane_in_row = lane & 15;
+    const int slot        = (wave * kRowsPerWave) + (lane >> 4);
+    const int t0          = static_cast<int>(blockIdx.x) * 2;
+    const int group       = static_cast<int>(blockIdx.y);
+    const int lo_rows     = rows - (Inject ? kInjectRows : 0);
+    const bool has1       = t0 + 1 < tokens;
+
+    // Both tokens of the pair are staged once; only row group 0 owns the FP32 `xn` copy. The loop
+    // bound is CTA-uniform, so the block reduction barriers inside norm_streams stay convergent.
+#pragma unroll 1
+    for (int i = 0; i < 2; ++i) {
+        const int t = t0 + i;
+        if (t >= tokens) break;
+        float* xn_dst = (group == 0) ? (xn + static_cast<std::int64_t>(t) * kWidth) : nullptr;
+        norm_streams(x + static_cast<std::int64_t>(t) * kWidth, hc_norm, xn_dst, s_act[i], s_red,
+                     tid);
+    }
+    __syncthreads();
+
+    const int my_rows = (rows - group + row_groups - 1) / row_groups;
+    for (int base = 0; base < my_rows; base += kRowsPerPass) {
+        const int idx    = base + slot;
+        const bool valid = idx < my_rows;
+        int row          = 0;
+        float acc0       = 0.0f;
+        float acc1       = 0.0f;
+        if (valid) {
+            row                = group + idx * row_groups;
+            const BlockQ4K* rp = w + static_cast<std::int64_t>(row) * kBlocksPerRow;
+            acc0               = q4k_row_dot(rp, s_act[0], lane_in_row);
+            if (has1) acc1 = q4k_row_dot(rp, s_act[1], lane_in_row);
+        }
+        acc0 = reduce_row_16(acc0);
+        acc1 = reduce_row_16(acc1);
+        if (valid && lane_in_row == 0) {
+            if (row < lo_rows) {
+                lo[static_cast<std::int64_t>(t0) * lo_rows + row] = hip::silu(acc0 * 0.25f);
+                if (has1) {
+                    lo[static_cast<std::int64_t>(t0 + 1) * lo_rows + row] =
+                        hip::silu(acc1 * 0.25f);
+                }
+            } else if constexpr (Inject) {
+                inj[static_cast<std::int64_t>(t0) * kInjectRows + (row - lo_rows)] =
+                    2.0f * hip::sigmoid(acc0 * 0.25f);
+                if (has1) {
+                    inj[static_cast<std::int64_t>(t0 + 1) * kInjectRows + (row - lo_rows)] =
+                        2.0f * hip::sigmoid(acc1 * 0.25f);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Q4_K up projection + GrMix. One block per (token, dim group): 32 groups of 8 lanes, one lane per
 // 32-value sub-block of the single Q4_K super-block that forms a K = 256 row. `lo` (K = 256) is
 // quantized once per block into the Q8_1 pair in LDS (8 blocks, 576 B) and every row reuses it, so
@@ -293,12 +385,10 @@ constexpr int kUpLanesPerRow  = 8;
 constexpr int kUpDimsPerBlock = kUpThreads / kUpLanesPerRow;  // 32 dims in flight per block
 constexpr int kUpBlocks       = kLowRank / kActBlockValues;   // 8 Q8_1 pair blocks
 
-// Stage `lo` (256 values) as Q8_1 pairs: warp w owns block w, one lane per value.
-static __device__ __forceinline__ void gr_stage_lo(const float* __restrict__ lo_t,
-                                                   GrQ8Block* __restrict__ s_lo, int tid) {
-    const int w = tid >> 5;
-    const int l = tid & 31;
-    if (w >= kUpBlocks) return;
+// Stage one 32-value block `w` of `lo` as a Q8_1 pair: lane `l` owns value w * 32 + l.
+static __device__ __forceinline__ void gr_stage_lo_block(const float* __restrict__ lo_t,
+                                                         GrQ8Block* __restrict__ s_lo, int w,
+                                                         int l) {
     const int   idx = w * kActBlockValues + l;
     const float v   = lo_t[idx];
     float mx = fabsf(v);
@@ -320,6 +410,15 @@ static __device__ __forceinline__ void gr_stage_lo(const float* __restrict__ lo_
         s_lo[w].d   = live ? (mx * (1.0f / 127.0f)) : 0.0f;
         s_lo[w].sum = sx;
     }
+}
+
+// Stage `lo` (256 values) as Q8_1 pairs: warp w owns block w, one lane per value.
+static __device__ __forceinline__ void gr_stage_lo(const float* __restrict__ lo_t,
+                                                   GrQ8Block* __restrict__ s_lo, int tid) {
+    const int w = tid >> 5;
+    const int l = tid & 31;
+    if (w >= kUpBlocks) return;
+    gr_stage_lo_block(lo_t, s_lo, w, l);
 }
 
 static __global__ void __launch_bounds__(kUpThreads)
@@ -377,6 +476,91 @@ static __global__ void __launch_bounds__(kUpThreads)
                 mixed = fmaf(hip::sigmoid(gate[s]), xn_t[s * kHidden + d], mixed);
             }
             mix[static_cast<std::int64_t>(t) * kHidden + d] = mixed * 0.25f;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// QWR_W12_OV2_GR=1 (default OFF): T = 2..4 batched up projection + GrMix. The master geometry
+// launches one workgroup per (token, dim group), so every token re-decodes the same 4 x 144 B
+// super-blocks of one output dim. This variant stages every token's `lo` (256 Q8_1 pair values,
+// Tokens x 576 B of LDS) and dots the dim's four decoded weight streams against all of them before
+// advancing, cutting the up-mixer read T-fold. Per token the dp4a order (j ascending), the
+// warp_sum_n<8> tree and the GrMix expression are identical, so `mix` is bit-identical to
+// gr_up_mix_kernel.
+template <int Tokens>
+static __global__ void __launch_bounds__(kUpThreads)
+    gr_up_mix_ov2_kernel(const BlockQ4K* __restrict__ up, const float* __restrict__ lo,
+                         const float* __restrict__ xn, float* __restrict__ mix) {
+    static_assert(Tokens >= 2 && Tokens <= 4, "gr ov2 up: tokens 2..4");
+    __shared__ GrQ8Block s_lo[Tokens][kUpBlocks];
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int lane8  = tid & (kUpLanesPerRow - 1);
+    const int group  = tid / kUpLanesPerRow;
+    const int c      = lane8 >> 1;
+    const bool hi    = (lane8 & 1) != 0;
+    const int sub    = 2 * c + (hi ? 1 : 0);
+    const int stride = kUpDimsPerBlock * static_cast<int>(gridDim.y);
+    const int w      = tid >> 5;
+    const int l      = tid & 31;
+
+    if (w < kUpBlocks) {
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            gr_stage_lo_block(lo + static_cast<std::int64_t>(t) * kLowRank, &s_lo[t][0], w, l);
+        }
+    }
+    __syncthreads();
+
+    for (int d = static_cast<int>(blockIdx.y) * kUpDimsPerBlock + group; d < kHidden;
+         d += stride) {
+        float gate[Tokens][kStreams];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const BlockQ4K& b = up[static_cast<std::int64_t>(s) * kHidden + d];
+            const float dall  = hip::f16_to_f32(b.d);
+            const float dmin  = hip::f16_to_f32(b.dmin);
+            std::uint8_t sc   = 0;
+            std::uint8_t mn   = 0;
+            hip::get_scale_min_k4(sub, b.scales, sc, mn);
+            const std::uint32_t* qw = reinterpret_cast<const std::uint32_t*>(b.qs + 32 * c);
+            int i1[Tokens], i2[Tokens];
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) i1[t] = i2[t] = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const std::uint32_t raw = load_vec<std::uint32_t>(qw + j);
+                const int codes = static_cast<int>(hi ? ((raw >> 4) & 0x0f0f0f0fu)
+                                                      : (raw & 0x0f0f0f0fu));
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    const int2 qq = load_vec<int2>(&s_lo[t][sub].q[j][0]);
+                    i1[t] = __builtin_amdgcn_sudot4(true, codes, true, qq.x, i1[t], false);
+                    i2[t] = __builtin_amdgcn_sudot4(true, codes, true, qq.y, i2[t], false);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const float ds    = dall * static_cast<float>(sc) * s_lo[t][sub].d;
+                const float ms    = dmin * static_cast<float>(mn);
+                const float codes = static_cast<float>(i1[t]) + (1.0f / 128.0f) *
+                                                                   static_cast<float>(i2[t]);
+                gate[t][s] =
+                    hip::warp_sum_n<kUpLanesPerRow>(fmaf(ds, codes, -ms * s_lo[t][sub].sum));
+            }
+        }
+        if (lane8 == 0) {
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const float* xn_t = xn + static_cast<std::int64_t>(t) * kWidth;
+                float mixed       = 0.0f;
+#pragma unroll
+                for (int s = 0; s < kStreams; ++s) {
+                    mixed = fmaf(hip::sigmoid(gate[t][s]), xn_t[s * kHidden + d], mixed);
+                }
+                mix[static_cast<std::int64_t>(t) * kHidden + d] = mixed * 0.25f;
+            }
         }
     }
 }
@@ -557,6 +741,7 @@ static __global__ void __launch_bounds__(kGrThreads)
 // out_had(down) + gr_inject_bf16 + gr_split_exl3 + rot_rows(up): one 256-thread block per token.
 // Warps 0-1 own the two 128-wide chunks of the 256-row down output (sum over slices, H128, svh,
 // silu, BF16 round, then the up rotate of their own chunk), warps 4-7 own the four inject rows.
+template <bool Vec>
 static __global__ void __launch_bounds__(256)
     gr_split_exl3_rot_kernel(const float* __restrict__ part, int slices,
                              const __half* __restrict__ svh,
@@ -581,12 +766,31 @@ static __global__ void __launch_bounds__(256)
         // out_had_kernel: fixed slice order partial sum, then H128 * svh (same 4-wide unroll: the
         // additions still run s = 0 .. slices-1 in order, only the loads overlap).
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if constexpr (Vec) {
+            // QWR_W12_OV2_GR=1: the four slice partials of one lane are one 16 B aligned float4
+            // (kLowRank = 256), so each slice is a single vector load. Add order unchanged.
+            const float* p0 = part + static_cast<std::int64_t>(t) * kLowRank + chunk + lane * 4;
+            const std::int64_t sstride = static_cast<std::int64_t>(tokens) * kLowRank;
+            float4 a4                  = hip::ld_f4(p0);
+            for (int s = 1; s < slices; ++s) {
+                const float4 pv = hip::ld_f4(p0 + static_cast<std::int64_t>(s) * sstride);
+                a4.x += pv.x;
+                a4.y += pv.y;
+                a4.z += pv.z;
+                a4.w += pv.w;
+            }
+            v[0] = a4.x;
+            v[1] = a4.y;
+            v[2] = a4.z;
+            v[3] = a4.w;
+        } else {
 #pragma unroll 4
-        for (int s = 0; s < slices; ++s) {
-            const float* p = part + (static_cast<std::int64_t>(s) * tokens + t) * kLowRank + chunk +
-                             lane * 4;
+            for (int s = 0; s < slices; ++s) {
+                const float* p = part + (static_cast<std::int64_t>(s) * tokens + t) * kLowRank +
+                                 chunk + lane * 4;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] += p[i];
+                for (int i = 0; i < 4; ++i) v[i] += p[i];
+            }
         }
         exl3::had128_wave_scaled(v, lane);
         const __half* sv = svh + chunk;
@@ -638,6 +842,7 @@ static __global__ void __launch_bounds__(256)
 // out_had(up) + dflash_gr_mix + f32_to_bf16: one 128-thread block per (token, 128 d-values).
 // Warp s folds the four stream chunks of the up output, stages them, and 128 threads then run the
 // exact GrMix expression (stream order 0..3) and store the BF16 result.
+template <bool Vec>
 static __global__ void __launch_bounds__(128)
     gr_mix_exl3_up_kernel(const float* __restrict__ part, int slices,
                           const __half* __restrict__ svh, const float* __restrict__ xn,
@@ -651,11 +856,31 @@ static __global__ void __launch_bounds__(128)
     const int col    = warp * kHidden + dchunk;
 
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int s = 0; s < slices; ++s) {
-        const float* p =
-            part + (static_cast<std::int64_t>(s) * tokens + t) * kWidth + col + lane * 4;
+    if constexpr (Vec) {
+        // QWR_W12_OV2_GR=1: one lane's four slice partials are a contiguous, 16 B aligned float4,
+        // so the slice sum is one vector load per slice instead of four scalar loads. The additions
+        // still run s = 0, 1, ... in order, element by element, so the value is unchanged.
+        const float* p0 = part + static_cast<std::int64_t>(t) * kWidth + col + lane * 4;
+        const std::int64_t sstride = static_cast<std::int64_t>(tokens) * kWidth;
+        float4 a4                  = hip::ld_f4(p0);
+        for (int s = 1; s < slices; ++s) {
+            const float4 pv = hip::ld_f4(p0 + static_cast<std::int64_t>(s) * sstride);
+            a4.x += pv.x;
+            a4.y += pv.y;
+            a4.z += pv.z;
+            a4.w += pv.w;
+        }
+        v[0] = a4.x;
+        v[1] = a4.y;
+        v[2] = a4.z;
+        v[3] = a4.w;
+    } else {
+        for (int s = 0; s < slices; ++s) {
+            const float* p =
+                part + (static_cast<std::int64_t>(s) * tokens + t) * kWidth + col + lane * 4;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] += p[i];
+            for (int i = 0; i < 4; ++i) v[i] += p[i];
+        }
     }
     exl3::had128_wave_scaled(v, lane);
     const __half* sv = svh + col;
@@ -751,6 +976,23 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
     // second with a single live row). It also lifts T = 8 from 8 to 40 resident workgroups.
     const int groups = std::max(row_groups, (down_rows + kRowsPerPass - 1) / kRowsPerPass);
     const auto* w = static_cast<const BlockQ4K*>(down_inject_q4k);
+    if (ov2_gr_rows(tokens)) {
+        // QWR_W12_OV2_GR=1: two tokens per workgroup, so the 260-row Q4_K matrix is streamed
+        // ceil(T/2) times instead of T times. The row split stays at >= 5 groups (one 64-row pass
+        // each) and widens to 16 CTAs per token pair so the DRAM knee stays busy.
+        const int pairs   = (tokens + 1) / 2;
+        const int ogroups = std::max(5, 16 / pairs);
+        const dim3 ogrid(static_cast<unsigned>(pairs), static_cast<unsigned>(ogroups));
+        if (down_rows == kDownRows) {
+            gr_norm_down_ov2_kernel<true><<<ogrid, kGrThreads, 0, stream>>>(
+                X, hc_norm, w, down_rows, ogroups, tokens, Xn, lo, inj);
+        } else {
+            gr_norm_down_ov2_kernel<false><<<ogrid, kGrThreads, 0, stream>>>(
+                X, hc_norm, w, down_rows, ogroups, tokens, Xn, lo, inj);
+        }
+        QWR_HIP_CHECK(hipGetLastError());
+        return;
+    }
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(groups));
     if (down_rows == kDownRows) {
         gr_norm_down_kernel<true><<<grid, kGrThreads, 0, stream>>>(X, hc_norm, w, down_rows, groups,
@@ -772,6 +1014,21 @@ void gr_up_mix(const void* up_q4k, const float* lo, const float* Xn, float* mix,
             "pointers must be 16-byte aligned");
     // One workgroup per (token, dim group): 32 dims are in flight per block, so the default 8
     // workgroups at T = 8 only ever busied 8 of the 60 CUs. Widen the split to fill the device.
+    if (ov2_gr_rows(tokens)) {
+        // QWR_W12_OV2_GR=1: every token shares one weight stream per output dim (one workgroup now
+        // covers all T rows) and the dim split is widened to the full 2048 / 32 = 64 groups.
+        const int groups =
+            std::min(kHidden / kUpDimsPerBlock, std::max(4, 128 / static_cast<int>(tokens)));
+        const dim3 grid(1u, static_cast<unsigned>(groups));
+        const auto* w = static_cast<const BlockQ4K*>(up_q4k);
+        switch (tokens) {
+        case 2: gr_up_mix_ov2_kernel<2><<<grid, kUpThreads, 0, stream>>>(w, lo, Xn, mix); break;
+        case 3: gr_up_mix_ov2_kernel<3><<<grid, kUpThreads, 0, stream>>>(w, lo, Xn, mix); break;
+        default: gr_up_mix_ov2_kernel<4><<<grid, kUpThreads, 0, stream>>>(w, lo, Xn, mix); break;
+        }
+        QWR_HIP_CHECK(hipGetLastError());
+        return;
+    }
     const int groups = std::max(tokens <= 2 ? 4 : 1, std::min(16, 128 / tokens));
     const auto* w    = static_cast<const BlockQ4K*>(up_q4k);
     gr_up_mix_kernel<<<dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(groups)),
@@ -849,8 +1106,13 @@ void gr_split_exl3_rot(const float* part, std::int32_t slices, const __half* svh
                 up_suh != nullptr && lo != nullptr && inj_raw != nullptr && inj != nullptr &&
                 xr_up != nullptr,
             kOp, "null pointer");
-    gr_split_exl3_rot_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-        part, slices, svh, inject, Xn_bf16, up_suh, lo, lo_bf16, inj_raw, inj, xr_up);
+    if (ov2_gr_rows(tokens)) {
+        gr_split_exl3_rot_kernel<true><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            part, slices, svh, inject, Xn_bf16, up_suh, lo, lo_bf16, inj_raw, inj, xr_up);
+    } else {
+        gr_split_exl3_rot_kernel<false><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            part, slices, svh, inject, Xn_bf16, up_suh, lo, lo_bf16, inj_raw, inj, xr_up);
+    }
     QWR_HIP_CHECK(hipGetLastError());
 }
 
@@ -862,7 +1124,11 @@ void gr_mix_exl3_up(const float* part, std::int32_t slices, const __half* svh, c
     require(part != nullptr && svh != nullptr && Xn != nullptr && gr_up != nullptr && mix != nullptr,
             kOp, "null pointer");
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kHidden / 128));
-    gr_mix_exl3_up_kernel<<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gr_up, mix);
+    if (ov2_gr_rows(tokens)) {
+        gr_mix_exl3_up_kernel<true><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gr_up, mix);
+    } else {
+        gr_mix_exl3_up_kernel<false><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gr_up, mix);
+    }
     QWR_HIP_CHECK(hipGetLastError());
 }
 

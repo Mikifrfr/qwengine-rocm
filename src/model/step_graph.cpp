@@ -21,7 +21,7 @@ constexpr std::size_t kAlign = 256;
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
 struct DevLayout {
-    std::size_t in, out, scratch, dists, config, counts, x_ar, stats, total;
+    std::size_t in, out, scratch, dists, config, config_draft, counts, x_ar, stats, total;
 };
 
 DevLayout dev_layout() {
@@ -32,6 +32,9 @@ DevLayout dev_layout() {
     l.scratch = off; off = align_up(off + sizeof(StepScratch));
     l.dists   = off; off = align_up(off + sizeof(StepDraftDists));
     l.config  = off; off = align_up(off + sizeof(k::SamplingConfig));
+    // Separate proposal config: QWR_MTP_DRAFT_TEMP scales only the draft-side temperature, so the
+    // target verifier keeps reading the untouched request config in `config`.
+    l.config_draft = off; off = align_up(off + sizeof(k::SamplingConfig));
     l.counts  = off; off = align_up(off + sizeof(std::int32_t) * dims::kVocab);
     l.x_ar    = off; off = align_up(off + sizeof(float) * dims::kStreamHidden);
     l.stats   = off; off = align_up(off + 2 * sizeof(float));
@@ -74,10 +77,23 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
         // speculative decoding lossless with a truncated proposal q. Default OFF (0).
         if (env_flag("QWR_W12_MOON_SHORTHEAD") && rt_.forward().is_exl3()) {
             const char* v_env = std::getenv("QWR_DRAFT_VOCAB");
-            std::int32_t v    = v_env != nullptr ? std::atoi(v_env) : 16384;
+            // Default 32768: the 16384 fallback measurably costs acceptance on multilingual
+            // prompts and must not be the implicit default (overridable via QWR_DRAFT_VOCAB).
+            std::int32_t v    = v_env != nullptr ? std::atoi(v_env) : 32768;
             v                 = std::clamp<std::int32_t>(v, 128, dims::kVocab);
             v -= v % 128;
             if (v > 0 && v < dims::kVocab) draft_vocab_ = v;
+        }
+        // QWR_MTP_DRAFT_TEMP (default 1.0): proposal-side temperature multiplier. Clamped to
+        // [0.05, 2.0]; 1.0 selects the plain config pointer and is bit-identical to master.
+        if (const char* t_env = std::getenv("QWR_MTP_DRAFT_TEMP")) {
+            const float t = std::strtof(t_env, nullptr);
+            if (t > 0.0f) draft_temp_ = std::clamp(t, 0.05f, 2.0f);
+        }
+        // QWR_MTP_DRAFT_TOPK (default 20): narrows the proposal support only.
+        if (const char* k2_env = std::getenv("QWR_MTP_DRAFT_TOPK")) {
+            const std::int32_t tk = std::atoi(k2_env);
+            if (tk > 0) draft_topk_ = std::clamp<std::int32_t>(tk, 1, 20);
         }
     }
     const DevLayout l = dev_layout();
@@ -89,6 +105,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     scratch_      = reinterpret_cast<StepScratch*>(b + l.scratch);
     dists_        = reinterpret_cast<StepDraftDists*>(b + l.dists);
     config_dev_   = reinterpret_cast<k::SamplingConfig*>(b + l.config);
+    draft_config_dev_ = reinterpret_cast<k::SamplingConfig*>(b + l.config_draft);
     token_counts_ = reinterpret_cast<std::int32_t*>(b + l.counts);
     x_ar_         = reinterpret_cast<float*>(b + l.x_ar);
     // Draft confidence/entropy live in the device arena: the sampled MTP step is graph-captured,
@@ -141,10 +158,19 @@ void StepRunner::set_sampling(const k::SamplingConfig& config) {
         !sampled_ && config.presence_penalty == 0.0f && config.frequency_penalty == 0.0f;
     k::SamplingConfig c = config;
     c.token_counts      = token_counts_;
+    // Proposal-side config: identical to the target config except the temperature is scaled by
+    // QWR_MTP_DRAFT_TEMP. q is drawn from this config and exported, and the exact verifier tests
+    // the draft against that same q, so the emitted marginal is still the target p.
+    k::SamplingConfig cd = c;
+    if (cd.temperature > 0.0f) {
+        cd.temperature *= draft_temp_;
+        if (draft_topk_ < cd.top_k || cd.top_k <= 0 || cd.top_k >= 20) cd.top_k = draft_topk_;
+    }
     hipStream_t s       = rt_.stream();
     QWR_HIP_CHECK(hipStreamSynchronize(s));
     QWR_HIP_CHECK(hipMemsetAsync(token_counts_, 0, sizeof(std::int32_t) * dims::kVocab, s));
     QWR_HIP_CHECK(hipMemcpyAsync(config_dev_, &c, sizeof(c), hipMemcpyHostToDevice, s));
+    QWR_HIP_CHECK(hipMemcpyAsync(draft_config_dev_, &cd, sizeof(cd), hipMemcpyHostToDevice, s));
     QWR_HIP_CHECK(hipStreamSynchronize(s));
 }
 
@@ -294,8 +320,12 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
     // the exact verifier can consume the draft unchanged. It performs the hidden staging too.
     // force_sampled keeps MTP exact even without QWR_SPEC_SAMPLED: the verifier is armed by
     // QWR_MTP alone, so the producer must never silently fall back to the point mass.
+    // draft_temp_ != 1.0 hands the kernel the proposal-only config; the default keeps config_dev_
+    // so the master path stays byte-for-byte identical.
+    const k::SamplingConfig* dcfg =
+        (draft_temp_ != 1.0f || draft_topk_ != 20) ? draft_config_dev_ : config_dev_;
     step_greedy_draft_advance(ws.logits, dv, nullptr, src_hidden, dst_hidden, out_dev_,
-                              scratch_, dist, slot, s, config_dev_, position,
+                              scratch_, dist, slot, s, dcfg, position,
                               /*force_sampled=*/true);
 }
 

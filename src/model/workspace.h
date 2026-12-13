@@ -32,6 +32,12 @@ struct WorkspaceOptions {
 struct Workspace {
     WorkspaceOptions options;
 
+    // QWR_W12_OV2_VRAM_CUT=1 aliases scratch buffers whose live ranges never overlap (see
+    // model/workspace.cpp): Xn/gr_up/mix, E/K/V, gdn_ws, the GGUF MoE prefill/decode scratch and
+    // the MTP drafter scratch share one phase arena; score_ws/attn_ws/logits share one region;
+    // sample_ws == accept_ws. c_record and Xn_bf16 stay dedicated. Pointers stay valid; never
+    // assume two pointers are disjoint under the flag. The default layout is unchanged.
+
     std::int32_t* tokens    = nullptr;  // [max_tokens + 1]
     std::int32_t* positions = nullptr;  // [max_tokens]
     std::uint32_t* seq      = nullptr;  // [4]

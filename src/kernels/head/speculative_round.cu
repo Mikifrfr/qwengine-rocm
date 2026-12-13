@@ -459,6 +459,13 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
 __device__ std::int32_t g_cm1_spec_arrive[kSamplerMaxColumns];
 __device__ std::int32_t g_cm1_spec_done;
 
+// Coherent read of a tile list that a *same-launch* finalizer consumes. The producing CTA fenced its
+// store before bumping the arrival counter, so the value is in L2; reading it through a volatile view
+// keeps the consumer from folding a stale line of its own cache into the target support.
+__device__ __forceinline__ unsigned long long cm1_published_key(const unsigned long long* p) {
+    return *reinterpret_cast<const volatile unsigned long long*>(p);
+}
+
 __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_fused_kernel(
     const float* logits, const std::int32_t* target_tokens, const std::int32_t* drafts,
     const std::int32_t* current_extent, std::int32_t* length, std::int32_t* anchor,
@@ -575,10 +582,12 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_fused_kern
     }
     __syncthreads();
     if (is_final == 0) { return; }
+    __threadfence();  // acquire side of the tile-list handoff
 
     if (greedy) {
         unsigned long long best =
-            (tid < num_tiles) ? workspace.partial_keys[sampling_partial_offset(workspace, col, tid, 0)]
+            (tid < num_tiles) ? cm1_published_key(workspace.partial_keys +
+                                                  sampling_partial_offset(workspace, col, tid, 0))
                               : 0ull;
         best = sampling_block_max_key(best, red);
         if (tid == 0) {
@@ -611,8 +620,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_fused_kern
     unsigned long long top20 = 0ull;
     for (int t = warp; t < num_tiles; t += kSamplerBlock / 32) {
         const unsigned long long cand =
-            (lane < cap) ? workspace.partial_keys[sampling_partial_offset(workspace, col, t, lane)]
-                         : 0ull;
+            (lane < cap)
+                ? cm1_published_key(workspace.partial_keys +
+                                    sampling_partial_offset(workspace, col, t, lane))
+                : 0ull;
         top20 = sampling_warp_merge_top20(top20, cand, lane);
     }
     if (lane < kSamplerCandidateCap) sh[warp][lane] = top20;
@@ -682,6 +693,19 @@ bool cm1_mall_enabled() {
     return on;
 }
 
+// QWR_W12_OV2_SAMPLER_FAST=1: opt the *exact sampled* round into the one-launch verifier as well.
+// The measured win of the one-launch form (a launch removed from every round) is already available
+// for the greedy route, where column 0 never scans and the accept walk is pure target comparison, so
+// the sampled route stays on the deployed two-launch pipeline unless this flag asks for the fused
+// form. Like the route flag, the value is cached once so graph capture sees a stable decision.
+bool cm1_sampler_fast_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_W12_OV2_SAMPLER_FAST");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 }  // namespace
 
 void speculative_prepare_verify_inputs(const std::int32_t* anchor, const std::int32_t* drafts,
@@ -747,8 +771,17 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
     // normalization and the accept walk into one launch (see the fused kernel). The float4 scan
     // needs a 16 B-aligned row base and a row width that is a multiple of four, so anything else
     // keeps the two-launch route.
-    if (cm1_mall_enabled() && (token_domain % 4) == 0 &&
-        (reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u) {
+    //
+    // Route split (exactness first): the one-launch form hands the per-tile lists from the scanning
+    // CTAs to a *same-launch* finalizing CTA, which is only free of ordering dependence when there is
+    // nothing to hand off. That is exactly the greedy round, where no column scans at all and column 0
+    // compares the head's target tokens against the drafts - so greedy keeps the single launch (and
+    // the measured -0.43 ms/rd) unconditionally. An exact sampled round does hand off real tile
+    // lists; it therefore stays on the deployed scan+finalize pair - a kernel boundary between
+    // producer and consumer, hence bit-identical by construction - unless QWR_W12_OV2_SAMPLER_FAST=1
+    // explicitly asks for the fused form.
+    if (cm1_mall_enabled() && (exact == 0 || cm1_sampler_fast_enabled()) &&
+        (token_domain % 4) == 0 && (reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u) {
         speculative_sampling_fused_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
             logits, target_tokens, drafts, current_extent, length, anchor, licensed_tokens,
             licensed_count, accepted, config, token_domain, token_domain, k, num_tiles,

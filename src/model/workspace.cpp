@@ -5,6 +5,7 @@
 #include "kernels/linear/linear.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -13,6 +14,16 @@ namespace {
 
 constexpr std::size_t kAlign = 256;
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
+
+// QWR_W12_OV2_VRAM_CUT=1: one shared scratch arena for activation buffers whose live ranges never
+// overlap (see carve()). Opt-in; the default layout below is byte-for-byte the frozen one.
+bool ov2_vram_cut() {
+    static const bool on = [] {
+        const char* value = std::getenv("QWR_W12_OV2_VRAM_CUT");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    return on;
+}
 
 struct Carver {
     unsigned char* base = nullptr;
@@ -34,6 +45,11 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
         throw std::invalid_argument("workspace logit_rows < kMaxStepTokens (" +
                                     std::to_string(dims::kMaxStepTokens) + ")");
     const std::size_t T = std::size_t(o.max_tokens);
+    const bool cut      = ov2_vram_cut();
+    // EXL3 checkpoints never touch the GGUF-only GR staging (ws.lo/lo_bf16/gr_down) or the packed
+    // QSA buffer (they write query|gate straight into ws.q_stage). Under the VRAM cut those are
+    // simply not carved. GGUF keeps every buffer.
+    const bool gguf = !o.has_exl3;
     Carver c{base};
     Workspace w;
     w.options = o;
@@ -42,22 +58,85 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.seq       = c.take<std::uint32_t>(4);
 
     w.X        = c.take<float>(T * dims::kStreamHidden);
-    w.Xn       = c.take<float>(T * dims::kStreamHidden);
+    if (!cut) w.Xn = c.take<float>(T * dims::kStreamHidden);
     w.Xn_bf16  = c.take<hip_bfloat16>(T * dims::kStreamHidden);
-    w.lo_bf16  = c.take<hip_bfloat16>(T * dims::kGrLowRankPadded);
+    if (!cut || gguf) w.lo_bf16 = c.take<hip_bfloat16>(T * dims::kGrLowRankPadded);
     w.inj      = c.take<float>(T * dims::kStreams);
-    w.lo       = c.take<float>(T * 384);
-    w.mix      = c.take<float>(T * dims::kHidden);
+    if (!cut || gguf) w.lo = c.take<float>(T * 384);
+    if (!cut) w.mix = c.take<float>(T * dims::kHidden);
     w.mix_bf16 = c.take<hip_bfloat16>(T * dims::kHidden);
     w.emb      = c.take<hip_bfloat16>(T * dims::kHidden);
-    w.gr_down  = c.take<float>(T * dims::kGrDownInjectRows);
-    w.gr_up    = c.take<float>(T * dims::kStreamHidden);
-    if (o.has_mtp) {
-        w.emb_n = c.take<hip_bfloat16>(T * dims::kHidden);
-        w.mtp_e = c.take<hip_bfloat16>(T * dims::kHidden);
-        w.hid_n = c.take<hip_bfloat16>(T * dims::kStreamHidden);
-        w.mtp_h = c.take<hip_bfloat16>(T * dims::kStreamHidden);
-        w.X_mtp = c.take<float>(T * dims::kStreamHidden);
+    if (!cut || gguf) w.gr_down = c.take<float>(T * dims::kGrDownInjectRows);
+    if (!cut) w.gr_up = c.take<float>(T * dims::kStreamHidden);
+
+    // Shared cut arena. Lifetimes on the single step stream: Xn/gr_up/mix and the PLE staging are
+    // consumed by the GR/final-mixer/PLE code before the GDN prefill or the GGUF MoE scratch runs;
+    // the MTP drafter scratch runs only after the last model layer and its final mixer. The arena
+    // therefore holds the largest participating phase instead of their sum. Within the MTP decode
+    // phase the merge inputs and X_mtp stay disjoint: mtp_merge_streams reads the former while
+    // writing the latter.
+    unsigned char* pool        = nullptr;
+    std::size_t mtp_small_bytes = 0;
+    if (cut) {
+        const std::size_t gdn_bytes = kernels::gdn_prefill_workspace_bytes(o.max_tokens);
+        const std::size_t ple_bytes =
+            T * (2 * std::size_t(dims::kHidden) + std::size_t(dims::kStreamHidden)) *
+            sizeof(hip_bfloat16);
+        const std::size_t moe_dec = gguf ? kernels::moe_decode_workspace_bytes() : 0;
+        const std::size_t moe_pf =
+            gguf ? kernels::moe_prefill_workspace_bytes(o.max_tokens) : 0;
+        const std::size_t stream_bytes = T * std::size_t(dims::kStreamHidden) * sizeof(float);
+        const std::size_t main_scratch =
+            2 * align_up(stream_bytes) + align_up(T * std::size_t(dims::kHidden) * sizeof(float));
+        mtp_small_bytes =
+            o.has_mtp ? T * (2 * std::size_t(dims::kHidden) + 2 * std::size_t(dims::kStreamHidden)) *
+                            sizeof(hip_bfloat16)
+                      : 0;
+        const std::size_t mtp_total =
+            o.has_mtp ? mtp_small_bytes + T * std::size_t(dims::kStreamHidden) * sizeof(float) : 0;
+        const std::size_t pool_bytes =
+            std::max({gdn_bytes, ple_bytes, moe_dec, moe_pf, mtp_total, main_scratch});
+        pool = static_cast<unsigned char*>(c.bytes(pool_bytes));
+
+        auto at = [&](std::size_t off) -> unsigned char* { return pool ? pool + off : nullptr; };
+
+        // Xn / gr_up / mix are written and consumed inside one GR (or final-mixer) call; the next
+        // layer's GDN prefill may overwrite them, and the MTP drafter runs after the final mixer.
+        w.Xn   = reinterpret_cast<float*>(at(0));
+        w.gr_up = reinterpret_cast<float*>(at(align_up(stream_bytes)));
+        w.mix  = reinterpret_cast<float*>(at(2 * align_up(stream_bytes)));
+
+        w.gdn_ws       = pool;
+        w.gdn_ws_bytes = gdn_bytes;
+        if (gguf) {
+            if (pool) w.moe_decode = kernels::make_moe_decode_workspace(pool);
+            if (pool) w.moe_prefill = kernels::make_moe_prefill_workspace(pool, o.max_tokens);
+        }
+
+        // PLE dequant staging (E, K, V); consumed inside the single PLE layer, so it may share the
+        // arena with the prefill scratch. c_record must survive to the end-of-step verify fold and
+        // stays a dedicated buffer.
+        const std::size_t emb_bytes =
+            T * std::size_t(dims::kHidden) * sizeof(hip_bfloat16);
+        const std::size_t hid_bytes =
+            T * std::size_t(dims::kStreamHidden) * sizeof(hip_bfloat16);
+        w.E = reinterpret_cast<hip_bfloat16*>(at(0));
+        w.K = reinterpret_cast<hip_bfloat16*>(at(align_up(emb_bytes)));
+        w.V = reinterpret_cast<hip_bfloat16*>(at(align_up(emb_bytes) + align_up(hid_bytes)));
+
+        if (o.has_mtp) {
+            // MTP merge inputs stay disjoint from X_mtp: mtp_merge_streams writes X_mtp while it
+            // reads mtp_h/mtp_e.
+            std::size_t off = 0;
+            w.emb_n = reinterpret_cast<hip_bfloat16*>(at(off)); off = align_up(off + emb_bytes);
+            w.mtp_e = reinterpret_cast<hip_bfloat16*>(at(off)); off = align_up(off + emb_bytes);
+            w.hid_n = reinterpret_cast<hip_bfloat16*>(at(off)); off = align_up(off + hid_bytes);
+            w.mtp_h = reinterpret_cast<hip_bfloat16*>(at(off)); off = align_up(off + hid_bytes);
+            // X_mtp's storage overlaps gr_up/mix. The rows=1 final-mixer writes land at the head of
+            // Xn/gr_up/mix and never cover X_mtp row 0, and the full-row prefill mixer runs before
+            // X_mtp is first written.
+            w.X_mtp = reinterpret_cast<float*>(at(off));
+        }
     }
 
     const std::size_t mixer_base = c.off;
@@ -70,7 +149,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.normed   = c.take<hip_bfloat16>(T * dims::kGdnValueDim);
     const std::size_t gdn_end = c.off;
     c.off = mixer_base;
-    w.qkv     = c.take<hip_bfloat16>(T * dims::kQsaQkvRows);
+    if (!cut || gguf) w.qkv = c.take<hip_bfloat16>(T * dims::kQsaQkvRows);
     w.q_stage = c.take<hip_bfloat16>(T * dims::kQsaQProjRows);
     w.q       = c.take<hip_bfloat16>(T * dims::kQsaAttnOut);
     w.k       = c.take<hip_bfloat16>(T * dims::kQsaKvHeads * dims::kQsaHeadDim);
@@ -87,20 +166,39 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.shared_h   = c.take<hip_bfloat16>(T * dims::kSharedInter);
     w.shared_up  = c.take<hip_bfloat16>(T * dims::kSharedInter);
     w.y_shared   = c.take<float>(T * dims::kHidden);
-    {
+    if (!cut) {
         void* p = c.bytes(kernels::moe_decode_workspace_bytes());
         if (base) w.moe_decode = kernels::make_moe_decode_workspace(p);
     }
-    {
+    if (!cut) {
         void* p = c.bytes(kernels::moe_prefill_workspace_bytes(o.max_tokens));
         if (base) w.moe_prefill = kernels::make_moe_prefill_workspace(p, o.max_tokens);
     }
 
-    w.E        = c.take<hip_bfloat16>(T * dims::kHidden);
-    w.K        = c.take<hip_bfloat16>(T * dims::kStreamHidden);
-    w.V        = c.take<hip_bfloat16>(T * dims::kHidden);
+    if (!cut) {
+        w.E = c.take<hip_bfloat16>(T * dims::kHidden);
+        w.K = c.take<hip_bfloat16>(T * dims::kStreamHidden);
+        w.V = c.take<hip_bfloat16>(T * dims::kHidden);
+    }
     w.c_record = c.take<hip_bfloat16>(T * dims::kStreamHidden);
-    w.logits   = c.take<float>(std::size_t(o.logit_rows) * dims::kVocab);
+    if (cut) {
+        // logits, the indexer score matrix and the QSA split/union scratch never hold live data at
+        // the same time inside one step (scores -> attention -> lm_head), so they share one region.
+        const std::size_t logit_bytes =
+            std::size_t(o.logit_rows) * dims::kVocab * sizeof(float);
+        const std::size_t score_bytes =
+            kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
+        const std::size_t attn_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens);
+        unsigned char* region = static_cast<unsigned char*>(
+            c.bytes(std::max({logit_bytes, score_bytes, attn_bytes})));
+        w.logits      = reinterpret_cast<float*>(region);
+        w.score_ws    = region;
+        w.score_ws_bytes = score_bytes;
+        w.attn_ws     = region;
+        w.attn_ws_bytes  = attn_bytes;
+    } else {
+        w.logits = c.take<float>(std::size_t(o.logit_rows) * dims::kVocab);
+    }
 
     if (o.has_exl3) {
         w.exl3_lo        = c.take<float>(T * dims::kGrLowRankPadded);
@@ -161,23 +259,49 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     }
 
     // linear_q workspace: largest prefill staging is T * n * 4 for the widest projection used
-    // with T > 8 (the 12288-row GDN qkvz), plus activation Q8_1; 64 MiB covers every shape.
-    w.linear_ws_bytes = std::max<std::size_t>(64ull << 20,
-                                              std::size_t(o.max_tokens) * 12288 * sizeof(float));
+    // with T > 8 (the 12288-row GDN qkvz), plus activation Q8_1; 64 MiB covers every shape. Under
+    // QWR_W12_OV2_VRAM_CUT the excess cushion is dropped but T*n*4 (the GDN qkvz fp32 staging,
+    // 512*12288*4 = 24 MiB at the 512-token prefill) stays a hard floor, plus the lm_head row
+    // staging (logit_rows * vocab * 4) for small prefill chunks. EXL3's true need is lower (bf16
+    // staging), but the same floor is kept: never shrink below T*n*4.
+    if (cut) {
+        w.linear_ws_bytes = std::max(std::size_t(o.max_tokens) * 12288 * sizeof(float),
+                                     std::size_t(o.logit_rows) * dims::kVocab * sizeof(float));
+    } else {
+        w.linear_ws_bytes = std::max<std::size_t>(64ull << 20,
+                                                  std::size_t(o.max_tokens) * 12288 * sizeof(float));
+    }
     w.linear_ws       = c.bytes(w.linear_ws_bytes);
-    w.gdn_ws_bytes    = kernels::gdn_prefill_workspace_bytes(o.max_tokens);
-    w.gdn_ws          = w.gdn_ws_bytes ? c.bytes(w.gdn_ws_bytes) : nullptr;
+    if (!cut) {
+        w.gdn_ws_bytes = kernels::gdn_prefill_workspace_bytes(o.max_tokens);
+        w.gdn_ws       = w.gdn_ws_bytes ? c.bytes(w.gdn_ws_bytes) : nullptr;
+    }
     w.ple_ws_bytes    = kernels::ple_mix_workspace_bytes(o.max_tokens);
     w.ple_ws          = w.ple_ws_bytes ? c.bytes(w.ple_ws_bytes) : nullptr;
-    w.score_ws_bytes  = kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
-    w.score_ws        = w.score_ws_bytes ? c.bytes(w.score_ws_bytes) : nullptr;
-    w.attn_ws_bytes   = kernels::qsa_attention_workspace_bytes(o.max_tokens);
-    w.attn_ws         = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
-    w.sample_ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
-    w.sample_ws       = w.sample_ws_bytes ? c.bytes(w.sample_ws_bytes) : nullptr;
-    w.accept_ws_bytes =
-        kernels::speculative_accept_workspace_bytes(dims::kVocab, dims::kMaxDrafts);
-    w.accept_ws       = w.accept_ws_bytes ? c.bytes(w.accept_ws_bytes) : nullptr;
+    if (!cut) {
+        w.score_ws_bytes  = kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
+        w.score_ws        = w.score_ws_bytes ? c.bytes(w.score_ws_bytes) : nullptr;
+        w.attn_ws_bytes   = kernels::qsa_attention_workspace_bytes(o.max_tokens);
+        w.attn_ws         = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
+    }
+    if (cut) {
+        // sample() and speculative_accept() are separate launches on the step stream and never
+        // share a live range; one region serves both.
+        const std::size_t sbytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
+        const std::size_t abytes =
+            kernels::speculative_accept_workspace_bytes(dims::kVocab, dims::kMaxDrafts);
+        unsigned char* region = static_cast<unsigned char*>(c.bytes(std::max(sbytes, abytes)));
+        w.sample_ws_bytes = sbytes;
+        w.sample_ws       = region;
+        w.accept_ws_bytes = abytes;
+        w.accept_ws       = region;
+    } else {
+        w.sample_ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
+        w.sample_ws       = w.sample_ws_bytes ? c.bytes(w.sample_ws_bytes) : nullptr;
+        w.accept_ws_bytes =
+            kernels::speculative_accept_workspace_bytes(dims::kVocab, dims::kMaxDrafts);
+        w.accept_ws       = w.accept_ws_bytes ? c.bytes(w.accept_ws_bytes) : nullptr;
+    }
 
     *total = c.off;
     return w;

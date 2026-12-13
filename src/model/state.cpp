@@ -66,6 +66,11 @@ ModelState::ModelState(const StateOptions& options)
     buffer_.fill(0);
     base_ = static_cast<unsigned char*>(buffer_.p);
     gdn_pool_    = kernels::gdn_state_pool_bind(base_ + l.gdn_pool, l.gdn_pool_bytes, 1);
+    // QWR_W12_OV2_VRAM_CUT audit: every large buffer here is live state, not scratch. The GDN
+    // recurrent+conv pool and the verify-record planes are written by the decode/verify kernels and
+    // read by gdn_fold; the PLE conv state is committed by ple_mix; the DFlash ring is already
+    // conditional on has_dflash. None of them can be aliased or dropped, so this file is unchanged
+    // by the VRAM cut (the workspace-side cut lives in model/workspace.cpp).
     gdn_records_ = kernels::gdn_records_bind(base_ + l.gdn_records, l.gdn_rec_bytes);
     gdn_control_ = reinterpret_cast<kernels::GdnStepControl*>(base_ + l.gdn_control);
 

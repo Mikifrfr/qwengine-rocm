@@ -191,18 +191,28 @@ void speculative_prepare_verify_inputs(const std::int32_t* anchor, const std::in
 // bit-identical to the deployed [T][kVocab] logits buffer; callers (and tests) may pass a compact
 // token_domain-wide matrix without every column past the first reading outside it.
 //
-// Opt-in accelerator (default OFF, both flags, value != 0):
+// Opt-in accelerators (default OFF, value != 0), cached once per process so a HIP-graph capture sees
+// a stable decision:
 //   QWR_W12_CM1_POLSKI_MALL=1 / QWR_W12_CITADEL_MTP=1
-// fuses the partial top-20 scan, the per-column merge, the exact target normalization and the accept
-// walk into a single launch with a float4 logit scan. The math is the deployed math (same keys, same
-// spec_normalize_support_matched, same walk); only the launch shape and the load width change, so
-// the emitted marginal and the token stream are unchanged. The default path is untouched.
+// fuses the greedy round's per-column merge, the target normalization and the accept walk into a
+// single launch with a float4 logit scan. A greedy round scans nothing (column 0 compares the head's
+// target tokens against the drafts), so there is no cross-CTA handoff and the emitted stream is
+// identical; the win is one launch removed per round.
+//   QWR_W12_OV2_SAMPLER_FAST=1
+// additionally routes *exact sampled* rounds through that one-launch form. Without it, an exact
+// round keeps the deployed scan + per-column finalize pair, whose producer/consumer ordering comes
+// from a kernel boundary. That is the sampled path's exactness contract: the one-launch form hands
+// per-tile top-20 lists from the scanning CTAs to a same-launch finalizer, which is only safe for the
+// degenerate greedy case (nothing is handed off). Default is therefore the two-launch sampled route.
 //
 // Multilingual two-band draft shortlists: a draft head that scores a compact band of high Polish BPE
 // ids (which sit above a prefix-clipped QWR_DRAFT_VOCAB) can still be verified losslessly, because
 // this verifier always re-ranks the full token_domain == dims::kVocab row. The draft selector must
 // then score in *global* id space: pass the same `id_map` (shortlist column -> global id) used by
-// sample_drafts, so penalties and the (value, id) tie-break are the ones the target uses.
+// sample_drafts, so penalties and the (value, id) tie-break are the ones the target uses. The tiled
+// draft selector deliberately refuses a remap (it falls back to the deployed single-CTA selector),
+// because a q drawn in a different id space than the one the verifier accepts against changes the
+// emitted tokens.
 void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         const std::int32_t* drafts, const std::int32_t* current_extent,
                         std::int32_t k, std::int32_t token_domain, const SamplingConfig* config,
