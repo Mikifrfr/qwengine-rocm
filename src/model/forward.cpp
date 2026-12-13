@@ -814,12 +814,18 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
                              io.positions, T, s, true);
         }
         const std::int32_t chain_rows = (T == 6) ? 4 : 3;
-        k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
-                           st.ring, st.block_keys, ws.q_idx, s);
-        step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
-        if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
+        const bool stage = T == 4 && k::indexer_tree4_enabled();
+        if (stage) {
+            k::indexer_prepare_tree4(ws.idx, io.positions, w.idx_q_norm.data, w.idx_k_norm.data,
+                                     st.ring, st.block_keys, ws.q_idx, s);
+        } else {
+            k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
+                               st.ring, st.block_keys, ws.q_idx, s);
+            step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
+            if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
+        }
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                              ws.score_ws_bytes, ws.selected, ws.counts, s);
+                              ws.score_ws_bytes, ws.selected, ws.counts, s, stage ? st.ring : nullptr);
         k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T,
                          ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows, true);
         mark(8);
@@ -1161,10 +1167,16 @@ void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream
                              io.positions, T, s, true);
         }
         const std::int32_t chain_rows = (T == 6) ? 4 : 3;
-        k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
-                           st.ring, st.block_keys, ws.q_idx, s);
-        step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
-        if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
+        const bool stage = T == 4 && k::indexer_tree4_enabled();
+        if (stage) {
+            k::indexer_prepare_tree4(ws.idx, io.positions, w.idx_q_norm.data, w.idx_k_norm.data,
+                                     st.ring, st.block_keys, ws.q_idx, s);
+        } else {
+            k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
+                               st.ring, st.block_keys, ws.q_idx, s);
+            step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
+            if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
+        }
     } else {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
                            st.block_keys, ws.q_idx, s);

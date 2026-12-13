@@ -51,6 +51,7 @@ __device__ __forceinline__ void idx_norm_rope_row(float (&x)[4], const float* we
 
 // Row `row` of the prepare work list: rows [0, 4T) are query rows (token-major, head-minor), rows
 // [4T, 4T + blocks) are the batch's completed blocks starting at block p0 / 4.
+template<bool Staged = false>
 __device__ __forceinline__ void prepare_row(int row, const hip_bfloat16* __restrict__ idx,
                                             std::int32_t p0, std::int32_t tokens,
                                             const float* __restrict__ q_norm,
@@ -96,7 +97,7 @@ __device__ __forceinline__ void prepare_row(int row, const hip_bfloat16* __restr
     for (int s = 0; s < 4; ++s) x[s] = bf16_to_float(float_to_bf16(sum[s] * 0.25f));
     hip_bfloat16 out[4];
     idx_norm_rope_row(x, k_norm, block * kIdxBlock, lane, out);
-    hip_bfloat16* dst = block_keys + static_cast<std::int64_t>(block) * kIdxDim;
+    hip_bfloat16* dst = block_keys + (Staged ? 0 : static_cast<std::int64_t>(block) * kIdxDim);
 #pragma unroll
     for (int s = 0; s < 4; ++s) dst[lane + 32 * s] = out[s];
 }
@@ -148,6 +149,23 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     }
 }
 
+// The ring is read at most three positions back. Slots +6 and +7 are
+// scratch until commit. Row 3 follows the anchor, independently of A.
+__global__ __launch_bounds__(256) void indexer_prepare_tree_kernel(
+    const hip_bfloat16* idx, const int* positions, const float* q_norm, const float* k_norm,
+    hip_bfloat16* ring, hip_bfloat16* keys, hip_bfloat16* q_idx) {
+    const int p = positions[0], tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    ring_update(idx, p, 3, ring, tid, 256);
+    if (tid < kIdxDim) ring[((p+6)%kIdxRing)*kIdxDim+tid] =
+        idx[3*kIdxLd + kIdxHeads*kIdxDim + tid];
+    __syncthreads();
+    for (int r = warp; r <= 3*kIdxHeads; r += 8)
+        prepare_row(r, idx, p, 3, q_norm, k_norm, ring, keys, q_idx, lane);
+    if (warp <= kIdxHeads)
+        prepare_row<true>(warp, idx + 3*kIdxLd, p+1, 1, q_norm, k_norm, ring,
+                          ring + ((p+7)%kIdxRing)*kIdxDim, q_idx + 3*kIdxHeads*kIdxDim, lane);
+}
+
 __global__ __launch_bounds__(256) void indexer_ring_update_kernel(
     const hip_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
     std::int32_t tokens, hip_bfloat16* __restrict__ ring) {
@@ -195,7 +213,8 @@ __device__ __forceinline__ void score_load_tile(hip_bfloat16* tile,
 __global__ __launch_bounds__(kScoreThreads) void indexer_score_kernel(
     const hip_bfloat16* __restrict__ q_idx, const hip_bfloat16* __restrict__ block_keys,
     const std::int32_t* __restrict__ positions, std::int32_t tokens, std::int32_t max_blocks,
-    std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld) {
+    std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld,
+    const hip_bfloat16* tree_ring) {
     __shared__ ScoreShared sh;
     const int thread = static_cast<int>(threadIdx.x);
     const int token  = static_cast<int>(blockIdx.y);
@@ -224,6 +243,12 @@ __global__ __launch_bounds__(kScoreThreads) void indexer_score_kernel(
         __syncthreads();
         score_load_tile(sh.tile, block_keys, tile * kScoreTileBlocks, nb, thread);
         __syncthreads();
+        if (tree_ring && token == 3 && (positions[3] % kIdxBlock) == kIdxBlock-1 &&
+            tile == (nb-1)/kScoreTileBlocks) {
+            sh.tile[((nb-1)%kScoreTileBlocks)*kScoreKStride + thread] =
+                tree_ring[((positions[0]+7)%kIdxRing)*kIdxDim + thread];
+            __syncthreads();
+        }
 
         const int block = tile * kScoreTileBlocks + thread;
         if (block >= nb) continue;
@@ -668,6 +693,21 @@ constexpr int score_ld(int max_blocks) { return (max_blocks + 3) & ~3; }
 
 }  // namespace
 
+bool indexer_tree4_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWR_ASTRA_TREE_INDEX");
+        return v && std::atoi(v) == 1;
+    }();
+    return enabled;
+}
+
+void indexer_prepare_tree4(const hip_bfloat16* idx, const int* positions,
+                           const float* q_norm, const float* k_norm, hip_bfloat16* ring,
+                           hip_bfloat16* keys, hip_bfloat16* q_idx, hipStream_t stream) {
+    indexer_prepare_tree_kernel<<<1, 256, 0, stream>>>(idx, positions, q_norm, k_norm,
+                                                      ring, keys, q_idx);
+}
+
 void indexer_prepare(const hip_bfloat16* idx, const std::int32_t* positions, std::int32_t tokens,
                      const float* q_norm, const float* k_norm, hip_bfloat16* ring,
                      hip_bfloat16* block_keys, hip_bfloat16* q_idx, hipStream_t stream) {
@@ -693,7 +733,7 @@ std::size_t indexer_score_workspace_bytes(std::int32_t tokens, std::int32_t max_
 void indexer_score_topk(const hip_bfloat16* q_idx, const hip_bfloat16* block_keys,
                         const std::int32_t* positions, std::int32_t tokens, std::int32_t max_blocks,
                         void* workspace, std::size_t workspace_bytes, std::int32_t* selected,
-                        std::int32_t* counts, hipStream_t stream) {
+                        std::int32_t* counts, hipStream_t stream, const hip_bfloat16* tree_ring) {
     if (tokens <= 0) return;
     if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk: negative max_blocks");
     const bool need_scores = max_blocks > kIdxTopBlocks;
@@ -731,7 +771,7 @@ void indexer_score_topk(const hip_bfloat16* q_idx, const hip_bfloat16* block_key
                             static_cast<unsigned>(chunk));
             indexer_score_kernel<<<grid, dim3(kScoreThreads), 0, stream>>>(
                 q_idx + static_cast<std::int64_t>(begin) * kIdxHeads * kIdxDim, block_keys,
-                positions + begin, chunk, max_blocks, tiles_per_cta, scores, ld);
+                positions + begin, chunk, max_blocks, tiles_per_cta, scores, ld, tree_ring);
         }
         indexer_select_kernel<<<dim3(chunk), dim3(kSelectThreads), 0, stream>>>(
             static_cast<const float*>(scores), max_blocks, ld, positions + begin,

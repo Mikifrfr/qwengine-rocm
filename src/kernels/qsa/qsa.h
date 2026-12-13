@@ -192,11 +192,16 @@ void qsa_qk_norm_rope_kv_append_split(const QsaKvCache& cache, const qsa_bf16* q
 // cache.tree_position() (slot d0_b) is copied to position pos0_dev[0] + 1, i.e. the branch-b child
 // takes slot d0_a's place in the committed sequence; *branch_mode_dev == 0 (chain d0_a -> d1_a was
 // accepted) is a no-op. Both inputs are device scalars, so the promotion stays graph-capturable.
-// The indexer block key of the promoted position is re-derived by the next indexer_prepare pass
-// (a block key only publishes once its four raw keys are complete), so nothing here touches the
-// indexer ring or block keys.
+// The sibling may complete a block itself. Promote its raw and pooled key
+// alongside the main KV if indexer_prepare_tree4 staged them.
 void qsa_commit_tree4(QsaKvCache& kv, const std::int32_t* pos0_dev,
-                      const std::int32_t* branch_mode_dev, hipStream_t stream);
+                      const std::int32_t* branch_mode_dev, hipStream_t stream,
+                      qsa_bf16* ring = nullptr, qsa_bf16* block_keys = nullptr);
+
+bool indexer_tree4_enabled();
+void indexer_prepare_tree4(const qsa_bf16* idx, const std::int32_t* positions,
+                           const float* q_norm, const float* k_norm, qsa_bf16* ring,
+                           qsa_bf16* block_keys, qsa_bf16* q_idx, hipStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -244,7 +249,8 @@ inline constexpr std::int32_t kIdxRollbackSafeTokens = kIdxRing - 2;  // 14
 void indexer_score_topk(const qsa_bf16* q_idx, const qsa_bf16* block_keys,
                         const std::int32_t* positions, std::int32_t tokens, std::int32_t max_blocks,
                         void* workspace, std::size_t workspace_bytes, std::int32_t* selected,
-                        std::int32_t* counts, hipStream_t stream);
+                        std::int32_t* counts, hipStream_t stream,
+                        const qsa_bf16* tree_ring = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.

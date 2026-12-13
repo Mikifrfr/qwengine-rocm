@@ -257,7 +257,8 @@ __global__ __launch_bounds__(kWarps * 32) void qsa_kv_append_bf16_kernel(
 // Promotion of the staged tree row: position pos0 + 1 (slot d0_a's place) receives slot d0_b's
 // K and V rows of both KV heads. One thread per 16-byte part of the 2 rows of 2 heads.
 __global__ void qsa_tree4_commit_kernel(QsaKvCache cache, const std::int32_t* __restrict__ pos0,
-                                        const std::int32_t* __restrict__ branch_mode) {
+                                        const std::int32_t* __restrict__ branch_mode,
+                                        hip_bfloat16* ring, hip_bfloat16* keys) {
     const int bm = *branch_mode;
     if (bm != 1 && bm != 2) return;
     const int staged_idx        = bm - 1;
@@ -265,6 +266,15 @@ __global__ void qsa_tree4_commit_kernel(QsaKvCache cache, const std::int32_t* __
     const std::int32_t position = pos0[0] + 1;
     const int unit = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
                      static_cast<int>(threadIdx.x);
+    if (ring && keys && bm == 1 && unit < kIdxDim/8) {
+        int4 raw;
+        __builtin_memcpy(&raw, ring + ((position+5)%kIdxRing)*kIdxDim + unit*8, 16);
+        __builtin_memcpy(ring + (position%kIdxRing)*kIdxDim + unit*8, &raw, 16);
+        if ((position+1)%kIdxBlock == 0) {
+            __builtin_memcpy(&raw, ring + ((position+6)%kIdxRing)*kIdxDim + unit*8, 16);
+            __builtin_memcpy(keys + (position/kIdxBlock)*kIdxDim + unit*8, &raw, 16);
+        }
+    }
     if (unit >= kQsaKvHeads * parts) return;
     const int kv_head = unit / parts;
     const int part    = unit - kv_head * parts;
@@ -363,7 +373,8 @@ void qsa_qk_norm_rope_kv_append_split(const QsaKvCache& cache, const hip_bfloat1
 }
 
 void qsa_commit_tree4(QsaKvCache& kv, const std::int32_t* pos0_dev,
-                      const std::int32_t* branch_mode_dev, hipStream_t stream) {
+                      const std::int32_t* branch_mode_dev, hipStream_t stream,
+                      hip_bfloat16* ring, hip_bfloat16* block_keys) {
     if (kv.k_tree == nullptr || kv.v_tree == nullptr || kv.row_bytes < 16 || pos0_dev == nullptr ||
         branch_mode_dev == nullptr) {
         return;  // not a tree run: nothing staged, nothing to promote
@@ -373,7 +384,7 @@ void qsa_commit_tree4(QsaKvCache& kv, const std::int32_t* pos0_dev,
     const int units        = 2 * kQsaKvHeads * parts;  // 2 planes x 2 KV heads x parts
     const int grid         = (units + kThreads - 1) / kThreads;
     qsa_tree4_commit_kernel<<<dim3(static_cast<unsigned>(grid)), dim3(kThreads), 0, stream>>>(
-        kv, pos0_dev, branch_mode_dev);
+        kv, pos0_dev, branch_mode_dev, ring, block_keys);
 }
 
 }  // namespace qwr::kernels

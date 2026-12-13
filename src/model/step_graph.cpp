@@ -347,8 +347,11 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         tick(5, s);
         if (mtp_tree) {
             step_set_tree4_verify(false);
-            k::qsa_commit_tree4(const_cast<k::QsaKvCache&>(rt_.state().qsa(kMtpCache).kv),
-                                &in_dev_->positions[0], &scratch_->branch_mode, s);
+            const auto& cache = rt_.state().qsa(kMtpCache);
+            const bool stage = T == 4 && k::indexer_tree4_enabled();
+            k::qsa_commit_tree4(const_cast<k::QsaKvCache&>(cache.kv),
+                                &in_dev_->positions[0], &scratch_->branch_mode, s,
+                                stage ? cache.ring : nullptr, stage ? cache.block_keys : nullptr);
         }
         step_select_mtp_qsa(ws.q, ws.q_stage, dims::kQsaQProjRows, ws.q_idx, ws.inj, ws.X_mtp,
                             out_dev_, x_ar_, s, mtp_tree, scratch_, T == 6 ? 4 : 3);
@@ -659,8 +662,10 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
                               &st.gdn_control()->commit, &scratch_->branch_mode, fbs, T);
             for (std::int32_t c = 0; c < kQsaCaches; ++c) {
                 // Commits the staged KV row into p0+1 on branch B (no-op on branch A).
+                const bool stage = tree4_step && k::indexer_tree4_enabled();
                 k::qsa_commit_tree4(const_cast<k::QsaKvCache&>(st.qsa(c).kv), &in_dev_->positions[0],
-                                    &scratch_->branch_mode, fbs);
+                                    &scratch_->branch_mode, fbs, stage ? st.qsa(c).ring : nullptr,
+                                    stage ? st.qsa(c).block_keys : nullptr);
             }
             step_ple_fold_tree4(st.ple_conv_state(), ws.c_record, &st.gdn_control()->commit,
                                 &scratch_->branch_mode, T, fbs);

@@ -298,7 +298,7 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
     const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
     std::int32_t splits, float* __restrict__ part_o, float* __restrict__ part_ml,
     const std::int32_t* __restrict__ slot_of, const unsigned char* __restrict__ stage,
-    void* __restrict__ out, bool tree) {
+    void* __restrict__ out, bool tree, bool exact_tree) {
     using Layout = AttnLayout<Format>;
     constexpr int kRowBytes = Layout::row_bytes;
     __shared__ __align__(16) unsigned char smem[Layout::bytes];
@@ -323,8 +323,10 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
     const bool tree_slot  = tree && token >= branch_base;
     const int staged_idx  = tree_slot ? (token - branch_base) : 0;
     const std::int32_t position = positions[token];
-    KeyList list = make_key_list(tree_slot ? position - 1 : position, counts[token]);
-    if (tree_slot) list.keys += 1;
+    // At a four-token boundary, a sparse selection can include or omit
+    // the just-completed block. Never append an unconditional extra tail.
+    KeyList list = make_key_list(tree_slot && !exact_tree ? position - 1 : position, counts[token]);
+    if (tree_slot && !exact_tree) list.keys += 1;
     const std::int32_t* sel = selected + static_cast<std::int64_t>(token) * kIdxTopBlocks;
     const int covered       = covered_keys(list, position);
     const int chunks        = (list.keys + kChunkKeys - 1) / kChunkKeys;
@@ -369,7 +371,8 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
         if (thread < kChunkKeys) {
             if (thread < valid) {
                 const int index = key_base + thread;
-                if (tree_slot && index == list.keys - 1) {
+                if (tree_slot && (exact_tree ? list.position(sel, index) == position
+                                              : index == list.keys - 1)) {
                     spos[thread]  = kTreeKey;  // its own staged row, appended last
                     sslot[thread] = -1;
                 } else {
@@ -1234,7 +1237,8 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
         const dim3 grid(static_cast<unsigned>(splits), kQsaKvHeads, static_cast<unsigned>(tokens));
         qsa_attention_kernel<Format, true, StoreF32><<<grid, dim3(kAttnThreads), 0, stream>>>(
             cache, q, qkv, gate_ld, positions, selected, counts, splits, part_o, part_ml,
-            use_union ? slot_of : nullptr, use_union ? stage : nullptr, out, tree);
+            use_union ? slot_of : nullptr, use_union ? stage : nullptr, out, tree,
+            tree && tokens == 4 && indexer_tree4_enabled());
         qsa_attention_merge_kernel<StoreF32>
             <<<dim3(static_cast<unsigned>(tokens * kQsaHeads)), dim3(kMergeThreads), 0, stream>>>(
                 part_o, part_ml, splits, qkv, gate_ld, cache.hadamard, out);
@@ -1250,7 +1254,7 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
                             static_cast<unsigned>(tokens));
             qsa_attention_kernel<Format, false, StoreF32><<<grid, dim3(kAttnThreads), 0, stream>>>(
                 cache, q, qkv, gate_ld, positions, selected, counts, 1, nullptr, nullptr, nullptr,
-                nullptr, out, false);
+                nullptr, out, false, false);
         } else {
             const dim3 grid(kQsaKvHeads, static_cast<unsigned>(tokens));
             qsa_attention_prefill_kernel<Format, StoreF32>

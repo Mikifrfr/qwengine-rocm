@@ -1301,6 +1301,102 @@ void test_loop() {
 // =============================================================================================
 // Compare the complete selection (including radix fallback) on a long prompt.
 // The same deterministic inputs and output fingerprint are used for all variants.
+void test_tree_index() {
+    constexpr int blocks = 1024, capacity = 4*blocks, plane = capacity * 288;
+    Rng rng;
+    Stream s;
+    DevBuffer idx(4*640*2), norm(128*4), pos(4*4), branch(4), kv(plane*2), stage(576);
+    DevBuffer raw(4*512*2), q(4*4096*2), gate(4*8192*2);
+    auto randomize = [&](DevBuffer& buf) {
+        std::vector<float> f(buf.bytes/2);
+        rng.fill(f);
+        buf.upload(to_bf16(f).data(), buf.bytes);
+    };
+    randomize(q);
+    randomize(gate);
+    randomize(raw);
+    norm.upload(std::vector<float>(128,1.f).data(), norm.bytes);
+    qsa::QsaKvCache c;
+    c.capacity_tokens = capacity;
+    c.hot_pages = capacity/64;
+    c.row_bytes = 144;
+    c.page_bytes = 18432;
+    c.k_hot = kv.p;
+    c.v_hot = kv.as<char>() + plane;
+    c.k_tree = stage.p;
+    c.v_tree = stage.as<char>() + 288;
+    DevBuffer ring(16*256), keys(blocks*256), queries(4*512*2);
+    DevBuffer sel(4*512*4), cnt(16), out(4*4096*2);
+    DevBuffer ws(std::max(qsa::indexer_score_workspace_bytes(4, blocks),
+                          qsa::qsa_attention_workspace_bytes(16)));
+    auto data = [](DevBuffer& b, int offset, int n) {
+        std::vector<char> v(n);
+        check_hip(hipMemcpy(v.data(), b.as<char>() + offset, n, hipMemcpyDeviceToHost), "read");
+        return v;
+    };
+    const int win = 1;
+    branch.upload(&win, 4);
+    int differing = 0;
+    for (int p = 3056; p < 3072; ++p) {
+        randomize(idx);
+        randomize(keys);
+        randomize(ring);
+        const auto initial = data(ring,0,ring.bytes);
+        const auto orig = data(keys,0,keys.bytes);
+        int positions[4] = {p,p+1,p+2,p+1};
+        pos.upload(positions,16);
+        auto* pp = pos.as<int>();
+        auto* x = idx.as<qsa_bf16>();
+        auto* r = ring.as<qsa_bf16>();
+        auto* k = keys.as<qsa_bf16>();
+        auto* qi = queries.as<qsa_bf16>();
+        auto* w = norm.as<float>();
+        auto* v = raw.as<qsa_bf16>();
+        auto run = [&](bool tree) {
+            qsa::indexer_score_topk(qi,k,pp,4,blocks,ws.p,ws.bytes,sel.as<int>(),cnt.as<int>(),
+                                    s.stream,tree ? r : nullptr);
+            qsa::qsa_attention(c,q.as<qsa_bf16>(),gate.as<qsa_bf16>(),pp,sel.as<int>(),
+                               cnt.as<int>(),4,ws.p,ws.bytes,out.as<qsa_bf16>(),s.stream,8192,tree);
+            s.sync();
+        };
+        check_hip(hipMemset(kv.p,0,kv.bytes), "clear");
+        qsa::qsa_kv_append(c,v,v,512,pp,4,s.stream,true);
+        qsa::indexer_prepare_tree4(x,pp,w,w,r,k,qi,s.stream);
+        run(true);
+        const auto tree_q = data(queries,0,queries.bytes);
+        const auto tree_sel = data(sel,0,sel.bytes);
+        const auto tree_out = data(out,0,out.bytes);
+        differing += std::memcmp(tree_sel.data()+2048,tree_sel.data()+6144,2048) != 0;
+        const auto a_key = data(keys,0,((p+3)/4)*256);
+        qsa::qsa_commit_tree4(c,pp,branch.as<int>(),s.stream,r,k);
+        s.sync();
+        const auto b_key = data(keys,0,((p+2)/4)*256);
+        const auto b_raw = data(ring,((p+1)%16)*256,256);
+        ring.upload(initial.data(),initial.size());
+        keys.upload(orig.data(),orig.size());
+        qsa::indexer_prepare(x,pp,3,w,w,r,k,qi,s.stream);
+        qsa::qsa_kv_append(c,v,v,512,pp,3,s.stream);
+        run(false);
+        require(a_key == data(keys,0,a_key.size()),"A keys");
+        require(!std::memcmp(tree_sel.data(),data(sel,0,6144).data(),6144),"A selected");
+        require(!std::memcmp(tree_out.data(),data(out,0,24576).data(),24576),"A attention");
+        ring.upload(initial.data(),initial.size());
+        keys.upload(orig.data(),orig.size());
+        qsa::indexer_prepare(x,pp,1,w,w,r,k,qi,s.stream);
+        qsa::indexer_prepare(x+3*640,pp+3,1,w,w,r,k,qi+3*512,s.stream);
+        qsa::qsa_kv_append(c,v+3*512,v+3*512,512,pp+3,1,s.stream);
+        run(false);
+        require(tree_q == data(queries,0,queries.bytes),"B rotated query");
+        require(b_key == data(keys,0,b_key.size()),"B pooled keys");
+        require(b_raw == data(ring,((p+1)%16)*256,256),"B raw key");
+        require(!std::memcmp(tree_sel.data()+6144,data(sel,6144,2048).data(),2048),"B selection");
+        require(!std::memcmp(tree_out.data()+24576,data(out,24576,8192).data(),8192),"B attention");
+    }
+    require(differing > 0,"sibling selection differs");
+    std::cout << "  tree4 serial parity across 16 ring offsets, different sibling lists "
+              << differing << "/16\n";
+}
+
 void bench_astra_index() {
     constexpr int tokens = 512, blocks = 65536;
     Rng rng;
@@ -1523,6 +1619,7 @@ int main() {
         test_qk_norm_rope();
         test_indexer_prepare();
         test_indexer();
+        if (qsa::indexer_tree4_enabled()) test_tree_index();
         if (std::getenv("QWR_ASTRA_INDEX_BENCH")) bench_astra_index();
         if (std::getenv("QWR_ASTRA_INDEX")) {
             test_indexer(129);
