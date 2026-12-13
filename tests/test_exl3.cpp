@@ -989,7 +989,7 @@ void test_moe() {
     // dot products). The fused scratch is run twice: the last-arrival counters are
     // atomicInc(slices - 1), so the second pass only starts at zero if the winner wrapped them.
     {
-        std::printf("    [4c] shared-expert T=1 fusion vs dense (bit-exact)\n");
+        std::printf("    [4c] shared-expert T=1 fusion vs dense (exact gate, split-K tolerance)\n");
         std::mt19937 rng(0x5c01);
         CpuMatrix mg, mu, md;
         build_matrix(mg, 2048, 512, 6, rng, 71);
@@ -1032,15 +1032,16 @@ void test_moe() {
         dst1.alloc(exl3_shared_t1_workspace_bytes());
         CHECK(hipMemset(dst1.p, 0, dst1.sz) == hipSuccess);
         const Exl3SharedT1Workspace st1 = make_exl3_shared_t1_workspace(dst1.p);
-        DevBuf dgate_f, dact_f, dys_f;
+        DevBuf dgate_f, dact_f;
         dgate_f.alloc(4);
         dact_f.alloc(512 * 2);
-        dys_f.alloc(2048 * 4);
+        constexpr int down_slices = 8;  // Exl3SharedT1Workspace::part_down
+        std::vector<float> partials(down_slices * md.n);
         auto run_fused = [&] {
-            (void)exl3_shared_t1_pre(dx.as<Bf16>(), dgw.as<float>(), wg, wu, wd,
-                                     reinterpret_cast<std::uint16_t*>(dact_f.p), st1,
-                                     dgate_f.as<float>(), nullptr);
-            exl3_dense_out_had(st1.part_down, 1, wd, linear_store_f32(dys_f.as<float>()), nullptr);
+            const int slices = exl3_shared_t1_pre(
+                dx.as<Bf16>(), dgw.as<float>(), wg, wu, wd,
+                reinterpret_cast<std::uint16_t*>(dact_f.p), st1, dgate_f.as<float>(), nullptr);
+            CHECK(slices == down_slices);
             CHECK(hipDeviceSynchronize() == hipSuccess);
         };
         auto read_out = [&](float& g, std::vector<std::uint16_t>& act, std::vector<float>& y) {
@@ -1048,8 +1049,17 @@ void test_moe() {
             dgate_f.download(&g, sizeof(g));
             act.resize(512);
             dact_f.download(act.data(), act.size() * 2);
-            y.resize(2048);
-            dys_f.download(y.data(), y.size() * 4);
+            // The dense epilogue infers two slices for this shape. The shared
+            // producer instead returns eight to the MoE combine. Independently
+            // reconstruct its output from all eight planes, then H128 and svh.
+            CHECK(hipMemcpy(partials.data(), st1.part_down, partials.size() * sizeof(float),
+                            hipMemcpyDeviceToHost) == hipSuccess);
+            y.assign(md.n, 0.0f);
+            for (int s = 0; s < down_slices; ++s) {
+                for (int j = 0; j < md.n; ++j) y[j] += partials[s * md.n + j];
+            }
+            for (int j = 0; j < md.n; j += 128) had128_ref(y.data() + j);
+            for (int j = 0; j < md.n; ++j) y[j] *= h_to_f32(md.svh[j]);
         };
         float g_fused0 = 0.0f, g_fused1 = 0.0f;
         std::vector<std::uint16_t> act0, act1;
