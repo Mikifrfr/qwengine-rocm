@@ -260,10 +260,10 @@ constexpr int kTreeKey = -2;
 // Staged T = 4 tree row of one (kv head, plane), laid out like one page row:
 // [kv_head][row_bytes] inside cache.k_tree / cache.v_tree.
 __device__ __forceinline__ const unsigned char* tree_row(const QsaKvCache& cache, int kv_head,
-                                                         bool value_plane) {
+                                                         bool value_plane, int staged_idx = 0) {
     const unsigned char* base =
         static_cast<const unsigned char*>(value_plane ? cache.v_tree : cache.k_tree);
-    return base + static_cast<std::ptrdiff_t>(kv_head) * cache.row_bytes;
+    return base + static_cast<std::ptrdiff_t>(staged_idx * kQsaKvHeads + kv_head) * cache.row_bytes;
 }
 
 // Writes one query head's 256 output dims after the merge/normalization: optional inverse Hadamard,
@@ -319,7 +319,9 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
     // T = 4 tree, slot 3 (the branch-b sibling of slot 1, same position): the cache rows at its own
     // position and at +1 belong to the rejected slots, so its key list is the one of position
     // positions[3] - 1 (i.e. 0..p0) with its own staged row appended as the last key.
-    const bool tree_slot = tree && token == 3;
+    const int branch_base = (static_cast<int>(gridDim.z) == 6) ? 4 : 3;
+    const bool tree_slot  = tree && token >= branch_base;
+    const int staged_idx  = tree_slot ? (token - branch_base) : 0;
     const std::int32_t position = positions[token];
     KeyList list = make_key_list(tree_slot ? position - 1 : position, counts[token]);
     if (tree_slot) list.keys += 1;
@@ -398,9 +400,9 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_kernel(
             int4 kpacked   = make_int4(0, 0, 0, 0);
             int4 vpacked   = make_int4(0, 0, 0, 0);
             if (p == kTreeKey) {
-                __builtin_memcpy(&kpacked, tree_row(cache, kv_head, false) + part * 16,
+                __builtin_memcpy(&kpacked, tree_row(cache, kv_head, false, staged_idx) + part * 16,
                                  sizeof(kpacked));
-                __builtin_memcpy(&vpacked, tree_row(cache, kv_head, true) + part * 16,
+                __builtin_memcpy(&vpacked, tree_row(cache, kv_head, true, staged_idx) + part * 16,
                                  sizeof(vpacked));
             } else if (p >= 0) {
                 const int slot = sslot[key];
@@ -1284,9 +1286,9 @@ void attention_impl(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bf
                     void* workspace, std::size_t workspace_bytes, void* out,
                     hipStream_t stream, bool tree4) {
     if (tokens <= 0) return;
-    const bool tree = tree4 && tokens == 4;
+    const bool tree = tree4 && (tokens == 4 || tokens == 6);
     if (tree4 && !tree) {
-        throw std::invalid_argument("qsa_attention: tree4 needs tokens == 4");
+        throw std::invalid_argument("qsa_attention: tree4/tree6 needs tokens == 4 or 6");
     }
     if (tree && (cache.k_tree == nullptr || cache.v_tree == nullptr)) {
         throw std::invalid_argument("qsa_attention: tree4 staging row is not bound");

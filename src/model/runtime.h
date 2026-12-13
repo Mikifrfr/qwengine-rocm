@@ -102,6 +102,8 @@ public:
     [[nodiscard]] const std::uint8_t* ple_staging_device() const noexcept {
         return static_cast<const std::uint8_t*>(ple_buf_.device_ptr());
     }
+    [[nodiscard]] void* ple_dev_ptr() const noexcept { return ple_dev_.p; }
+    [[nodiscard]] std::size_t ple_buf_bytes() const noexcept { return ple_buf_.size(); }
     [[nodiscard]] std::size_t host_pinned_bytes() const noexcept {
         return ple_buf_.size() + (input_staging_ ? input_staging_->size() : 0);
     }

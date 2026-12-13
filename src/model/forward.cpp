@@ -363,9 +363,27 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
                          reinterpret_cast<const Bf16*>(w.inject.data), ws.Xn_bf16, kw_up.suh, T,
                          ws.exl3_lo, ws.exl3_lo_bf16, ws.exl3_inject, ws.inj, xr_up, s);
     mark(3);
-    k::exl3_dense_gemv(xr_up, T, kw_up, part_up, s);
-    mark(4);
-    k::gr_mix_exl3_up(part_up, slices_up, kw_up.svh, ws.Xn, T, ws.gr_up, mix_out, s);
+    static const bool sup11_gr_upmix = [] {
+        const char* v = std::getenv("QWR_SUP11_GR_UPMIX");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    static const bool sup8_gr_upmix = [] {
+        const char* v = std::getenv("QWR_SUP8_GR_UPMIX");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (sup11_gr_upmix && T >= 2 && T <= 6 && slices_up == 1 && kw_up.k == 256 && kw_up.n == 8192 &&
+        kw_up.k_bits >= 5) {
+        k::exl3_gr_up_mix_sup11(xr_up, T, kw_up, ws.Xn, ws.gr_up, mix_out, s);
+        mark(4);
+    } else if (sup8_gr_upmix && slices_up == 1 && kw_up.k == 256 && kw_up.n == 8192 &&
+               kw_up.k_bits >= 5) {
+        k::exl3_gr_up_mix_sup8(xr_up, T, kw_up, ws.Xn, mix_out, s);
+        mark(4);
+    } else {
+        k::exl3_dense_gemv(xr_up, T, kw_up, part_up, s);
+        mark(4);
+        k::gr_mix_exl3_up(part_up, slices_up, kw_up.svh, ws.Xn, T, ws.gr_up, mix_out, s);
+    }
     mark(5);
     if (prof && T > 0) {
         (void)hipStreamSynchronize(s);
@@ -395,7 +413,7 @@ void Forward::ple(const StepIo& io, hipStream_t s) {
     linear(w.value, ws.E, io.T, k::linear_store_bf16(ws.V), s);
     const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data,
                                ctx_.ple_conv_f32};
-    const bool tree4 = io.T == 4 && step_tree4_verify();
+    const bool tree4 = (io.T == 4 || io.T == 6) && step_tree4_verify();
     k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(), ws.c_record, io.T,
                /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s, tree4);
 }
@@ -583,7 +601,7 @@ void Forward::exl3_ple(const StepIo& io, hipStream_t s) {
     mark(3);
     const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data,
                                ctx_.ple_conv_f32};
-    const bool tree4 = io.T == 4 && step_tree4_verify();
+    const bool tree4 = (io.T == 4 || io.T == 6) && step_tree4_verify();
     k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(), ws.c_record, io.T,
                /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s, tree4);
     mark(4);
@@ -623,16 +641,27 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
     }
     auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
     mark(0);
-    {
-        auto ep   = k::linear_store_bf16(ws.qkvz);
-        ep.out_ld = dims::kGdnQkvzRows;
-        exl3_linear(w.qkv, ws.mix_bf16, T, ep, s);
-    }
-    mark(1);
-    {
-        auto ep   = k::linear_store_bf16(ws.qkvz + dims::kGdnConvChannels);
-        ep.out_ld = dims::kGdnQkvzRows;
-        exl3_linear(w.z, ws.mix_bf16, T, ep, s);
+    static const bool sup8_gdn_qkvz = [] {
+        const char* v = std::getenv("QWR_SUP8_GDN_QKVZ");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (sup8_gdn_qkvz && T >= 2 && T <= 8 && w.qkv.k_bits == w.z.k_bits && w.qkv.k_bits >= 5 &&
+        w.qkv.n == dims::kGdnConvChannels) {
+        k::exl3_gdn_qkvz_sup8(ws.mix_bf16, T, exl3_view(w.qkv), exl3_view(w.z), ws.qkvz,
+                              dims::kGdnQkvzRows, ws.linear_ws, ws.linear_ws_bytes, s);
+        mark(1);
+    } else {
+        {
+            auto ep   = k::linear_store_bf16(ws.qkvz);
+            ep.out_ld = dims::kGdnQkvzRows;
+            exl3_linear(w.qkv, ws.mix_bf16, T, ep, s);
+        }
+        mark(1);
+        {
+            auto ep   = k::linear_store_bf16(ws.qkvz + dims::kGdnConvChannels);
+            ep.out_ld = dims::kGdnQkvzRows;
+            exl3_linear(w.z, ws.mix_bf16, T, ep, s);
+        }
     }
     mark(2);
     linear(f32_weight(w.ab, 2 * dims::kGdnValueHeads, dims::kHidden), ws.mix_bf16, T,
@@ -661,9 +690,8 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
             // QWR_W12_MB_ATTN_GDN_T8=1: conv + gating + record in one launch; the state tile is
             // loaded once and stepped across all T columns in registers, and conv_out / g / beta
             // never round-trip through VRAM. Every record plane the fold consumes is unchanged.
-            // QWR_MTP_TREE4: tree4 runs slots 1-2 from slot 0's saved state and slot 3 from slot 0
-            // again, so the same optional parameter also isolates the branch-B column's state.
-            const bool tree4 = io.T == 4 && step_tree4_verify();
+            // QWR_MTP_TREE4/TREE6: runs chain from slot 0 and forks sibling slots back to post-slot-0.
+            const bool tree4 = (io.T == 4 || io.T == 6) && step_tree4_verify();
             k::gdn_verify_fused(ws.qkvz, w.conv.data, ws.ab, w.A_log.data, w.dt_bias.data,
                                 st.gdn_pool(), gi, st.gdn_control(), st.gdn_records(), T, ws.core,
                                 s, tree4);
@@ -677,10 +705,35 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
         break;
     }
     mark(7);
-    k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, w.norm.data,
-                    ws.normed, T, s);
-    mark(8);
-    exl3_linear(w.out, ws.normed, T, k::linear_gr_write(ws.X, ws.inj), s);
+    static const bool sup12_gdn_norm_rot = [] {
+        const char* v = std::getenv("QWR_SUP12_GDN_NORM_ROT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (sup12_gdn_norm_rot && io.pass != Pass::Prefill && T >= 1 && T <= 8) {
+        const auto kw_out         = exl3_view(w.out);
+        const std::size_t xr_b    = k::exl3_dense_xr_bytes(kw_out, T);
+        const std::size_t part_b  = k::exl3_dense_part_bytes(kw_out, T);
+        if (xr_b + part_b <= ws.linear_ws_bytes) {
+            auto* base   = static_cast<std::uint8_t*>(ws.linear_ws);
+            auto* xr_out = reinterpret_cast<std::uint16_t*>(base);
+            auto* part_o = reinterpret_cast<float*>(base + xr_b);
+            k::gdn_out_norm_rot_exl3(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows,
+                                     w.norm.data, kw_out.suh, xr_out, T, s);
+            mark(8);
+            k::exl3_dense_gemv(xr_out, T, kw_out, part_o, s);
+            k::exl3_dense_out_had(part_o, T, kw_out, k::linear_gr_write(ws.X, ws.inj), s);
+        } else {
+            k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows,
+                            w.norm.data, ws.normed, T, s);
+            mark(8);
+            exl3_linear(w.out, ws.normed, T, k::linear_gr_write(ws.X, ws.inj), s);
+        }
+    } else {
+        k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, w.norm.data,
+                        ws.normed, T, s);
+        mark(8);
+        exl3_linear(w.out, ws.normed, T, k::linear_gr_write(ws.X, ws.inj), s);
+    }
     if (prof && io.pass == Pass::Prefill) {
         (void)hipStreamSynchronize(s);
         float t[8];
@@ -723,7 +776,7 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         const char* v = std::getenv("QWR_SUP7_QSA_KVI_FUSE");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    if (qsa_kvi_fuse && T >= 2 && T <= 6 && w.k.k_bits >= 5 && w.k.k_bits == w.v.k_bits &&
+    if (qsa_kvi_fuse && T >= 2 && T <= 8 && w.k.k_bits >= 5 && w.k.k_bits == w.v.k_bits &&
         w.k.k_bits == w.idx_qk.k_bits && w.k.k == dims::kHidden && w.v.k == dims::kHidden &&
         w.idx_qk.k == dims::kHidden) {
         k::exl3_qsa_kvi_sup7(ws.mix_bf16, T, exl3_view(w.k), exl3_view(w.v), exl3_view(w.idx_qk),
@@ -744,10 +797,10 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
     // One pass over the three projection outputs: norm+RoPE the query, norm+RoPE+Q4_0 the keys,
     // Q4_0 the values straight into the paged cache. No packed qkv buffer is materialized; the
     // attention gate is read from ws.q_stage (ld 8192) instead.
-    const bool tree4 = io.T == 4 && step_tree4_verify();
+    const bool tree4 = (io.T == 4 || io.T == 6) && step_tree4_verify();
     if (tree4) {
         // QWR_SUP7_TREE4_FAST=1: pass tree4=true directly to qsa_qk_norm_rope_kv_append_split so
-        // slot 3 stages into k_tree/v_tree on the first pass (eliminating the redundant qsa_kv_append).
+        // staged sibling rows go straight to k_tree/v_tree on the first pass.
         static const bool tree4_fast = [] {
             const char* v = std::getenv("QWR_SUP7_TREE4_FAST");
             return v != nullptr && std::atoi(v) != 0;
@@ -760,9 +813,11 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
             k::qsa_kv_append(st.kv, ws.k, ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim,
                              io.positions, T, s, true);
         }
-        k::indexer_prepare(ws.idx, io.positions, 3, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, s);
-        step_tree4_mirror_idx_row(ws.q_idx, 1, 3, s);
+        const std::int32_t chain_rows = (T == 6) ? 4 : 3;
+        k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
+                           st.ring, st.block_keys, ws.q_idx, s);
+        step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
+        if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
                               ws.score_ws_bytes, ws.selected, ws.counts, s);
         k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T,
@@ -860,7 +915,7 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     const bool shexp_sup6 =
         shexp_sup6_env && shexp_shape_ok && w.shared_gate_w.k_bits >= 5 &&
         w.shared_down_w.k_bits >= 5 &&
-        (io.pass == Pass::Decode || io.pass == Pass::Verify) && T >= 2 && T <= 6;
+        (io.pass == Pass::Decode || io.pass == Pass::Verify) && T >= 2 && T <= 8;
     const bool shexp_bw =
         !shexp_sup6 && shexp_shape_ok &&
         ((shexp_bw_env && io.pass == Pass::Decode && T == 1) ||
@@ -1091,7 +1146,7 @@ void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream
         exl3_linear(w.v, ws.mix_bf16, T, k::linear_store_bf16(ws.attn), s);
         exl3_linear(w.idx_qk, ws.mix_bf16, T, k::linear_store_bf16(ws.idx), s);
     }
-    const bool tree4 = T == 4 && step_tree4_verify();
+    const bool tree4 = (T == 4 || T == 6) && step_tree4_verify();
     static const bool tree4_fast = [] {
         const char* v = std::getenv("QWR_SUP7_TREE4_FAST");
         return v != nullptr && std::atoi(v) != 0;
@@ -1105,9 +1160,11 @@ void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream
             k::qsa_kv_append(st.kv, ws.k, ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim,
                              io.positions, T, s, true);
         }
-        k::indexer_prepare(ws.idx, io.positions, 3, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, s);
-        step_tree4_mirror_idx_row(ws.q_idx, 1, 3, s);
+        const std::int32_t chain_rows = (T == 6) ? 4 : 3;
+        k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
+                           st.ring, st.block_keys, ws.q_idx, s);
+        step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
+        if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
     } else {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
                            st.block_keys, ws.q_idx, s);
@@ -1198,18 +1255,29 @@ void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool c
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
     ev_rec(0);
-    if (capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
-        const std::int32_t slot = ctx_.dflash->tap_slot_for_layer(l);
-        if (slot >= 0) {
-            const std::int32_t row_off = std::max<std::int32_t>(0, io.T - ws.dflash_max_ctx_rows);
-            k::dflash_capture_tap(ws.X, io.T, row_off, slot, ws.dflash_feat, s);
-        }
+    static const bool dflash_turbo = [] {
+        const char* v = std::getenv("QWR_SUP10_DFLASH_TURBO");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const std::int32_t dflash_slot =
+        (capture_dflash && ctx_.dflash && ctx_.dflash->loaded())
+            ? ctx_.dflash->tap_slot_for_layer(l)
+            : -1;
+    if (dflash_slot >= 0 && !dflash_turbo) {
+        const std::int32_t row_off = std::max<std::int32_t>(0, io.T - ws.dflash_max_ctx_rows);
+        k::dflash_capture_tap(ws.X, io.T, row_off, dflash_slot, ws.dflash_feat, s);
     }
     if (l == dims::kPleLayer) exl3_ple(io, s);
     ev_rec(1);
     auto m0 = now();
     if (kProfile) check(hipStreamSynchronize(s), "profile sync");
     if (!skip_gr) exl3_gr_read(L.attn_gr, ws.X, io.T, ws.mix_bf16, s);
+    if (dflash_slot >= 0 && dflash_turbo) {
+        // QWR_SUP10_DFLASH_TURBO=1: tap the real GR-mixed BF16 hidden state (ws.mix_bf16)
+        // instead of the unmixed 4-stream average of ws.X.
+        const std::int32_t row_off = std::max<std::int32_t>(0, io.T - ws.dflash_max_ctx_rows);
+        k::dflash_capture_tap_bf16(ws.mix_bf16, io.T, row_off, dflash_slot, ws.dflash_feat, s);
+    }
     ev_rec(2);
     auto m1 = now();
     if (kProfile) check(hipStreamSynchronize(s), "profile sync");
@@ -1350,8 +1418,24 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
     ModelState& st             = *ctx_.state;
     const k::DFlashWeights& df = *ctx_.dflash;
     const k::DFlashConfig& cfg = df.config();
-    constexpr std::int32_t B   = k::kDflashBlockSize;
-    constexpr std::int32_t S   = k::kDflashDraftSlots;
+    static const bool dflash_turbo = [] {
+        const char* v = std::getenv("QWR_SUP10_DFLASH_TURBO");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    static const std::int32_t df_slots_cfg = [] {
+        const char* v = std::getenv("QWR_DF_SLOTS");
+        if (v == nullptr || v[0] == '\0') return k::kDflashDraftSlots;
+        return std::clamp<std::int32_t>(std::atoi(v), 2, k::kDflashDraftSlots);
+    }();
+    static const std::int32_t df_vocab_cfg = [] {
+        const char* v = std::getenv("QWR_DF_DRAFT_VOCAB");
+        if (v == nullptr || v[0] == '\0') return 0;
+        std::int32_t n = std::clamp<std::int32_t>(std::atoi(v), 128, dims::kVocab);
+        n -= n % 128;
+        return (n > 0 && n < dims::kVocab) ? n : 0;
+    }();
+    const std::int32_t S       = dflash_turbo ? df_slots_cfg : k::kDflashDraftSlots;
+    const std::int32_t B       = S + 1;
     const EmbeddingTable& et   = embedding_table();
     const k::DFMat table{static_cast<const std::uint8_t*>(et.data), map_df_type(et.type),
                          et.rows, et.cols, et.row_bytes, nullptr, nullptr};
@@ -1424,7 +1508,20 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
         return d == nullptr || std::atoi(d) != 0;
     }();
     bool fused_head = false;
-    if (ctx_.exl3 && kFuseHead && S <= 8) {
+    if (dflash_turbo && df_vocab_cfg > 0 && ctx_.exl3 && S <= 8) {
+        auto ep   = k::linear_store_f32(ws.logits);
+        ep.out_ld = df_vocab_cfg;
+        k::exl3_linear_cols(ws.dflash_n, S, exl3_view(ctx_.exl3->lm_head()), df_vocab_cfg, ep,
+                            ws.linear_ws, ws.linear_ws_bytes, s);
+        if (spec_sampled) {
+            k::dflash_topk32(ws.logits, S, df_vocab_cfg, nullptr, ws.dflash_topk_ws, wide_vals,
+                             wide_ids, k::kDflashDraftSupportMax, s);
+        } else {
+            k::dflash_topk16(ws.logits, S, df_vocab_cfg, nullptr, ws.dflash_topk_ws,
+                             ws.dflash_topk_vals, ws.dflash_topk_ids, s);
+        }
+        fused_head = true;
+    } else if (ctx_.exl3 && kFuseHead && S <= 8) {
         const auto& head = ctx_.exl3->lm_head();
         if (head.n == dims::kVocab && (head.n % 128) == 0) {
             const std::int32_t tiles = head.n / 128;

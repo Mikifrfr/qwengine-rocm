@@ -72,13 +72,14 @@ __device__ __forceinline__ void fused_conv_scan(const hip_bfloat16* xs, const fl
     [[maybe_unused]] hip_bfloat16 fork0 = s0;
     [[maybe_unused]] hip_bfloat16 fork1 = s1;
     [[maybe_unused]] hip_bfloat16 fork2 = s2;
+    const std::int32_t branch_base = (tokens == 6) ? 4 : 3;
     for (std::int32_t t = 0; t < tokens; ++t) {
         if constexpr (Tree4) {
-            if (t == 1) {  // the window column 3 has to start from
+            if (t == 1) {  // the window branch slots (slot 3 for T=4, slots 4/5 for T=6) start from
                 fork0 = s0;
                 fork1 = s1;
                 fork2 = s2;
-            } else if (t == 3) {
+            } else if (t >= branch_base) {
                 s0 = fork0;
                 s1 = fork1;
                 s2 = fork2;
@@ -309,7 +310,8 @@ static __global__ void __launch_bounds__(kThreads, 4)
 
         float partial[kDvPerWarp];
         if constexpr (Tree4) {
-            if (token == 3) {  // branch b forks back to the post-column-0 state
+            const std::int32_t branch_base = (valid == 6) ? 4 : 3;
+            if (token >= branch_base) {  // sibling branches fork back to the post-column-0 state
 #pragma unroll
                 for (int r = 0; r < kDvPerWarp; ++r) {
 #pragma unroll
@@ -378,7 +380,7 @@ void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float
             "invalid state pool");
     require(layer >= 0 && layer < gdn_dims::kLayers, kOp, "layer out of range");
     require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
-    require(!tree4 || tokens == 4, kOp, "tree4 needs tokens == 4");
+    require(!tree4 || tokens == 4 || tokens == 6, kOp, "tree4/tree6 needs tokens == 4 or 6");
     require(aligned(control, 16), kOp, "control must be a 16-byte aligned device pointer");
     require(aligned(records.conv, 16) && aligned(records.key, 16) && aligned(records.value, 16) &&
                 aligned(records.gate, 16),
@@ -391,7 +393,7 @@ void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float
         const char* value = std::getenv("QWR_W12_OV2_QSA_GDN");
         return value != nullptr && std::atoi(value) != 0;
     }();
-    const bool tree = tree4 && tokens == 4;
+    const bool tree = tree4 && (tokens == 4 || tokens == 6);
     if (fast) {
         if (tree) {
             gdn::gdn_verify_fused_kernel<true, true><<<grid, block, 0, stream>>>(

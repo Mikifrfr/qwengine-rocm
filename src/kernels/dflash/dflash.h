@@ -17,6 +17,17 @@
 //
 // Every launcher is HIP-graph capturable (no allocations, no host synchronizations). No CUDA
 // symbol is referenced. All shared-memory budgets are asserted below 64 KiB.
+//
+// CITADEL I / Order II FUTURA (w12-cd1): QWR_W12_CITADEL_DFLASH=1 (alias
+// QWR_W12_CD1_DFLASH_FAST=1) opts into the drafter kernel fast path implemented in dflash.cu:
+//   - dp4a draft GEMV computes two output rows per warp (halves the block count, so the per-block
+//     activation re-quantisation is amortised over twice the weight stream; n < 1024 keeps 1/warp),
+//   - the selector walk gathers its whole candidate list with one shared sync per slot instead of
+//     two per candidate (identical reduction order, so identical drafts),
+//   - the fused-head tile merge prunes any tile whose maximum cannot beat the running 16th/32nd,
+//   - the split-K attention uses one 8-byte LDS load per head-dim quad and interleaved reductions.
+// All four are result-identical to the legacy arithmetic; the flag only changes launch shapes and
+// instruction scheduling. Unset/0 leaves every legacy launch and reduction order untouched.
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -92,6 +103,49 @@ static_assert(kDraftSupport >= kDflashDraftSupportMax,
 // calibrated top-20 q above, and draws the draft from it. Unset/0 => legacy top-16 selection
 // (default; byte-identical tokens). Host-only; read per call so a test can toggle it.
 [[nodiscard]] bool dflash_spec_sampled_enabled();
+
+// ---------------------------------------------------------------------------------------------
+// CITADEL I / Order II FUTURA (w12-ov1_df_accept): alpha-exact draft proposal.
+//
+// QWR_W12_OV1_DF_ACCEPT=1 (alias QWR_W12_OV1_DFACCEPT=1) opts into an acceptance-optimal proposal
+// distribution on the sampled DFlash2 path. The verifier is untouched: the target keeps its exact
+// request-temperature semantic top-20 and every acceptance test stays min(1, p(d)/q(d)), so the
+// emitted marginal is still bit-exactly the deployed sampler's.
+//
+// The proposal q is what changes. Exact acceptance is alpha(p, q) = sum_c min(p(c), q(c)); the
+// legacy path built q from the selector scores and then applied `min_p` followed by `top_p` (the
+// knobs that describe what the PLAIN sampler does to p) to it. Re-applying them to q deletes
+// proposal mass that p still owns, and every deleted candidate contributes min(p_c, 0) = 0, so it
+// can only lower alpha. Under this flag q keeps the full min(nsel, 20) support with its exact
+// selector mass and the following knobs shape it (all host-only, read once per process):
+//
+//   QWR_DF_DRAFT_TEMP        float, default 0.80 -- temperature factor on the selector scores,
+//                            RELATIVE to the request temperature (0.80 absolute at T=1.0 chat).
+//                            1.0 = pure mass recovery of the legacy q, < 1 sharpens, > 1 flattens.
+//   QWR_DF_DRAFT_TEMP_DECAY  float, default 0.0 -- slot i uses TEMP * (1 + DECAY * i). Deep slots
+//                            are conditioned on the walk's own possibly-wrong prefix, so a positive
+//                            decay flattens exactly those instead of sharpening them.
+//   QWR_DF_DRAFT_MASS        float, default 1.0 -- covered-mass floor of the exported q. 1.0 keeps
+//                            every candidate (no truncation); swept only with 0.2..0.999.
+//
+// The flag also drops any candidate whose proposal probability underflowed to exactly 0.0f: the
+// verifier's contract requires strictly positive, descending, normalised probs (head.h), so such an
+// entry would discard the whole slot -- and the chain-score spread is widest at the deep slots.
+// Finally it unlocks the result-identical citadel draft kernels (two-row dp4a GEMV, one-sync
+// selector walk, threshold-pruned tile merge) so a single flag carries the whole draft package.
+// Unset/0 leaves every launch shape, reduction order and token bit-identical to master.
+//
+// QWR_DF_NONCAUSAL=1 (default 0, independent of the flag above): forces the draft block's in-block
+// attention mask to bidirectional instead of the GGUF's "dflash.attention.causal" bit. It is the
+// direct A/B for the deep-slot cliff -- row b sees b-1 earlier block rows under the causal mask and
+// all B-1 under the bidirectional one -- and it changes no other launch.
+struct DfAcceptCfg {
+    bool  on         = false;   // QWR_W12_OV1_DF_ACCEPT
+    float temp       = 1.0f;    // QWR_DF_DRAFT_TEMP (relative), default 0.80 when enabled
+    float temp_decay = 0.0f;    // QWR_DF_DRAFT_TEMP_DECAY: temp_i = temp * (1 + decay * i)
+    float mass       = 1.0f;    // QWR_DF_DRAFT_MASS: covered-mass floor of the exported q
+};
+[[nodiscard]] bool dflash_accept_enabled();
 
 // ---------------------------------------------------------------------------------------------
 // Weight storage. `DFMat` mirrors one GGUF tensor: `n` output rows, `k` reduction values,
@@ -246,6 +300,10 @@ void dflash_ple_dequant(const std::uint8_t* rows, std::int32_t T, hip_bfloat16* 
 // Original DFlash2 launchers.
 void dflash_capture_tap(const float* X_streams, std::int32_t T, std::int32_t row_offset,
                         std::int32_t slot, hip_bfloat16* feat_out, hipStream_t stream);
+// QWR_W12_ASC_DFLASH_INF: identical tap layout/slot, but the source is the post-GR mix row
+// (ws.mix_bf16) instead of the 0.25 four-stream mean. Pure copy.
+void dflash_capture_tap_bf16(const hip_bfloat16* mix, std::int32_t T, std::int32_t row_offset,
+                             std::int32_t slot, hip_bfloat16* feat_out, hipStream_t stream);
 void dflash_rmsnorm_bf16(const hip_bfloat16* x, const hip_bfloat16* w, std::int32_t T, float eps,
                          hip_bfloat16* out, hipStream_t stream);
 void dflash_context_kv_write(const hip_bfloat16* kv_raw, const hip_bfloat16* k_norm_w,

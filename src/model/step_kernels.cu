@@ -117,12 +117,14 @@ __global__ void mtp_transition_kernel(const StepInDev* in, const StepOutDev* out
     // Branch B (QWR_MTP_TREE4) commits record rows [0, 3] with accepted == 1 (anchor@p0 -> d0_b@p0+1
     // -> bonus@p0+2). The next-token alignment for row 0 is d0_b (in->tokens[3]), for row 3 is
     // out->anchor, and the bridge/AR positions advance by accepted == 1 (NOT row index 3!).
-    const bool branch_b = (tree4 != 0 && scratch->branch_mode != 0);
-    const int32_t A     = out->accepted;
-    const int j         = int(threadIdx.x);
+    const std::int32_t bm = (tree4 != 0) ? scratch->branch_mode : 0;
+    const int32_t bbase   = (T == 6) ? 4 : 3;
+    const int32_t bslot   = bbase + (bm - 1);
+    const int32_t A       = out->accepted;
+    const int j           = int(threadIdx.x);
     if (j < T) {
-        if (branch_b) {
-            scratch->alignment_ids[j] = (j == 0) ? in->tokens[3] : out->anchor;
+        if (bm != 0) {
+            scratch->alignment_ids[j] = (j == 0) ? in->tokens[bslot] : out->anchor;
         } else {
             scratch->alignment_ids[j] = j < A ? in->tokens[j + 1] : out->anchor;
         }
@@ -152,7 +154,7 @@ __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, fl
 __global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
                                       hip_bfloat16* q_idx, float* inj, const float* x_mtp,
                                       const StepOutDev* out, float* x_ar, int32_t tree4,
-                                      const StepScratch* scratch) {
+                                      const StepScratch* scratch, int32_t tree_base) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     constexpr int kXVecs    = dims::kStreamHidden / 4;
@@ -161,9 +163,10 @@ __global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* gate, int32
     const int gate_row_v    = gate_ld / 8;
     constexpr int kIdxVecs  = (dims::kIndexerHeads * dims::kIndexerHeadDim) / 8;
     const std::int32_t out_accepted = kernels::pdl_coherent(out)->accepted;
-    // Branch B commits rows [0, 3]: the staged row that must reach row 0 is slot 3.
-    const int32_t A =
-        (tree4 != 0 && kernels::pdl_coherent(scratch)->branch_mode != 0) ? 3 : out_accepted;
+    const std::int32_t bm =
+        (tree4 != 0 && scratch != nullptr) ? kernels::pdl_coherent(scratch)->branch_mode : 0;
+    // Branch B/C commits rows [0, tree_base + bm - 1]: stage that row into row 0.
+    const int32_t A = (bm != 0) ? (tree_base + bm - 1) : out_accepted;
     const int tid   = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
     if (tid < kXVecs) {
         reinterpret_cast<float4*>(x_ar)[tid] =
@@ -249,6 +252,64 @@ __global__ void tree4_sibling_sample_kernel(const kernels::DraftDistribution* q0
     *out_id = pick;
 }
 
+__global__ void tree6_siblings_sample_kernel(const kernels::DraftDistribution* q0,
+                                             const std::int32_t* exclude_a,
+                                             const std::int32_t* position,
+                                             const kernels::SamplingConfig* config,
+                                             std::int32_t* out_b, std::int32_t* out_c) {
+    if (threadIdx.x != 0) return;
+    const kernels::DraftDistribution& d = *q0;
+    const int n  = d.n < kernels::kDraftSupport ? d.n : kernels::kDraftSupport;
+    const int ea = *exclude_a;
+    int pick_b   = n > 0 ? d.ids[0] : ea;
+    float mass_b = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        if (d.ids[j] != ea) mass_b += d.probs[j];
+    }
+    if (n > 1 && mass_b > 0.0f) {
+        const float ub   = kernels::spec_uniform(config->seed, *position,
+                                                 kernels::kSamplePurposeSpeculativeBonus);
+        const float goal = ub * mass_b;
+        float acc        = 0.0f;
+        int chosen       = -1;
+        int last         = -1;
+        for (int j = 0; j < n; ++j) {
+            if (d.ids[j] == ea) continue;
+            last = d.ids[j];
+            acc += d.probs[j];
+            chosen = d.ids[j];
+            if (goal < acc) break;
+        }
+        if (chosen >= 0) pick_b = chosen;
+        else if (last >= 0) pick_b = last;
+    }
+    *out_b = pick_b;
+
+    int pick_c   = pick_b;
+    float mass_c = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        if (d.ids[j] != ea && d.ids[j] != pick_b) mass_c += d.probs[j];
+    }
+    if (n > 2 && mass_c > 0.0f) {
+        const float uc   = kernels::spec_uniform(config->seed ^ 0x9E3779B97F4A7C15ull, *position,
+                                                 kernels::kSamplePurposeSpeculativeBonus);
+        const float goal = uc * mass_c;
+        float acc        = 0.0f;
+        int chosen       = -1;
+        int last         = -1;
+        for (int j = 0; j < n; ++j) {
+            if (d.ids[j] == ea || d.ids[j] == pick_b) continue;
+            last = d.ids[j];
+            acc += d.probs[j];
+            chosen = d.ids[j];
+            if (goal < acc) break;
+        }
+        if (chosen >= 0) pick_c = chosen;
+        else if (last >= 0) pick_c = last;
+    }
+    *out_c = pick_c;
+}
+
 // PLE conv fold for a tree round. The deployed fold commits c_record rows [0, n) (a prefix); branch B
 // commits rows [0, 3] instead, so the last kPleConvState rows of (state || committed rows) have to be
 // selected by an explicit row map. One workgroup-chunk per (i, 8-channel) unit, exactly the deployed
@@ -262,8 +323,10 @@ __global__ void ple_fold_tree4_kernel(hip_bfloat16* conv_state, const hip_bfloat
     int n = *n_commit;
     n     = n < 0 ? 0 : (n > max_commit ? max_commit : n);
     if (n == 0) return;
-    const bool branch_b = *branch_mode != 0;
-    const int ch0       = chunk * 8;
+    const int bm          = *branch_mode;
+    const int branch_base = (max_commit == 6) ? 4 : 3;
+    const int bslot       = branch_base + (bm - 1);
+    const int ch0         = chunk * 8;
 #pragma unroll
     for (int i = 0; i < dims::kPleConvState; ++i) {
         const int j = n + i;
@@ -271,9 +334,9 @@ __global__ void ple_fold_tree4_kernel(hip_bfloat16* conv_state, const hip_bfloat
         if (j < dims::kPleConvState) {
             val = *reinterpret_cast<const uint4*>(conv_state + j * dims::kStreamHidden + ch0);
         } else {
-            // Offset within the committed path: branch B is [slot 0, slot 3].
+            // Offset within the committed path: branch B/C is [slot 0, bslot].
             int off = j - dims::kPleConvState;
-            int row = (branch_b && off > 0) ? 3 : off;
+            int row = (bm != 0 && off > 0) ? bslot : off;
             if (row >= max_commit) row = max_commit - 1;
             if (row < 0) row = 0;
             val = *reinterpret_cast<const uint4*>(c_record +
@@ -1300,7 +1363,7 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hip
 void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
                          hip_bfloat16* q_idx, float* inj, const float* x_mtp,
                          const StepOutDev* out, float* x_ar, hipStream_t s, bool tree4,
-                         const StepScratch* scratch) {
+                         const StepScratch* scratch, std::int32_t tree_base) {
     // The gate is the q-projection output: ws.q_stage (row stride 8192) on the EXL3 path, or the
     // first 8192 columns of the packed ws.qkv (row stride 9216) on the GGUF path. Only those two
     // staging layouts exist, so reject a mismatched stride instead of reading the wrong row.
@@ -1309,7 +1372,7 @@ void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
             "step_select_mtp_qsa: gate row stride must be q_stage 8192 or packed qkv 9216");
     }
     select_mtp_qsa_kernel<<<15, 256, 0, s>>>(q, gate, gate_ld, q_idx, inj, x_mtp, out, x_ar,
-                                             tree4 ? 1 : 0, scratch);
+                                             tree4 ? 1 : 0, scratch, tree_base);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
@@ -1339,6 +1402,14 @@ void step_tree4_sibling_sample(const kernels::DraftDistribution* q0,
                                const kernels::SamplingConfig* config, std::int32_t* out_id,
                                hipStream_t s) {
     tree4_sibling_sample_kernel<<<1, 32, 0, s>>>(q0, exclude_id, position, config, out_id);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void step_tree6_siblings_sample(const kernels::DraftDistribution* q0,
+                                const std::int32_t* exclude_a, const std::int32_t* position,
+                                const kernels::SamplingConfig* config, std::int32_t* out_b,
+                                std::int32_t* out_c, hipStream_t s) {
+    tree6_siblings_sample_kernel<<<1, 32, 0, s>>>(q0, exclude_a, position, config, out_b, out_c);
     QWR_HIP_CHECK(hipGetLastError());
 }
 

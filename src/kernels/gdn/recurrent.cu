@@ -104,9 +104,11 @@ __device__ __forceinline__ void fold_tree_tile(const StagedParams& p, std::int32
                                            static_cast<std::int64_t>(value_head) * kStateDim;
     const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
 
+    const std::int32_t branch_base = (p.width == 6) ? 4 : 3;
+    const std::int32_t bslot       = branch_base + (branch - 1);
 #pragma unroll 1
     for (std::int32_t step = 0; step < columns; ++step) {
-        const std::int32_t token = branch == 0 ? step : (step == 0 ? 0 : 3);
+        const std::int32_t token = branch == 0 ? step : (step == 0 ? 0 : bslot);
         const RawQkLane key_lane = load_raw_qk_lane(
             key_base + static_cast<std::int64_t>(token) * gdn_dims::kKeyDim, dqk_base);
         const float key_factor = head_l2_scale(lane_sumsq(key_lane.value), lane);
@@ -154,7 +156,7 @@ __device__ __forceinline__ void fold_tree_tile(const StagedParams& p, std::int32
         p.conv_record + record_column(layer, 0) * kConvChannels + channel;
     destination[0]                 = source[2 * kConvChannels];
     destination[kConvChannels]     = record[0];
-    destination[2 * kConvChannels] = record[3 * static_cast<std::int64_t>(kConvChannels)];
+    destination[2 * kConvChannels] = record[static_cast<std::int64_t>(bslot) * kConvChannels];
 }
 
 static __global__ void __launch_bounds__(gdn::kThreads, 4)
@@ -279,7 +281,7 @@ void gdn_fold_tree4(const GdnStatePool& pool, std::int32_t source_slot,
 }
 
 void gdn_fold_tree4(float* state, const GdnRecords& records, const std::int32_t* commit_count_dev,
-                    const std::int32_t* branch_mode_dev, hipStream_t stream) {
+                    const std::int32_t* branch_mode_dev, hipStream_t stream, std::int32_t width) {
     // The conv-history pool directly follows the recurrent image of the single-slot pool layout
     // (gdn_state_pool_bind: recurrent region first, then conv, both 256-byte aligned), so one
     // pointer is enough for the whole in-place fold of the engine's only slot.
@@ -290,7 +292,7 @@ void gdn_fold_tree4(float* state, const GdnRecords& records, const std::int32_t*
     hip_bfloat16* const conv = reinterpret_cast<hip_bfloat16*>(
         state + static_cast<std::size_t>(gdn_dims::kLayers) * gdn_dims::kRecurrentLayerElems);
     const GdnStatePool pool{state, conv, 1};
-    gdn_fold_tree4(pool, 0, 0, records, commit_count_dev, branch_mode_dev, 4, stream, 0);
+    gdn_fold_tree4(pool, 0, 0, records, commit_count_dev, branch_mode_dev, width, stream, 0);
 }
 
 }  // namespace qwr::kernels

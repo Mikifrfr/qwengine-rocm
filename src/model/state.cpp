@@ -36,7 +36,8 @@ Layout layout(const StateOptions& o, KvFormat format) {
     // caches (6.2 KiB with the MTP layer).
     {
         const std::size_t caches = std::size_t(kQsaCaches) + (o.has_mtp ? 1u : 0u);
-        l.qsa_tree_stride        = align_up(kernels::qsa_kv_bytes_per_token(format));
+        // 2 staged rows per QSA layer (row 0 = d0_b for TREE4/TREE6, row 1 = d0_c for TREE6): ~12 KiB total.
+        l.qsa_tree_stride        = align_up(2u * kernels::qsa_kv_bytes_per_token(format));
         l.qsa_tree_bytes         = caches * l.qsa_tree_stride;
         l.qsa_tree               = off;
         off                      = align_up(off + l.qsa_tree_bytes);
@@ -98,7 +99,7 @@ ModelState::ModelState(const StateOptions& options)
         // non-tree run: the rows are written before they are read inside a tree verify step.
         unsigned char* const staged = tree_rows + std::size_t(i) * l.qsa_tree_stride;
         q.kv.k_tree                 = staged;
-        q.kv.v_tree                 = staged + 2u * std::size_t(q.kv.row_bytes);
+        q.kv.v_tree                 = staged + 4u * std::size_t(q.kv.row_bytes);
     }
     ple_state_ = reinterpret_cast<hip_bfloat16*>(base_ + l.ple);
     if (options_.has_dflash) {

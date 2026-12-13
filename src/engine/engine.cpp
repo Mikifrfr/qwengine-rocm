@@ -329,7 +329,7 @@ void Engine::Impl::start_runtime() {
     if (mtp) sampled_spec_.enabled = true;
     runner_->warmup_graphs();
     const int source_cap = mtp ? runner_->mtp_k()
-                               : dflash ? engine::SpeculationController::kMaxDflashDrafts
+                               : dflash ? runner_->dflash_slots()
                                         : engine::SpeculationController::kMaxMtpDrafts;
     const int max_mtp = options.speculative.max_mtp_drafts == 0
                             ? source_cap
@@ -698,9 +698,11 @@ void Engine::Impl::process(RequestState& rq) {
                         const char* v = std::getenv("QWR_W12_MEGAMTP");
                         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
                     }();
+                    const int megamtp_cap =
+                        dflash_active_ ? int(runner_->dflash_slots()) : int(runner_->mtp_k());
                     const int megamtp_k =
                         (megamtp && mtp_available > 0)
-                            ? std::min({mtp_available, kmax, int(runner_->mtp_k())})
+                            ? std::min({mtp_available, kmax, megamtp_cap})
                             : 0;
                     const int telemetry_k =
                         megamtp_k > 0 ? -1

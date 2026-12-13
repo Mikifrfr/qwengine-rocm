@@ -228,13 +228,14 @@ static __global__ void __launch_bounds__(kConvThreads)
                     v);
 
     float taps[kConvTaps][8];
+    const int branch_base = (T == 6) ? 4 : 3;
 #pragma unroll
     for (int j = 0; j < kConvTaps; ++j) {
-        // QWR_MTP_TREE4: slot 3 (d0_b) sits at position p0+1 (logical t = 1) with its own current
-        // tap c_record[3] at j == kConvTaps - 1; its dilated history taps read conv_state[1, 4, 7].
+        // QWR_MTP_TREE4/TREE6: root sibling slots (slot 3 in T=4; slots 4,5 in T=6) sit at p0+1
+        // (logical t = 1) with their own current tap c_record[t] at j == kConvTaps - 1.
         const int p = (j == kConvTaps - 1)
                           ? t
-                          : ((tree4 && t == 3 ? 1 : t) - kConvState + j * kConvDilation);
+                          : ((tree4 && t >= branch_base ? 1 : t) - kConvState + j * kConvDilation);
         const hip_bfloat16* src  = p >= 0
                                        ? c_record + static_cast<std::int64_t>(p) * kStreamHidden
                                        : conv_state + (kConvState + p) * kStreamHidden;

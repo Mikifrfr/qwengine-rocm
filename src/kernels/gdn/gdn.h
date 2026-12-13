@@ -207,7 +207,8 @@ void gdn_swap_slots(GdnStepControl* control, hipStream_t stream);
 // capturable and one graph replays for either branch. Nothing else changes: with tree4 unused the
 // master gdn_fold path is untouched.
 void gdn_fold_tree4(float* state, const GdnRecords& rec, const std::int32_t* commit_count_dev,
-                    const std::int32_t* branch_mode_dev, hipStream_t stream);
+                    const std::int32_t* branch_mode_dev, hipStream_t stream,
+                    std::int32_t width = 4);
 
 // Slot-explicit form of the same fold (multi-slot pools / ping-pong slots), same arithmetic.
 // `width` is the record width of the round (4 for the tree).
@@ -231,5 +232,11 @@ void gdn_prefill(const hip_bfloat16* conv_out, const float* g, const float* beta
 // ---------------------------------------------------------------------------------------------
 void gdn_out_norm(const hip_bfloat16* core, const hip_bfloat16* z, std::int32_t z_ld,
                   const float* w, hip_bfloat16* out, std::int32_t tokens, hipStream_t stream);
+
+// QWR_SUP12_GDN_NORM_ROT=1 (default OFF): fuses gdn_out_norm + EXL3 rot_rows(w.out.suh) into one
+// launch across all 30 GDN layers (-30 launches/rd, zero ws.normed global round-trip).
+void gdn_out_norm_rot_exl3(const hip_bfloat16* core, const hip_bfloat16* z, std::int32_t z_ld,
+                           const float* w, const void* out_suh, std::uint16_t* xr_out,
+                           std::int32_t tokens, hipStream_t stream);
 
 }  // namespace qwr::kernels

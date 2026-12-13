@@ -359,6 +359,7 @@ private:
     EmbeddingTable embedding_;
     DeviceBuffer arena_;       // dense group, allocated first
     DeviceBuffer cold_arena_;  // sparse experts + embedding, allocated last
+    MappedHostBuffer host_embed_;  // QWR_ASTRA_RESIDENT=3: host-mapped embed_tokens (-970 MB VRAM)
     Exl3LoadStats stats_;
 };
 

@@ -802,7 +802,7 @@ static __global__ void __launch_bounds__(256)
             // gr_split_exl3: silu(y / 4), exact same expression.
             const float vv = y * 0.25f;
             const float s  = vv / (1.0f + __expf(-vv));
-            lo[static_cast<std::int64_t>(t) * kLowRank + idx] = s;
+            if (lo != nullptr) lo[static_cast<std::int64_t>(t) * kLowRank + idx] = s;
             bf[i] = hip_bfloat16(s);
             if (lo_bf16 != nullptr) {
                 lo_bf16[static_cast<std::int64_t>(t) * kLowRank + idx] = bf[i];
@@ -832,7 +832,7 @@ static __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
         if (lane == 0) {
-            inj_raw[static_cast<std::int64_t>(t) * kStreams + s] = acc;
+            if (inj_raw != nullptr) inj_raw[static_cast<std::int64_t>(t) * kStreams + s] = acc;
             const float vv = acc * 0.25f;
             inj[static_cast<std::int64_t>(t) * kStreams + s] = 2.0f / (1.0f + __expf(-vv));
         }
@@ -888,8 +888,8 @@ static __global__ void __launch_bounds__(128)
     for (int i = 0; i < 4; ++i) {
         const int c   = lane * 4 + i;
         const float y = v[i] * __half2float(sv[c]);
-        gr_up[static_cast<std::int64_t>(t) * kWidth + col + c] = y;
-        sy[warp][c]                                            = y;
+        if (gr_up != nullptr) gr_up[static_cast<std::int64_t>(t) * kWidth + col + c] = y;
+        sy[warp][c] = y;
     }
     __syncthreads();
 
@@ -1106,12 +1106,19 @@ void gr_split_exl3_rot(const float* part, std::int32_t slices, const __half* svh
                 up_suh != nullptr && lo != nullptr && inj_raw != nullptr && inj != nullptr &&
                 xr_up != nullptr,
             kOp, "null pointer");
+    static const bool gr_nowrite = [] {
+        const char* v = std::getenv("QWR_SUP12_GR_NOWRITE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    float* lo_w      = gr_nowrite ? nullptr : lo;
+    hip_bfloat16* lb = gr_nowrite ? nullptr : lo_bf16;
+    float* ir_w      = gr_nowrite ? nullptr : inj_raw;
     if (ov2_gr_rows(tokens)) {
         gr_split_exl3_rot_kernel<true><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-            part, slices, svh, inject, Xn_bf16, up_suh, lo, lo_bf16, inj_raw, inj, xr_up);
+            part, slices, svh, inject, Xn_bf16, up_suh, lo_w, lb, ir_w, inj, xr_up);
     } else {
         gr_split_exl3_rot_kernel<false><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-            part, slices, svh, inject, Xn_bf16, up_suh, lo, lo_bf16, inj_raw, inj, xr_up);
+            part, slices, svh, inject, Xn_bf16, up_suh, lo_w, lb, ir_w, inj, xr_up);
     }
     QWR_HIP_CHECK(hipGetLastError());
 }
@@ -1123,11 +1130,16 @@ void gr_mix_exl3_up(const float* part, std::int32_t slices, const __half* svh, c
     require(slices >= 1, kOp, "slices must be positive");
     require(part != nullptr && svh != nullptr && Xn != nullptr && gr_up != nullptr && mix != nullptr,
             kOp, "null pointer");
+    static const bool gr_nowrite = [] {
+        const char* v = std::getenv("QWR_SUP12_GR_NOWRITE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    float* gu_w = gr_nowrite ? nullptr : gr_up;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kHidden / 128));
     if (ov2_gr_rows(tokens)) {
-        gr_mix_exl3_up_kernel<true><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gr_up, mix);
+        gr_mix_exl3_up_kernel<true><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gu_w, mix);
     } else {
-        gr_mix_exl3_up_kernel<false><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gr_up, mix);
+        gr_mix_exl3_up_kernel<false><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gu_w, mix);
     }
     QWR_HIP_CHECK(hipGetLastError());
 }

@@ -27,11 +27,13 @@ constexpr int kElemsPerLane = kQsaHeadDim / kWarpSize;  // 8
 // the same position.
 __device__ __forceinline__ unsigned char* row_destination(const QsaKvCache& cache,
                                                           std::int32_t kv_head, std::int32_t position,
-                                                          bool value_plane, bool tree) {
+                                                          bool value_plane, bool tree,
+                                                          std::int32_t staged_idx = 0) {
     if (tree) {
         unsigned char* base =
             static_cast<unsigned char*>(value_plane ? cache.v_tree : cache.k_tree);
-        return base + static_cast<std::ptrdiff_t>(kv_head) * cache.row_bytes;
+        return base +
+               static_cast<std::ptrdiff_t>(staged_idx * kQsaKvHeads + kv_head) * cache.row_bytes;
     }
     return const_cast<unsigned char*>(kv_row(cache, kv_head, position, value_plane));
 }
@@ -86,10 +88,12 @@ __device__ __forceinline__ void append_q4_0(const hip_bfloat16* __restrict__ k,
                                             unsigned char* scratch, int warp, int lane, bool tree) {
     const int unit = static_cast<int>(blockIdx.x) * kWarps + warp;
     if (unit >= tokens * kQsaKvHeads) return;
-    const int kv_head  = unit % kQsaKvHeads;
-    const int token    = unit / kQsaKvHeads;
-    const bool staged  = tree && token == 3;
-    const int position = positions[token];
+    const int kv_head     = unit % kQsaKvHeads;
+    const int token       = unit / kQsaKvHeads;
+    const int branch_base = (tokens == 6) ? 4 : 3;
+    const bool staged     = tree && token >= branch_base;
+    const int staged_idx  = staged ? (token - branch_base) : 0;
+    const int position    = positions[token];
 
     const hip_bfloat16* k_row =
         k + (static_cast<std::int64_t>(token) * kQsaKvHeads + kv_head) * kQsaHeadDim;
@@ -101,7 +105,7 @@ __device__ __forceinline__ void append_q4_0(const hip_bfloat16* __restrict__ k,
     unsigned char* row = scratch + warp * kQ4_0HeadBytes;
     quantize_q4_0_row<Hadamard>(values, lane, row);
     __syncwarp();
-    unsigned char* dst = row_destination(cache, kv_head, position, false, staged);
+    unsigned char* dst = row_destination(cache, kv_head, position, false, staged, staged_idx);
     if (lane < kQ4_0HeadBytes / 16) {
         int4 packed;
         __builtin_memcpy(&packed, row + lane * 16, sizeof(packed));
@@ -113,7 +117,7 @@ __device__ __forceinline__ void append_q4_0(const hip_bfloat16* __restrict__ k,
     for (int r = 0; r < kElemsPerLane; ++r) values[r] = bf16_to_float(v_row[lane + kWarpSize * r]);
     quantize_q4_0_row<Hadamard>(values, lane, row);
     __syncwarp();
-    dst = row_destination(cache, kv_head, position, true, staged);
+    dst = row_destination(cache, kv_head, position, true, staged, staged_idx);
     if (lane < kQ4_0HeadBytes / 16) {
         int4 packed;
         __builtin_memcpy(&packed, row + lane * 16, sizeof(packed));
@@ -128,20 +132,22 @@ __device__ __forceinline__ void append_bf16(const hip_bfloat16* __restrict__ k,
                                             int lane, bool tree) {
     const int unit = static_cast<int>(blockIdx.x) * kWarps + warp;
     if (unit >= tokens * kQsaKvHeads) return;
-    const int kv_head  = unit % kQsaKvHeads;
-    const int token    = unit / kQsaKvHeads;
-    const bool staged  = tree && token == 3;
-    const int position = positions[token];
+    const int kv_head     = unit % kQsaKvHeads;
+    const int token       = unit / kQsaKvHeads;
+    const int branch_base = (tokens == 6) ? 4 : 3;
+    const bool staged     = tree && token >= branch_base;
+    const int staged_idx  = staged ? (token - branch_base) : 0;
+    const int position    = positions[token];
     const hip_bfloat16* k_row =
         k + (static_cast<std::int64_t>(token) * kQsaKvHeads + kv_head) * kQsaHeadDim;
     const hip_bfloat16* v_row = v + static_cast<std::int64_t>(token) * v_ld + kv_head * kQsaHeadDim;
     int4 packed;
     __builtin_memcpy(&packed, k_row + lane * 8, sizeof(packed));
-    __builtin_memcpy(row_destination(cache, kv_head, position, false, staged) + lane * 16, &packed,
-                     sizeof(packed));
+    __builtin_memcpy(row_destination(cache, kv_head, position, false, staged, staged_idx) + lane * 16,
+                     &packed, sizeof(packed));
     __builtin_memcpy(&packed, v_row + lane * 8, sizeof(packed));
-    __builtin_memcpy(row_destination(cache, kv_head, position, true, staged) + lane * 16, &packed,
-                     sizeof(packed));
+    __builtin_memcpy(row_destination(cache, kv_head, position, true, staged, staged_idx) + lane * 16,
+                     &packed, sizeof(packed));
 }
 
 template <bool Hadamard>
@@ -188,7 +194,9 @@ __global__ __launch_bounds__(kWarps * 32) void qsa_norm_rope_append_split_kernel
     // RoPE always uses the slot's real position; only the destination row of slot 3 is redirected
     // to the staged tree row (it shares slot 1's position and must not overwrite it).
     const std::int32_t position = positions[token];
-    const bool staged           = tree && token == 3;
+    const int branch_base       = (tokens == 6) ? 4 : 3;
+    const bool staged           = tree && token >= branch_base;
+    const int staged_idx        = staged ? (token - branch_base) : 0;
 
     for (int row = warp; row < kFusedRows; row += kWarps) {
         hip_bfloat16 out[8];
@@ -213,7 +221,7 @@ __global__ __launch_bounds__(kWarps * 32) void qsa_norm_rope_append_split_kernel
                 for (int r = 0; r < 8; ++r) dst[lane + kWarpSize * r] = out[r];
             }
             append_value_row<Hadamard>(
-                out, row_destination(cache, kv_head, position, false, staged),
+                out, row_destination(cache, kv_head, position, false, staged, staged_idx),
                 scratch + warp * kQ4_0HeadBytes, lane, quantized);
         } else {  // value: no norm, straight into the V plane
             const int kv_head       = row - kQsaHeads - kQsaKvHeads;
@@ -222,7 +230,7 @@ __global__ __launch_bounds__(kWarps * 32) void qsa_norm_rope_append_split_kernel
 #pragma unroll
             for (int r = 0; r < 8; ++r) out[r] = src[lane + kWarpSize * r];
             append_value_row<Hadamard>(
-                out, row_destination(cache, kv_head, position, true, staged),
+                out, row_destination(cache, kv_head, position, true, staged, staged_idx),
                 scratch + warp * kQ4_0HeadBytes, lane, quantized);
         }
         __syncwarp();
@@ -250,17 +258,20 @@ __global__ __launch_bounds__(kWarps * 32) void qsa_kv_append_bf16_kernel(
 // K and V rows of both KV heads. One thread per 16-byte part of the 2 rows of 2 heads.
 __global__ void qsa_tree4_commit_kernel(QsaKvCache cache, const std::int32_t* __restrict__ pos0,
                                         const std::int32_t* __restrict__ branch_mode) {
-    if (*branch_mode != 1) return;
-    const int parts = cache.row_bytes / 16;
+    const int bm = *branch_mode;
+    if (bm != 1 && bm != 2) return;
+    const int staged_idx        = bm - 1;
+    const int parts             = cache.row_bytes / 16;
     const std::int32_t position = pos0[0] + 1;
     const int unit = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
                      static_cast<int>(threadIdx.x);
-    if (unit >= 2 * kQsaKvHeads * parts) return;
+    if (unit >= kQsaKvHeads * parts) return;
     const int kv_head = unit / parts;
     const int part    = unit - kv_head * parts;
     for (int plane = 0; plane < 2; ++plane) {
         const unsigned char* src =
-            row_destination(cache, kv_head, cache.tree_position(), plane != 0, true) + part * 16;
+            row_destination(cache, kv_head, cache.tree_position(), plane != 0, true, staged_idx) +
+            part * 16;
         unsigned char* dst =
             const_cast<unsigned char*>(kv_row(cache, kv_head, position, plane != 0)) + part * 16;
         int4 packed;
@@ -271,12 +282,12 @@ __global__ void qsa_tree4_commit_kernel(QsaKvCache cache, const std::int32_t* __
 
 }  // namespace
 
-// Shared guard of the opt-in T = 4 tree staging: exact width, and a staged row bound to the cache
-// (ModelState always binds it; the check keeps a miswired runner from writing out of bounds).
+// Shared guard of the opt-in T = 4 / T = 6 tree staging: exact width, and staged rows bound to the
+// cache (ModelState always binds them; the check keeps a miswired runner from writing out of bounds).
 static bool require_tree4(const QsaKvCache& cache, std::int32_t tokens, bool tree4, const char* op) {
     if (!tree4) return false;
-    if (tokens != 4) {
-        throw std::invalid_argument(std::string(op) + ": tree4 needs tokens == 4");
+    if (tokens != 4 && tokens != 6) {
+        throw std::invalid_argument(std::string(op) + ": tree4/tree6 needs tokens == 4 or 6");
     }
     if (cache.k_tree == nullptr || cache.v_tree == nullptr) {
         throw std::invalid_argument(std::string(op) + ": tree4 staging row is not bound");

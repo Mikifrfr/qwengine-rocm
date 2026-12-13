@@ -858,6 +858,8 @@ void bind_all(const io::SafetensorsSet& set, Binder& b, const Exl3ModelMeta& met
     // Both planning and upload must use the same order. WDDM can demote the
     // tail of the cold slab. Prefer spilling embedding rows to the MTP experts
     // read twice per round. Mode 2 keeps the decoder offsets fixed as a control.
+    // Mode 3 keeps MTP in VRAM (same as Mode 2) and moves the 970 MB BF16
+    // embed_tokens table into pinned host-mapped memory (zero VRAM).
     static const int placement = [] {
         const char* v = std::getenv("QWR_ASTRA_RESIDENT");
         return v ? std::atoi(v) : 0;
@@ -876,7 +878,7 @@ void bind_all(const io::SafetensorsSet& set, Binder& b, const Exl3ModelMeta& met
     w.lm_head() = bind_exl3_plain(b, "lm_head");
     require_dims(w.lm_head(), dims::kHidden, dims::kVocab, "lm_head");
 
-    if (options.include_mtp && placement == 2) bind_mtp(b, w);
+    if (options.include_mtp && (placement == 2 || placement == 3)) bind_mtp(b, w);
     const io::StTensorInfo& embed = b.get("model.language_model.embed_tokens.weight");
     if (embed.dtype != io::StDtype::BF16) {
         fail("'" + embed.name + "' is not BF16");
@@ -888,15 +890,20 @@ void bind_all(const io::SafetensorsSet& set, Binder& b, const Exl3ModelMeta& met
     auto& table           = w.embedding();
     // Cold group: the 1.0 GiB BF16 table is touched with four row gathers per token, so a demoted
     // page there costs one shared-memory round trip, not the 382 MB lm_head sweep.
-    table.data            = b.ptr(b.direct(embed, true));
+    if (placement == 3) {
+        table.data          = nullptr;
+        table.host_resident = true;
+    } else {
+        table.data          = b.ptr(b.direct(embed, true));
+        table.host_resident = false;
+    }
     table.type            = to_ggml(io::GgmlType::BF16);
     table.rows            = dims::kVocab;
     table.cols            = dims::kHidden;
     table.row_bytes       = static_cast<std::uint32_t>(dims::kHidden) * 2;
-    table.host_resident   = false;
     static_cast<void>(set);
 
-    if (options.include_mtp && placement != 1 && placement != 2) bind_mtp(b, w);
+    if (options.include_mtp && placement != 1 && placement != 2 && placement != 3) bind_mtp(b, w);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1440,6 +1447,17 @@ Exl3Weights Exl3Weights::load(const std::filesystem::path& model_dir, hipStream_
     arena_map(binder);
 
     upload_all(set, binder.uploads(), stream, options.read_threads, w.stats_);
+    if (w.embedding().host_resident && w.embedding().data == nullptr) {
+        const io::StTensorInfo& embed = binder.get("model.language_model.embed_tokens.weight");
+        w.host_embed_ = MappedHostBuffer(static_cast<std::size_t>(embed.bytes));
+        const std::uint64_t foff = set.shard(embed.shard).tensor_file_offset(embed);
+        set.read_at(embed.shard, foff, w.host_embed_.data(),
+                    static_cast<std::size_t>(embed.bytes));
+        w.embedding().data = w.host_embed_.device_ptr();
+        std::printf("[exl3 embed] host-mapped %.1f MiB (QWR_ASTRA_RESIDENT=3)\n",
+                    double(embed.bytes) / double(1ull << 20));
+        std::fflush(stdout);
+    }
     w.stats_.arena_bytes = w.arena_.bytes + w.cold_arena_.bytes;
     w.stats_.tensors_bound = binder.upload_count();
     w.stats_.load_seconds =

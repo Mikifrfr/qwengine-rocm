@@ -284,6 +284,50 @@ bool sup2_moe_down_enabled() {
     return env;
 }
 
+// QWR_SUP9_MOE_DN_S1=1 (default OFF): 1-slice zero-fence, zero-atomic, zero-down_part MoE down
+// oneshot kernel for T = 2..6 (16 colblks x ~24 unique experts = 384+ CTAs already saturate 60 CUs).
+bool sup9_moe_dn_s1_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_SUP9_MOE_DN_S1");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
+// QWR_SUP11_MOE_UP_S1=1 (default OFF): 1-slice zero-fence, zero-atomic, zero-up_part MoE up
+// oneshot kernel (4 colblks x ~25 unique experts = 100+ CTAs, 8 KB LDS via kKtc=2 + union).
+bool sup11_moe_up_s1_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_SUP11_MOE_UP_S1");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
+bool sup12_rot_dedup_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_SUP12_ROT_DEDUP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
+bool sup12_combine_64_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_SUP12_COMBINE_64");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
+bool sup12_gr_nowrite_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_SUP12_GR_NOWRITE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
 // ------------------------------------------------------- w6-moe-t1-bw: bandwidth-first T=1 pass
 // QWR_MOE_T1_BW (default off, T = 1 only) replaces rot_up + up_fused_decode_kernel with one pass
 // whose grid is one CTA per (unique expert, 128-column block, k slice) and whose k range is a
@@ -1324,6 +1368,7 @@ __global__ void __launch_bounds__(32) dedup_kernel(const std::int32_t* __restric
     for (int s = 0; s < nslots; ++s) {
         const std::int32_t e =
             __shfl(s < 32 ? v0 : s < 64 ? v1 : s < 96 ? v2 : v3, s & 31);
+        if (e < 0) continue;
         const std::uint64_t w0 = static_cast<std::uint64_t>(__ballot(v0 == e)) |
                                  (static_cast<std::uint64_t>(__ballot(v1 == e)) << 32);
         const std::uint64_t w1 = static_cast<std::uint64_t>(__ballot(v2 == e)) |
@@ -1355,6 +1400,7 @@ __global__ void __launch_bounds__(256) rot_up_kernel(const Bf16* __restrict__ x,
     const int chunk = static_cast<int>(blockIdx.x) * 128;
     if (slot >= nslots) return;
     const std::int32_t e = idx[slot];
+    if (e < 0) return;
     const std::int32_t t = slot / kTopK;
     const Bf16* src      = x + static_cast<std::size_t>(t) * ex.gate.k + chunk;
     auto* row0 = reinterpret_cast<__half*>(xr + static_cast<std::size_t>(slot) * ex.gate.k + chunk);
@@ -1365,6 +1411,60 @@ __global__ void __launch_bounds__(256) rot_up_kernel(const Bf16* __restrict__ x,
     const __half* su = ex.up.suh + static_cast<std::size_t>(e) * ex.up_suh_stride + chunk;
     rotate_chunk(src, sg, row0, lane);
     rotate_chunk(src, su, row1, lane);
+}
+
+// QWR_SUP12_ROT_DEDUP=1: fuses the 1-warp dedup_kernel into CTA (0,0) warp 0 of rot_up_kernel
+// (-40 launches/rd, zero fences, 100% bit-identical work list).
+__global__ void __launch_bounds__(256) rot_up_dedup_kernel(
+    const Bf16* __restrict__ x, const Exl3Experts ex, const std::int32_t* __restrict__ idx,
+    std::uint16_t* __restrict__ xr, std::int32_t nslots, std::int32_t* __restrict__ uniq,
+    std::uint64_t* __restrict__ mask, std::int32_t* __restrict__ uniq_n) {
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int slot  = static_cast<int>(blockIdx.y) * kWarps + warp;
+    const int chunk = static_cast<int>(blockIdx.x) * 128;
+    if (slot < nslots) {
+        const std::int32_t e = idx[slot];
+        if (e >= 0) {
+        const std::int32_t t = slot / kTopK;
+        const Bf16* src      = x + static_cast<std::size_t>(t) * ex.gate.k + chunk;
+        auto* row0 = reinterpret_cast<__half*>(xr + static_cast<std::size_t>(slot) * ex.gate.k + chunk);
+        auto* row1 = reinterpret_cast<__half*>(
+            xr + (static_cast<std::size_t>(nslots + 1) + slot) * ex.gate.k + chunk);
+        const __half* sg =
+            ex.gate.suh + static_cast<std::size_t>(e) * ex.gate_suh_stride + chunk;
+        const __half* su = ex.up.suh + static_cast<std::size_t>(e) * ex.up_suh_stride + chunk;
+        rotate_chunk(src, sg, row0, lane);
+        rotate_chunk(src, su, row1, lane);
+        }
+    }
+    if (blockIdx.x == 0 && blockIdx.y == 0 && warp == 0) {
+        const std::int32_t v0 = lane < nslots ? idx[lane] : -1;
+        const std::int32_t v1 = lane + 32 < nslots ? idx[lane + 32] : -1;
+        const std::int32_t v2 = lane + 64 < nslots ? idx[lane + 64] : -1;
+        const std::int32_t v3 = lane + 96 < nslots ? idx[lane + 96] : -1;
+        int n = 0;
+        for (int s = 0; s < nslots; ++s) {
+            const std::int32_t e =
+                __shfl(s < 32 ? v0 : s < 64 ? v1 : s < 96 ? v2 : v3, s & 31);
+            if (e < 0) continue;
+            const std::uint64_t w0 = static_cast<std::uint64_t>(__ballot(v0 == e)) |
+                                     (static_cast<std::uint64_t>(__ballot(v1 == e)) << 32);
+            const std::uint64_t w1 = static_cast<std::uint64_t>(__ballot(v2 == e)) |
+                                     (static_cast<std::uint64_t>(__ballot(v3 == e)) << 32);
+            const int first = w0 != 0 ? __ffsll(static_cast<long long>(w0)) - 1
+                              : w1 != 0 ? 64 + __ffsll(static_cast<long long>(w1)) - 1
+                                        : -1;
+            if (first != s) continue;
+            if (lane == 0) {
+                uniq[n]                     = e;
+                mask[kMoeMaskWords * n]     = w0;
+                mask[kMoeMaskWords * n + 1] = w1;
+            }
+            ++n;
+        }
+        if (lane == 0) *uniq_n = n;
+    }
 }
 
 // xr[0][slot][chunk] = H128(act[slot] * suh_down[e])
@@ -1379,6 +1479,7 @@ __global__ void __launch_bounds__(256) rot_down_kernel(const std::uint16_t* __re
     const int chunk = static_cast<int>(blockIdx.x) * 128;
     if (slot >= nslots) return;
     const std::int32_t e = idx[slot];
+    if (e < 0) return;
     const Bf16* src      = reinterpret_cast<const Bf16*>(act) +
                            static_cast<std::size_t>(slot) * ex.down.k + chunk;
     auto* dst =
@@ -1882,13 +1983,15 @@ __global__ __launch_bounds__(kThreads) void up_fused_decode_kernel(
         const float gv   = vg[i] * __half2float(svg[c]);
         const float uv   = vu[i] * __half2float(svu[c]);
         const std::uint16_t act_bits = bf16_bits_of(silu(gv) * uv);
-        row[c]           = act_bits;
+        if (act != nullptr) row[c] = act_bits;
         vr[i]            = bf16_to_float_d(bf16_dev_from_bits(act_bits)) * __half2float(sud[c]);
     }
     exl3::had128_wave_scaled(vr, lane);
 #pragma unroll
     for (int i = 0; i < 4; ++i) xd[lane * 4 + i] = __float2half_rn(vr[i]);
 }
+
+
 
 // down_decode_kernel<..., Partial=true> with the reduce folded into the last k-slice CTA. The
 // winner sums the `slices` planes in ascending order and runs the same H128 / svh epilogue
@@ -2049,6 +2152,7 @@ __global__ __launch_bounds__(kThreads) void down_fused_decode_kernel(
     for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
 }
 
+
 // ------------------------------------- sup oneshot: LDS-staged wide-load strip (QWR_SUP_MOE_ONESHOT)
 // One kt chunk is kSupChunkKt consecutive k tiles of the 128-column block: their strip words are
 // contiguous (kExl3TrellisStripTiles * 8 * bits per kt), so the CTA fetches the span with uint4
@@ -2185,6 +2289,20 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_decode_kernel(
         } else if (ns == 2) {
             up_oneshot_arm<bits, Tokens, 2>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k, a, i0,
                                             i1, sh, kt * 8, acc_g, acc_u);
+        } else if constexpr (Tokens >= 6) {
+            if (ns == 3) {
+                up_oneshot_arm<bits, Tokens, 3>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k,
+                                                a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            } else if (ns == 4) {
+                up_oneshot_arm<bits, Tokens, 4>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k,
+                                                a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            } else if (ns == 5) {
+                up_oneshot_arm<bits, Tokens, 5>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k,
+                                                a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            } else {
+                up_oneshot_arm<bits, Tokens, 6>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k,
+                                                a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            }
         } else if constexpr (Tokens >= 4) {
             if (ns == 3) {
                 up_oneshot_arm<bits, Tokens, 3>(sT[0][buf], sT[1][buf], wofs, xg2, xu2, slots, k,
@@ -2289,7 +2407,206 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_decode_kernel(
         const float gv   = vg[i] * __half2float(svg[c]);
         const float uv   = vu[i] * __half2float(svu[c]);
         const std::uint16_t act_bits = bf16_bits_of(silu(gv) * uv);
-        row[c]           = act_bits;
+        if (act != nullptr) row[c] = act_bits;
+        vr[i]            = bf16_to_float_d(bf16_dev_from_bits(act_bits)) * __half2float(sud[c]);
+    }
+    exl3::had128_wave_scaled(vr, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) xd[lane * 4 + i] = __float2half_rn(vr[i]);
+}
+
+// QWR_SUP11_MOE_UP_S1=1: 1-slice zero-fence, zero-atomic, zero-up_part MoE up oneshot kernel.
+constexpr int kSupUpS1ChunkKt = 2;
+
+template <int bits>
+__device__ __forceinline__ void up_oneshot_s1_fetch(
+    std::uint32_t (&sdst_gate)[kSupUpS1ChunkKt][kSupStripWords(bits)],
+    std::uint32_t (&sdst_up)[kSupUpS1ChunkKt][kSupStripWords(bits)],
+    const std::uint32_t* __restrict__ gs, const std::uint32_t* __restrict__ us, int tid) {
+    constexpr int kS   = kSupStripWords(bits);
+    constexpr int kVec = (kSupUpS1ChunkKt * kS) / 4;
+    static_assert((kSupUpS1ChunkKt * kS) % 4 == 0, "up_oneshot_s1: uint4 fill");
+    uint4* gd = reinterpret_cast<uint4*>(&sdst_gate[0][0]);
+    uint4* ud = reinterpret_cast<uint4*>(&sdst_up[0][0]);
+    for (int i = tid; i < kVec; i += kThreads) {
+        gd[i] = reinterpret_cast<const uint4*>(gs)[i];
+        ud[i] = reinterpret_cast<const uint4*>(us)[i];
+    }
+}
+
+template <int bits, int Tokens, int N>
+__device__ __forceinline__ void up_oneshot_s1_arm(
+    const std::uint32_t (&sg)[kSupUpS1ChunkKt][kSupStripWords(bits)],
+    const std::uint32_t (&su)[kSupUpS1ChunkKt][kSupStripWords(bits)], int wofs,
+    const __half2* __restrict__ xg2, const __half2* __restrict__ xu2,
+    const std::int32_t (&slots)[Tokens], int k, int a, int i0, int i1, int sh, int step0,
+    float (&acc_g)[Tokens][2], float (&acc_u)[Tokens][2]) {
+    std::int32_t roff[N];
+#pragma unroll
+    for (int s = 0; s < N; ++s) roff[s] = slots[s] * (k >> 1) + a;
+#pragma unroll
+    for (int t = 0; t < kSupUpS1ChunkKt; ++t) {
+        __half2 ga[N], gb[N], ua[N], ub[N];
+        load_up_rows(xg2, xu2, roff, step0 + t * 8, ga, gb, ua, ub);
+        __half2 fg[4], fu[4];
+        exl3::lane_frags_fast<bits>(sg[t][wofs + i0], sg[t][wofs + i1], sh, fg);
+        exl3::lane_frags_fast<bits>(su[t][wofs + i0], su[t][wofs + i1], sh, fu);
+        moe_dot_up_batch<Tokens, N>(fg, fu, ga, gb, ua, ub, acc_g, acc_u);
+    }
+}
+
+template <int bits, int Tokens>
+__global__ __launch_bounds__(kThreads) void up_oneshot_s1_decode_kernel(
+    const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
+    const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
+    const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act,
+    std::uint16_t* __restrict__ xr_dn) {
+    static_assert(Tokens <= kFuseDedupTokens, "up_oneshot_s1: M <= 8");
+    static_assert(bits >= 1 && bits <= 4, "up_oneshot_s1: strip-v1 field reader only");
+    constexpr int kS = kSupStripWords(bits);
+    union SharedUpS1 {
+        std::uint32_t sT[2][2][kSupUpS1ChunkKt][kS];
+        struct {
+            float sG[Tokens][128];
+            float sU[Tokens][128];
+        } y;
+    };
+    __shared__ __align__(16) SharedUpS1 sm;
+
+    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int col0 = static_cast<int>(blockIdx.x) * 128;
+    const std::int32_t e = uniq[blockIdx.y];
+    const std::uint64_t* mask =
+        uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
+    std::int32_t slots[Tokens];
+    const int cnt = mask_slots<Tokens>(mask, slots);
+    if (cnt == 0) return;
+
+    const int k        = ex.gate.k;
+    const int kt_total = k / 16;
+    const std::uint16_t* tg =
+        ex.gate.trellis + static_cast<std::size_t>(e) * ex.gate_trellis_stride;
+    const std::uint16_t* tu = ex.up.trellis + static_cast<std::size_t>(e) * ex.up_trellis_stride;
+    const __half* xg        = reinterpret_cast<const __half*>(xr);
+    const __half* xu = reinterpret_cast<const __half*>(xr) + static_cast<std::size_t>(nslots + 1) * k;
+    const int g      = lane >> 2;
+    const int a      = lane & 3;
+    const int ns     = cnt;
+
+    float acc_g[Tokens][2];
+    float acc_u[Tokens][2];
+#pragma unroll
+    for (int i = 0; i < Tokens; ++i) {
+        acc_g[i][0] = acc_g[i][1] = acc_u[i][0] = acc_u[i][1] = 0.0f;
+    }
+
+    const int colblk         = col0 >> 7;
+    const std::uint32_t* tgu = reinterpret_cast<const std::uint32_t*>(tg);
+    const std::uint32_t* tuu = reinterpret_cast<const std::uint32_t*>(tu);
+    const std::size_t sbase = static_cast<std::size_t>(colblk) *
+                              static_cast<std::size_t>(kt_total) * static_cast<std::size_t>(kS);
+    std::int32_t i0, i1, sh;
+    exl3::lane_field_geom2<bits>(lane, i0, i1, sh);
+    const __half2* xg2 = reinterpret_cast<const __half2*>(xg);
+    const __half2* xu2 = reinterpret_cast<const __half2*>(xu);
+    constexpr int W    = 8 * bits;
+    const int wofs     = warp * W;
+
+    int kt  = 0;
+    int buf = 0;
+    up_oneshot_s1_fetch<bits>(sm.sT[0][0], sm.sT[1][0], tgu + sbase, tuu + sbase, tid);
+    __syncthreads();
+    for (;;) {
+        const int nxt   = kt + kSupUpS1ChunkKt;
+        const bool more = nxt < kt_total;
+        if (more) {
+            up_oneshot_s1_fetch<bits>(sm.sT[0][buf ^ 1], sm.sT[1][buf ^ 1],
+                                      tgu + sbase + static_cast<std::size_t>(nxt) * kS,
+                                      tuu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
+        }
+        if (ns <= 1) {
+            up_oneshot_s1_arm<bits, Tokens, 1>(sm.sT[0][buf], sm.sT[1][buf], wofs, xg2, xu2, slots,
+                                               k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+        } else if (ns == 2) {
+            up_oneshot_s1_arm<bits, Tokens, 2>(sm.sT[0][buf], sm.sT[1][buf], wofs, xg2, xu2, slots,
+                                               k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+        } else if constexpr (Tokens >= 6) {
+            if (ns == 3) {
+                up_oneshot_s1_arm<bits, Tokens, 3>(sm.sT[0][buf], sm.sT[1][buf], wofs, xg2, xu2,
+                                                   slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            } else if (ns == 4) {
+                up_oneshot_s1_arm<bits, Tokens, 4>(sm.sT[0][buf], sm.sT[1][buf], wofs, xg2, xu2,
+                                                   slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            } else if (ns == 5) {
+                up_oneshot_s1_arm<bits, Tokens, 5>(sm.sT[0][buf], sm.sT[1][buf], wofs, xg2, xu2,
+                                                   slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            } else {
+                up_oneshot_s1_arm<bits, Tokens, 6>(sm.sT[0][buf], sm.sT[1][buf], wofs, xg2, xu2,
+                                                   slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            }
+        } else if constexpr (Tokens >= 4) {
+            if (ns == 3) {
+                up_oneshot_s1_arm<bits, Tokens, 3>(sm.sT[0][buf], sm.sT[1][buf], wofs, xg2, xu2,
+                                                   slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            } else {
+                up_oneshot_s1_arm<bits, Tokens, 4>(sm.sT[0][buf], sm.sT[1][buf], wofs, xg2, xu2,
+                                                   slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            }
+        }
+        if (!more) break;
+        __syncthreads();
+        buf ^= 1;
+        kt = nxt;
+    }
+
+    __syncthreads();
+    for (int s = 0; s < cnt; ++s) {
+        acc_g[s][0] += __shfl_xor(acc_g[s][0], 1);
+        acc_g[s][0] += __shfl_xor(acc_g[s][0], 2);
+        acc_g[s][1] += __shfl_xor(acc_g[s][1], 1);
+        acc_g[s][1] += __shfl_xor(acc_g[s][1], 2);
+        acc_u[s][0] += __shfl_xor(acc_u[s][0], 1);
+        acc_u[s][0] += __shfl_xor(acc_u[s][0], 2);
+        acc_u[s][1] += __shfl_xor(acc_u[s][1], 1);
+        acc_u[s][1] += __shfl_xor(acc_u[s][1], 2);
+        if (a == 0) {
+            sm.y.sG[s][warp * 16 + g]     = acc_g[s][0];
+            sm.y.sG[s][warp * 16 + g + 8] = acc_g[s][1];
+            sm.y.sU[s][warp * 16 + g]     = acc_u[s][0];
+            sm.y.sU[s][warp * 16 + g + 8] = acc_u[s][1];
+        }
+    }
+    __syncthreads();
+    if (warp >= cnt) return;
+
+    const std::int32_t slot = slots[warp];
+    const std::int32_t n    = ex.gate.n;
+    float vg[4], vu[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        vg[i] = sm.y.sG[warp][lane * 4 + i];
+        vu[i] = sm.y.sU[warp][lane * 4 + i];
+    }
+    exl3::had128_wave_scaled(vg, lane);
+    exl3::had128_wave_scaled(vu, lane);
+
+    const __half* svg  = ex.gate.svh + static_cast<std::size_t>(e) * ex.gate_svh_stride + col0;
+    const __half* svu  = ex.up.svh + static_cast<std::size_t>(e) * ex.up_svh_stride + col0;
+    const __half* sud  = ex.down.suh + static_cast<std::size_t>(e) * ex.down_suh_stride + col0;
+    std::uint16_t* row = act + static_cast<std::size_t>(slot) * n + col0;
+    __half* xd         = reinterpret_cast<__half*>(xr_dn +
+                                           static_cast<std::size_t>(slot) * ex.down.k + col0);
+    float vr[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c      = lane * 4 + i;
+        const float gv   = vg[i] * __half2float(svg[c]);
+        const float uv   = vu[i] * __half2float(svu[c]);
+        const std::uint16_t act_bits = bf16_bits_of(silu(gv) * uv);
+        if (act != nullptr) row[c] = act_bits;
         vr[i]            = bf16_to_float_d(bf16_dev_from_bits(act_bits)) * __half2float(sud[c]);
     }
     exl3::had128_wave_scaled(vr, lane);
@@ -2480,6 +2797,125 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_decode_kernel(
     }
     exl3::had128_wave_scaled(v, lane);
 
+    const __half* sv = ex.down.svh + static_cast<std::size_t>(e) * ex.down_svh_stride + col0;
+    float* dst       = yrot + static_cast<std::size_t>(slot) * n + col0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
+}
+
+// QWR_SUP9_MOE_DN_S1=1: 1-slice zero-fence, zero-atomic, zero-down_part down oneshot kernel.
+// All 32 k-tiles run in one CTA (16 colblks x ~24 unique experts = 384+ CTAs), then H128*svh
+// runs directly out of LDS without global DRAM partial writes/reads or __threadfence().
+template <int bits, int Tokens>
+__global__ __launch_bounds__(kThreads) void down_oneshot_s1_decode_kernel(
+    const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
+    const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
+    const std::int32_t* __restrict__ uniq_n, float* __restrict__ yrot) {
+    static_assert(Tokens <= kFuseDedupTokens, "down_oneshot_s1: M <= 8");
+    static_assert(bits >= 1 && bits <= 4, "down_oneshot_s1: strip-v1 field reader only");
+    constexpr int kS = kSupStripWords(bits);
+    __shared__ __align__(16) std::uint32_t sD[2][kSupDnChunkKt][kS];
+    __shared__ float sY[Tokens][128];
+
+    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int col0 = static_cast<int>(blockIdx.x) * 128;
+    const std::int32_t e = uniq[blockIdx.y];
+    const std::uint64_t* mask =
+        uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
+    std::int32_t slots[Tokens];
+    const int cnt = mask_slots<Tokens>(mask, slots);
+    if (cnt == 0) return;
+
+    const int k        = ex.down.k;
+    const int kt_total = k / 16;  // 32
+    const std::uint16_t* td =
+        ex.down.trellis + static_cast<std::size_t>(e) * ex.down_trellis_stride;
+    const __half2* xd2 = reinterpret_cast<const __half2*>(xr);
+    const int g        = lane >> 2;
+    const int a        = lane & 3;
+
+    float acc[Tokens][2];
+#pragma unroll
+    for (int i = 0; i < Tokens; ++i) acc[i][0] = acc[i][1] = 0.0f;
+
+    const int ns     = cnt;
+    const int colblk = col0 >> 7;
+    const std::uint32_t* tdu = reinterpret_cast<const std::uint32_t*>(td);
+    const std::size_t sbase = static_cast<std::size_t>(colblk) *
+                              static_cast<std::size_t>(kt_total) * static_cast<std::size_t>(kS);
+    std::int32_t i0, i1, sh;
+    exl3::lane_field_geom2<bits>(lane, i0, i1, sh);
+    constexpr int W = 8 * bits;
+    const int wofs  = warp * W;
+
+    int kt  = 0;
+    int buf = 0;
+    down_oneshot_fetch<bits>(sD[0], tdu + sbase, tid);
+    __syncthreads();
+    for (;;) {
+        const int nxt   = kt + kSupDnChunkKt;
+        const bool more = nxt < kt_total;
+        if (more) {
+            down_oneshot_fetch<bits>(sD[buf ^ 1],
+                                     tdu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
+        }
+        if (ns <= 1) {
+            down_oneshot_arm<bits, Tokens, 1>(sD[buf], wofs, xd2, slots, k, a, i0, i1, sh, kt * 8,
+                                              acc);
+        } else if (ns == 2) {
+            down_oneshot_arm<bits, Tokens, 2>(sD[buf], wofs, xd2, slots, k, a, i0, i1, sh, kt * 8,
+                                              acc);
+        } else if constexpr (Tokens >= 6) {
+            if (ns == 3) {
+                down_oneshot_arm<bits, Tokens, 3>(sD[buf], wofs, xd2, slots, k, a, i0, i1, sh,
+                                                  kt * 8, acc);
+            } else if (ns == 4) {
+                down_oneshot_arm<bits, Tokens, 4>(sD[buf], wofs, xd2, slots, k, a, i0, i1, sh,
+                                                  kt * 8, acc);
+            } else if (ns == 5) {
+                down_oneshot_arm<bits, Tokens, 5>(sD[buf], wofs, xd2, slots, k, a, i0, i1, sh,
+                                                  kt * 8, acc);
+            } else {
+                down_oneshot_arm<bits, Tokens, 6>(sD[buf], wofs, xd2, slots, k, a, i0, i1, sh,
+                                                  kt * 8, acc);
+            }
+        } else if constexpr (Tokens >= 4) {
+            if (ns == 3) {
+                down_oneshot_arm<bits, Tokens, 3>(sD[buf], wofs, xd2, slots, k, a, i0, i1, sh,
+                                                  kt * 8, acc);
+            } else {
+                down_oneshot_arm<bits, Tokens, 4>(sD[buf], wofs, xd2, slots, k, a, i0, i1, sh,
+                                                  kt * 8, acc);
+            }
+        }
+        if (!more) break;
+        __syncthreads();
+        buf ^= 1;
+        kt = nxt;
+    }
+
+    for (int s = 0; s < cnt; ++s) {
+        acc[s][0] += __shfl_xor(acc[s][0], 1);
+        acc[s][0] += __shfl_xor(acc[s][0], 2);
+        acc[s][1] += __shfl_xor(acc[s][1], 1);
+        acc[s][1] += __shfl_xor(acc[s][1], 2);
+        if (a == 0) {
+            sY[s][warp * 16 + g]     = acc[s][0];
+            sY[s][warp * 16 + g + 8] = acc[s][1];
+        }
+    }
+    __syncthreads();
+    if (warp >= cnt) return;
+
+    const std::int32_t slot = slots[warp];
+    const std::int32_t n    = ex.down.n;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = sY[warp][lane * 4 + i];
+    exl3::had128_wave_scaled(v, lane);
     const __half* sv = ex.down.svh + static_cast<std::size_t>(e) * ex.down_svh_stride + col0;
     float* dst       = yrot + static_cast<std::size_t>(slot) * n + col0;
 #pragma unroll
@@ -2703,6 +3139,8 @@ __global__ __launch_bounds__(kThreads) void up_t1_bw_kernel(
     for (int i = 0; i < 4; ++i) xd[lane * 4 + i] = __float2half_rn(vr[i]);
 }
 
+
+
 // One CTA per (unique expert, 128-column block, k slice) of the down projection at T = 1. `Kt` k
 // tiles per CTA: Kt = 4 (8 slices) or Kt = 8 (4 slices). The activation is the fp16 rotation the
 // up winner already wrote (xr_dn), so there is no rot_down launch; the last-arrival winner runs the
@@ -2839,6 +3277,7 @@ __global__ __launch_bounds__(kThreads) void down_t1_bw_kernel(
 #pragma unroll
     for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
 }
+
 
 // ------------------------------------------------------------------ verify-width WMMA (A3)
 // QWR_MOE_WMMA_VERIFY=1 replaces the per-lane fdot2 verify stream with wave32 16x16x16 WMMA.
@@ -3225,6 +3664,7 @@ __global__ __launch_bounds__(32) void up_reduce_kernel(const float* __restrict__
     const int col0       = static_cast<int>(blockIdx.x) * 128;
     const std::int32_t slot = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t e    = idx[slot];
+    if (e < 0) return;
 
     const std::int32_t n = ex.gate.n;
     const std::size_t slice_stride =
@@ -3267,6 +3707,7 @@ __global__ __launch_bounds__(32) void down_reduce_kernel(const float* __restrict
     const int col0       = static_cast<int>(blockIdx.x) * 128;
     const std::int32_t slot = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t e    = idx[slot];
+    if (e < 0) return;
 
     const std::int32_t n = ex.down.n;
     const std::size_t slice_stride =
@@ -3285,6 +3726,7 @@ __global__ __launch_bounds__(32) void down_reduce_kernel(const float* __restrict
 #pragma unroll
     for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = v[i] * __half2float(sv[lane * 4 + i]);
 }
+
 
 // ---------------------------------------------------------------------------------------- combine
 // y[t][c] = sum_k wts[t][k] * yrot[slot(t,k)][c] + sigmoid(sh_gate) * y_shared, then the 4-stream
@@ -3306,6 +3748,7 @@ __global__ void __launch_bounds__(256) combine_kernel(const float* __restrict__ 
     for (int k = 0; k < kTopK; ++k) {
         const std::int32_t slot = row * kTopK + k;
         const float w           = wts[slot];
+        if (w == 0.0f) continue;
         const float* src        = yrot + static_cast<std::size_t>(slot) * n + chunk + lane * 4;
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[i] = __fmaf_rn(w, src[i], acc[i]);
@@ -3348,6 +3791,7 @@ __global__ void __launch_bounds__(256) combine_shared_kernel(
     for (int k = 0; k < kTopK; ++k) {
         const std::int32_t slot = row * kTopK + k;
         const float w           = wts[slot];
+        if (w == 0.0f) continue;
         const float* src        = yrot + static_cast<std::size_t>(slot) * n + chunk + lane * 4;
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[i] = __fmaf_rn(w, src[i], acc[i]);
@@ -3387,11 +3831,71 @@ __global__ void __launch_bounds__(256) combine_shared_kernel(
     }
 }
 
+// QWR_SUP12_COMBINE_64=1: 1-warp-per-CTA combine_shared_kernel -> grid(16, rows) = 64 CTAs on
+// 60 CUs at T=4 (vs 16 CTAs / 44 idle CUs), float4 vectorized loads, skips dead y_shared store.
+__global__ void __launch_bounds__(32) combine_shared_64_kernel(
+    const float* __restrict__ yrot, const float* __restrict__ wts, const float* __restrict__ part,
+    std::int32_t slices, const __half* __restrict__ svh, const float* __restrict__ sh_gate,
+    const float* __restrict__ inj, float* __restrict__ X, std::int32_t n, std::int32_t rows) {
+    const int lane  = static_cast<int>(threadIdx.x);
+    const int chunk = static_cast<int>(blockIdx.x) * 128;
+    const int row   = static_cast<int>(blockIdx.y);
+    if (row >= rows) return;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k = 0; k < kTopK; ++k) {
+        const std::int32_t slot = row * kTopK + k;
+        const float w           = wts[slot];
+        if (w == 0.0f) continue;
+        const float4 s4 =
+            *reinterpret_cast<const float4*>(yrot + static_cast<std::size_t>(slot) * n + chunk + lane * 4);
+        acc[0] = __fmaf_rn(w, s4.x, acc[0]);
+        acc[1] = __fmaf_rn(w, s4.y, acc[1]);
+        acc[2] = __fmaf_rn(w, s4.z, acc[2]);
+        acc[3] = __fmaf_rn(w, s4.w, acc[3]);
+    }
+
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* p               = part + static_cast<std::size_t>(row) * n + chunk + lane * 4;
+    const std::size_t row_stride = static_cast<std::size_t>(rows) * n;
+#pragma unroll 4
+    for (int s = 0; s < slices; ++s) {
+        const float4 q4 = *reinterpret_cast<const float4*>(p + static_cast<std::size_t>(s) * row_stride);
+        v[0] += q4.x;
+        v[1] += q4.y;
+        v[2] += q4.z;
+        v[3] += q4.w;
+    }
+    exl3::had128_wave_scaled(v, lane);
+
+    const float g    = sh_gate != nullptr ? sh_gate[row] : 1.0f;
+    const __half* sv = svh + chunk + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float sh = v[i] * __half2float(sv[i]);
+        acc[i]         = __fmaf_rn(g, sh, acc[i]);
+    }
+
+    float* xb       = X + static_cast<std::size_t>(row) * kStreamH + chunk + lane * 4;
+    const float4 ib = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(row) * kStreams);
+    const float iv[4] = {ib.x, ib.y, ib.z, ib.w};
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        float* xp = xb + static_cast<std::size_t>(s) * kHid;
+        float4 x4 = *reinterpret_cast<const float4*>(xp);
+        x4.x = __fmaf_rn(iv[s], acc[0], x4.x);
+        x4.y = __fmaf_rn(iv[s], acc[1], x4.y);
+        x4.z = __fmaf_rn(iv[s], acc[2], x4.z);
+        x4.w = __fmaf_rn(iv[s], acc[3], x4.w);
+        *reinterpret_cast<float4*>(xp) = x4;
+    }
+}
+
 // ------------------------------------------------------------------------------- prefill work list
 __global__ void count_kernel(const std::int32_t* __restrict__ idx, std::int32_t nslots,
                              std::int32_t* __restrict__ counts) {
     const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
-    if (i < nslots) atomicAdd(counts + idx[i], 1);
+    if (i < nslots && idx[i] >= 0) atomicAdd(counts + idx[i], 1);
 }
 
 constexpr int kPreTile = 16;
@@ -3461,6 +3965,7 @@ __global__ void build_tiles_kernel(const std::int32_t* __restrict__ idx, std::in
     __syncthreads();
     for (int s = tid; s < nslots; s += static_cast<int>(blockDim.x)) {
         const std::int32_t e   = idx[s];
+        if (e < 0) continue;
         const std::int32_t pos = slot_off[e] + atomicAdd(fill + e, 1);
         slot_list[pos]         = s;
     }
@@ -4224,7 +4729,8 @@ void launch_up_oneshot(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::i
                        std::int32_t slices, std::int32_t kt_per_slice, hipStream_t stream) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots), static_cast<unsigned>(slices));
     up_oneshot_decode_kernel<bits, Tokens><<<g, kThreads, 0, stream>>>(
-        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice,
+        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots,
+        sup12_gr_nowrite_enabled() ? nullptr : ws.act, ws.up_part, kt_per_slice,
         ws.fuse_ctr, ws.xr_dn, slices);
 }
 
@@ -4235,8 +4741,49 @@ void launch_up_oneshot_dispatch(std::int32_t tokens, std::int32_t slices,
                                 hipStream_t stream) {
     if (tokens <= 2) {
         launch_up_oneshot<bits, 2>(ex, ws, nslots, slices, kt_per_slice, stream);
-    } else {
+    } else if (tokens <= 4) {
         launch_up_oneshot<bits, 4>(ex, ws, nslots, slices, kt_per_slice, stream);
+    } else if (tokens <= 6) {
+        launch_up_oneshot<bits, 6>(ex, ws, nslots, slices, kt_per_slice, stream);
+    } else {
+        launch_up_oneshot<bits, 8>(ex, ws, nslots, slices, kt_per_slice, stream);
+    }
+}
+
+template <int bits>
+void launch_up_oneshot_s1_dispatch(std::int32_t tokens, const Exl3Experts& ex,
+                                   const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                                   hipStream_t stream) {
+    const dim3 g(kUpTiles, static_cast<unsigned>(nslots), 1u);
+    if (tokens <= 2) {
+        up_oneshot_s1_decode_kernel<bits, 2><<<g, kThreads, 0, stream>>>(
+            ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.xr_dn);
+    } else if (tokens <= 4) {
+        up_oneshot_s1_decode_kernel<bits, 4><<<g, kThreads, 0, stream>>>(
+            ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.xr_dn);
+    } else {
+        up_oneshot_s1_decode_kernel<bits, 6><<<g, kThreads, 0, stream>>>(
+            ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.xr_dn);
+    }
+}
+
+template <int bits>
+void launch_down_oneshot_s1_dispatch(std::int32_t tokens, const Exl3Experts& ex,
+                                     const Exl3MoeWorkspace& ws, std::int32_t nslots,
+                                     hipStream_t stream) {
+    const dim3 g(kDnTiles, static_cast<unsigned>(nslots), 1u);
+    if (tokens <= 2) {
+        down_oneshot_s1_decode_kernel<bits, 2><<<g, kThreads, 0, stream>>>(
+            ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot);
+    } else if (tokens <= 4) {
+        down_oneshot_s1_decode_kernel<bits, 4><<<g, kThreads, 0, stream>>>(
+            ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot);
+    } else if (tokens <= 6) {
+        down_oneshot_s1_decode_kernel<bits, 6><<<g, kThreads, 0, stream>>>(
+            ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot);
+    } else {
+        down_oneshot_s1_decode_kernel<bits, 8><<<g, kThreads, 0, stream>>>(
+            ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot);
     }
 }
 
@@ -4729,8 +5276,13 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
 
     const dim3 rot_grid(static_cast<unsigned>(kHid / 128),
                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
-    rot_up_kernel<<<rot_grid, kThreads, 0, stream>>>(x, ex, ws.idx, ws.xr, nslots);
-    dedup_kernel<<<1, 32, 0, stream>>>(ws.idx, nslots, ws.uniq, ws.uniq_mask, ws.uniq_n);
+    if (sup12_rot_dedup_enabled()) {
+        rot_up_dedup_kernel<<<rot_grid, kThreads, 0, stream>>>(
+            x, ex, ws.idx, ws.xr, nslots, ws.uniq, ws.uniq_mask, ws.uniq_n);
+    } else {
+        rot_up_kernel<<<rot_grid, kThreads, 0, stream>>>(x, ex, ws.idx, ws.xr, nslots);
+        dedup_kernel<<<1, 32, 0, stream>>>(ws.idx, nslots, ws.uniq, ws.uniq_mask, ws.uniq_n);
+    }
 
     // uniq_n <= nslots; dispatching by the step's slot count keeps the T=8 grid at 64 blocks
     // while covering all 128 slots (and all unique experts) at T=16.
@@ -4753,8 +5305,24 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
     // QWR_SUP_MOE_ONESHOT: LDS-staged wide-load oneshot up pass (see up_oneshot_decode_kernel).
     // Same grid, slice count and partial layout as the fused verify pass, so it publishes the same
     // last-arrival winners and hands the down/combine tail the same workspace (g_fuse_up_ran).
+    const bool sup11_up_s1 = sup11_moe_up_s1_enabled() && M >= 2 && M <= 6 && repack &&
+                             (up_kt % kSupUpS1ChunkKt) == 0 && fuse_t1_shape_ok(ex, M) &&
+                             ws.xr_dn != nullptr;
+    if (sup11_up_s1) {
+        switch (ex.gate.k_bits) {
+        case 1: launch_up_oneshot_s1_dispatch<1>(M, ex, ws, nslots, stream); break;
+        case 2: launch_up_oneshot_s1_dispatch<2>(M, ex, ws, nslots, stream); break;
+        case 3: launch_up_oneshot_s1_dispatch<3>(M, ex, ws, nslots, stream); break;
+        default: launch_up_oneshot_s1_dispatch<4>(M, ex, ws, nslots, stream); break;
+        }
+        if (hipGetLastError() != hipSuccess) {
+            throw std::runtime_error("exl3_moe_up_decode: oneshot_s1 launch failed");
+        }
+        g_fuse_up_ran = true;
+        return;
+    }
     const bool sup_open = (sup_moe_oneshot_enabled() || sup2_moe_down_enabled()) && M >= 2 &&
-                          M <= kFuseMaxTokens && repack &&
+                          M <= 8 && repack &&
                           (up_kt % (kSupChunkKt * up_s)) == 0 && fuse_t1_shape_ok(ex, M) &&
                           ws.up_part != nullptr && ws.xr_dn != nullptr && ws.fuse_ctr != nullptr;
     if (sup_open && split_k) {
@@ -4917,6 +5485,35 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, float* 
     // handoff from exl3_moe_up_decode, so both entry points always agree on the path.
     const bool fuse_now = g_fuse_up_ran;
     g_fuse_up_ran       = false;
+    if (sup9_moe_dn_s1_enabled() && fuse_now && M >= 2 && M <= 8 && repack &&
+        ex.down.k_bits <= 4 && (dn_kt % kSupDnChunkKt) == 0 && fuse_t1_shape_ok(ex, M) &&
+        ws.xr_dn != nullptr) {
+        switch (ex.down.k_bits) {
+        case 1: launch_down_oneshot_s1_dispatch<1>(M, ex, ws, nslots, stream); break;
+        case 2: launch_down_oneshot_s1_dispatch<2>(M, ex, ws, nslots, stream); break;
+        case 3: launch_down_oneshot_s1_dispatch<3>(M, ex, ws, nslots, stream); break;
+        default: launch_down_oneshot_s1_dispatch<4>(M, ex, ws, nslots, stream); break;
+        }
+        const dim3 cgrid(kHid / 128, static_cast<unsigned>((M + kWarps - 1) / kWarps));
+        if (dn_part != nullptr) {
+            if (sup12_combine_64_enabled()) {
+                combine_shared_64_kernel<<<dim3(kHid / 128, static_cast<unsigned>(M)), 32, 0, stream>>>(
+                    ws.yrot, ws.wts, dn_part, dn_slices, dn_svh != nullptr ? dn_svh : ex.down.svh,
+                    ws.sh_gate, inj, X, kHid, M);
+            } else {
+                combine_shared_kernel<<<cgrid, kThreads, 0, stream>>>(
+                    ws.yrot, ws.wts, dn_part, dn_slices, dn_svh != nullptr ? dn_svh : ex.down.svh,
+                    y_shared, ws.sh_gate, inj, X, kHid, M);
+            }
+        } else {
+            combine_kernel<<<cgrid, kThreads, 0, stream>>>(ws.yrot, ws.wts, y_shared, ws.sh_gate,
+                                                           inj, X, kHid, M);
+        }
+        if (hipGetLastError() != hipSuccess) {
+            throw std::runtime_error("exl3_moe_down_combine_decode: s1 oneshot launch failed");
+        }
+        return;
+    }
     if (fuse_now && fuse_t1_shape_ok(ex, M) && split_k) {
         require(ws.down_part != nullptr && ws.xr_dn != nullptr && ws.fuse_ctr != nullptr,
                 "moe_down_combine_decode: fused path workspace missing");
@@ -4932,9 +5529,15 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, float* 
 #undef QWR_EXL3_DNF
         const dim3 cgrid(kHid / 128, static_cast<unsigned>((M + kWarps - 1) / kWarps));
         if (dn_part != nullptr) {
-            combine_shared_kernel<<<cgrid, kThreads, 0, stream>>>(
-                ws.yrot, ws.wts, dn_part, dn_slices, dn_svh != nullptr ? dn_svh : ex.down.svh,
-                y_shared, ws.sh_gate, inj, X, kHid, M);
+            if (sup12_combine_64_enabled()) {
+                combine_shared_64_kernel<<<dim3(kHid / 128, static_cast<unsigned>(M)), 32, 0, stream>>>(
+                    ws.yrot, ws.wts, dn_part, dn_slices, dn_svh != nullptr ? dn_svh : ex.down.svh,
+                    ws.sh_gate, inj, X, kHid, M);
+            } else {
+                combine_shared_kernel<<<cgrid, kThreads, 0, stream>>>(
+                    ws.yrot, ws.wts, dn_part, dn_slices, dn_svh != nullptr ? dn_svh : ex.down.svh,
+                    y_shared, ws.sh_gate, inj, X, kHid, M);
+            }
         } else {
             combine_kernel<<<cgrid, kThreads, 0, stream>>>(ws.yrot, ws.wts, y_shared, ws.sh_gate,
                                                            inj, X, kHid, M);

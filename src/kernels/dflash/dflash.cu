@@ -30,6 +30,108 @@ static_assert(8 * int(sizeof(float)) < kLdsBudget, "rmsnorm LDS");
 static_assert(2 * int(sizeof(float)) < kLdsBudget, "head norm LDS");
 
 // ---------------------------------------------------------------------------------------------
+// CITADEL I / Order II FUTURA: opt-in draft-engine fast path.
+//
+// QWR_W12_CITADEL_DFLASH=1 (or its alias QWR_W12_CD1_DFLASH_FAST=1) enables the two-row-per-warp
+// dp4a GEMV, the one-sync batched selector walk and the threshold-pruned tile merge below. Unset/0
+// keeps every legacy launch shape, grid and reduction order, so the default path stays
+// bit-identical (0/96 golden drift). Read once per process like the other QWR_* kernel gates.
+//
+// ---------------------------------------------------------------------------------------------
+// CITADEL I / Order II FUTURA (w12-ov1_df_accept): alpha-exact draft proposal.
+//
+// QWR_W12_OV1_DF_ACCEPT=1 (alias QWR_W12_OV1_DFACCEPT=1) replaces the legacy W5 q construction in
+// select_candidates_kernel() with the acceptance-optimal one. The verifier is unchanged: the target
+// p stays the exact temperature-1 (well, request-temperature) semantic top-20 and every acceptance
+// test is still min(1, p(d)/q(d)), so the emitted marginal is bit-exactly the deployed sampler's.
+// Only the PROPOSAL is built differently:
+//
+//   alpha(p, q) = sum_c min(p(c), q(c)) = 1 - TV(p, q) is maximised by q == p over p's support.
+//   The legacy path built q from the selector scores and then truncated it twice:
+//     * `kDflashDraftQCap` (20) -- harmless, it is the verifier's own support width;
+//     * `cfg.min_p` THEN `cfg.top_p` (dflash.cu W5 block) -- destructive. Those two knobs describe
+//       what the PLAIN sampler does to p; applying them again to q deletes proposal mass that p
+//       still owns, so every deleted candidate contributes min(p_c, 0) = 0 to alpha. With the
+//       chat defaults (min_p 0.05 / top_p 0.95) the draft throws away the exact tail it needs.
+//   Under the flag q keeps all `min(nsel, 20)` candidates with their exact selector mass, and the
+//   only remaining shaping knob is a temperature factor:
+//     QWR_DF_DRAFT_TEMP        float, default 0.80 -- temperature factor applied to the selector
+//                              scores RELATIVE to the request temperature (at the T=1.0 chats this
+//                              is 0.80 absolute). The selector score is a chain score, not a
+//                              calibrated logit, so its spread is mis-scaled; one knob recovers
+//                              that without touching the target.
+//     QWR_DF_DRAFT_TEMP_DECAY  float, default 0.0 -- slot i uses TEMP * (1 + DECAY * i). Deeper
+//                              slots are conditioned on the walk's own (possibly wrong) prefix, so
+//                              a positive decay flattens exactly those instead of sharpening them.
+//     QWR_DF_DRAFT_MASS        float, default 1.0 -- coverage floor for the exported q. 1.0 keeps
+//                              every candidate (no truncation at all); 0.2..0.999 is available for
+//                              sweep experiments only. A floor can never add alpha back, it can
+//                              only remove it, so the default is "keep all".
+//
+// A second fix rides along: the verifier's proposal contract requires ids distinct, probs strictly
+// positive, descending and normalised (head.h). A chain score with a wide spread underflows a tail
+// candidate to exactly 0.0f, which makes the whole slot's proposal a contract violation and throws
+// the slot away -- and the spread is widest exactly at the deep slots. The warp sort below encodes
+// prob in the key's high word, so `p > 0.0f` is filtered inside the key and a zero-probability
+// candidate can never enter the exported list.
+//
+// The per-slot build also stops serialising: one candidate per lane, the existing exact
+// warp_sort32_desc() (score descending, id ascending) replaces the thread-0 insertion sort, and
+// only the <= 20-entry truncation + inverse-CDF draw stays scalar.
+//
+// Default off: every legacy launch shape, reduction order and token stays bit-identical.
+inline float df_clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+inline float df_env_float(const char* name, float fallback) {
+    const char* e = std::getenv(name);
+    if (e == nullptr || *e == '\0') return fallback;
+    char* end = nullptr;
+    const float v = std::strtof(e, &end);
+    if (end == e) return fallback;
+    return v;
+}
+
+inline DfAcceptCfg df_accept_cfg() {
+    static const DfAcceptCfg cfg = [] {
+        auto flag = [](const char* e) { return e != nullptr && std::atoi(e) != 0; };
+        DfAcceptCfg c{};
+        c.on = flag(std::getenv("QWR_W12_OV1_DF_ACCEPT")) ||
+               flag(std::getenv("QWR_W12_OV1_DFACCEPT"));
+        c.temp       = 0.80f;
+        c.temp_decay = 0.0f;
+        c.mass       = 1.0f;
+        if (c.on) {
+            c.temp       = df_clampf(df_env_float("QWR_DF_DRAFT_TEMP", c.temp), 0.05f, 8.0f);
+            c.temp_decay = df_clampf(df_env_float("QWR_DF_DRAFT_TEMP_DECAY", c.temp_decay), 0.0f, 4.0f);
+            c.mass       = df_clampf(df_env_float("QWR_DF_DRAFT_MASS", c.mass), 0.2f, 1.0f);
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+inline bool df_citadel_fast() {
+    static const bool on = [] {
+        auto enabled = [](const char* e) { return e != nullptr && std::atoi(e) != 0; };
+        return enabled(std::getenv("QWR_W12_CITADEL_DFLASH")) ||
+               enabled(std::getenv("QWR_W12_CD1_DFLASH_FAST")) ||
+               // Order II FUTURA: the acceptance gate also unlocks the result-identical citadel
+               // kernels (two-row dp4a GEMV, one-sync selector, pruned tile merge) so one flag
+               // carries the whole draft-side package.
+               df_accept_cfg().on;
+    }();
+    return on;
+}
+// Output rows per warp for the dp4a draft GEMV. Two rows halve the block count (and therefore the
+// per-block activation re-quantisation) while keeping each lane's weight stream in flight. Small
+// projection widths (k_proj/v_proj, n = 256) keep one row per warp so the grid still fills the CUs.
+inline int df_gemv_rows_per_warp(const DFMat& w) {
+    if (!df_citadel_fast()) return 1;
+    return w.n >= 1024 ? 2 : 1;
+}
+
+// ---------------------------------------------------------------------------------------------
 // BF16 / vector helpers.
 __device__ __forceinline__ float bf2f(hip_bfloat16 v) { return float(v); }
 __device__ __forceinline__ hip_bfloat16 f2bf(float v) { return hip_bfloat16(v); }
@@ -485,90 +587,124 @@ __device__ __forceinline__ float df_pair_chunk(const DfFastCodes& w, const int* 
 }
 
 // Shared body: stage pass, dot every token, reduce, then hand the totals to `sink` (which runs in
-// lane 0 only) or store them.
-template <DFType QT>
+// lane 0 only) or store them. `RPW` output rows per warp: RPW == 1 is the legacy shape exactly;
+// RPW == 2 halves the block count so the per-block activation re-quantisation is amortised over
+// twice the weight stream (the dot/reduction order is unchanged, so results stay bit-identical).
+template <DFType QT, int RPW>
 __device__ __forceinline__ void df_pair_gemv(const std::uint8_t* __restrict__ w,
                                              const hip_bfloat16* __restrict__ x, int k, int n,
                                              int rows, std::uint32_t row_bytes, DfFastLds& s,
-                                             float (&acc)[kFastMaxRows]) {
+                                             float (&acc)[RPW][kFastMaxRows]) {
+    static_assert(RPW == 1 || RPW == 2, "df_pair_gemv supports 1 or 2 rows per warp");
     const int lane   = int(threadIdx.x) & 31;
     const int warp   = int(threadIdx.x) >> 5;
-    const int row    = int(blockIdx.x) * kFastWarps + warp;
+    const int row0   = int(blockIdx.x) * (kFastWarps * RPW) + warp * RPW;
     const int chunks = k >> 5;
-    const bool live  = row < n;
-    const std::uint8_t* wrow = w + std::size_t(row) * row_bytes;
+    bool live[RPW];
+    const std::uint8_t* wrow[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        live[r] = (row0 + r) < n;
+        wrow[r] = w + std::size_t(row0 + r) * row_bytes;
+    }
 
 #pragma unroll
-    for (int t = 0; t < kFastMaxRows; ++t) acc[t] = 0.0f;
+    for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+        for (int t = 0; t < kFastMaxRows; ++t) acc[r][t] = 0.0f;
+    }
 
     // Decode the next weight chunk while the current one is dotted: each pass used to have exactly
     // one 32-byte weight load in flight per lane, so the 128 dp4a of the previous pass could not
     // hide its DRAM latency. The decode is pure loads (no LDS, no arithmetic reordering), so the
     // dot result is bit-identical.
-    DfFastCodes q0{};
-    if (live && lane < chunks) q0 = df_decode_fast<QT>(wrow, lane);
+    DfFastCodes q0[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        q0[r] = DfFastCodes{};
+        if (live[r] && lane < chunks) q0[r] = df_decode_fast<QT>(wrow[r], lane);
+    }
 
     for (int c0 = 0; c0 < chunks; c0 += kFastBlocks) {
         const int nb = min(kFastBlocks, chunks - c0);
         __syncthreads();
-        DfFastCodes nq{};
-        if (live && c0 + kFastBlocks + lane < chunks) {
-            nq = df_decode_fast<QT>(wrow, c0 + kFastBlocks + lane);
+        DfFastCodes nq[RPW];
+        const bool prefetch = c0 + kFastBlocks + lane < chunks;
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            nq[r] = DfFastCodes{};
+            if (live[r] && prefetch) nq[r] = df_decode_fast<QT>(wrow[r], c0 + kFastBlocks + lane);
         }
         df_stage_pair<(QT == DFType::Q4_0) || (QT == DFType::Q4_K)>(x, k, rows, c0 * 32, nb, s);
         __syncthreads();
-        if (live && lane < nb) {
+        if (lane < nb) {
 #pragma unroll
             for (int t = 0; t < kFastMaxRows; ++t) {
                 if (t < rows) {
                     const int slot = (t * nb + lane) * kFastStride;
-                    acc[t] += df_pair_chunk<QT>(q0, s.q1 + slot, s.q2 + slot, s.d[t * nb + lane],
-                                                s.s[t * nb + lane]);
+                    const float dd = s.d[t * nb + lane];
+                    const float ss = s.s[t * nb + lane];
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        if (live[r]) {
+                            acc[r][t] += df_pair_chunk<QT>(q0[r], s.q1 + slot, s.q2 + slot, dd, ss);
+                        }
+                    }
                 }
             }
         }
-        q0 = nq;
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) q0[r] = nq[r];
     }
 
 #pragma unroll
-    for (int t = 0; t < kFastMaxRows; ++t) {
-        if (t < rows) acc[t] = df_warp_sum(acc[t]);
+    for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+        for (int t = 0; t < kFastMaxRows; ++t) {
+            if (t < rows) acc[r][t] = df_warp_sum(acc[r][t]);
+        }
     }
 }
 
 // `dflash_gemv` / `dflash_gemv_bf16` / `dflash_gemv_bf16_strided`.
-template <DFType QT, bool BF16_OUT>
+template <DFType QT, bool BF16_OUT, int RPW>
 __global__ __launch_bounds__(kFastThreads) void gemv_pair_kernel(
     const std::uint8_t* __restrict__ w, const hip_bfloat16* __restrict__ x, int k, int n,
     int rows, std::uint32_t row_bytes, hip_bfloat16* bf_out, float* f_out, int out_stride) {
     __shared__ DfFastLds s;
-    float acc[kFastMaxRows];
-    df_pair_gemv<QT>(w, x, k, n, rows, row_bytes, s, acc);
+    float acc[RPW][kFastMaxRows];
+    df_pair_gemv<QT, RPW>(w, x, k, n, rows, row_bytes, s, acc);
     const int lane = int(threadIdx.x) & 31;
-    const int row  = int(blockIdx.x) * kFastWarps + (int(threadIdx.x) >> 5);
-    if (lane != 0 || row >= n) return;
+    const int row0 = int(blockIdx.x) * (kFastWarps * RPW) + (int(threadIdx.x) >> 5) * RPW;
+    if (lane != 0) return;
 #pragma unroll
-    for (int t = 0; t < kFastMaxRows; ++t) {
-        if (t < rows) {
-            const std::size_t o = std::size_t(t) * out_stride + row;
-            if constexpr (BF16_OUT) {
-                if (bf_out) bf_out[o] = f2bf(acc[t]);
-            } else {
-                if (f_out) f_out[o] = acc[t];
+    for (int r = 0; r < RPW; ++r) {
+        const int row = row0 + r;
+        if (row >= n) continue;
+#pragma unroll
+        for (int t = 0; t < kFastMaxRows; ++t) {
+            if (t < rows) {
+                const std::size_t o = std::size_t(t) * out_stride + row;
+                if constexpr (BF16_OUT) {
+                    if (bf_out) bf_out[o] = f2bf(acc[r][t]);
+                } else {
+                    if (f_out) f_out[o] = acc[r][t];
+                }
             }
         }
     }
 }
 
-// `dflash_gemv_epilogue` (the drafter's fused GR norm/down path).
+// `dflash_gemv_epilogue` (the drafter's fused GR norm/down path). Kept at one row per warp: it is
+// not on the DFlash2 draft hot loop.
 template <DFType QT>
 __global__ __launch_bounds__(kFastThreads) void gemv_pair_epi_kernel(
     const std::uint8_t* __restrict__ w, const hip_bfloat16* __restrict__ x, int k, int n,
     int rows, std::uint32_t row_bytes, int ep, void* out, float* __restrict__ inj,
     const hip_bfloat16* __restrict__ xn, int out_stride) {
     __shared__ DfFastLds s;
-    float acc[kFastMaxRows];
-    df_pair_gemv<QT>(w, x, k, n, rows, row_bytes, s, acc);
+    float acc[1][kFastMaxRows];
+    df_pair_gemv<QT, 1>(w, x, k, n, rows, row_bytes, s, acc);
     const int lane = int(threadIdx.x) & 31;
     const int row  = int(blockIdx.x) * kFastWarps + (int(threadIdx.x) >> 5);
     if (lane != 0 || row >= n) return;
@@ -576,7 +712,7 @@ __global__ __launch_bounds__(kFastThreads) void gemv_pair_epi_kernel(
 #pragma unroll
     for (int t = 0; t < kFastMaxRows; ++t) {
         if (t >= rows) continue;
-        const float total = acc[t];
+        const float total = acc[0][t];
         switch (static_cast<DFLinearEpilogue>(ep)) {
         case DFLinearEpilogue::StoreBf16:
             static_cast<hip_bfloat16*>(out)[std::size_t(t) * out_stride + row] = f2bf(total);
@@ -624,16 +760,33 @@ template <bool BF16_OUT>
 inline void df_launch_fast(const DFMat& w, const hip_bfloat16* x, std::int32_t rows,
                            hip_bfloat16* bf_out, float* f_out, std::int32_t out_stride,
                            hipStream_t stream) {
-    const unsigned grid = unsigned((w.n + kFastWarps - 1) / kFastWarps);
+    const int rpw     = df_gemv_rows_per_warp(w);
+    const int per     = kFastWarps * rpw;
+    const unsigned grid = unsigned((w.n + per - 1) / per);
     if (w.type == DFType::Q8_0) {
-        gemv_pair_kernel<DFType::Q8_0, BF16_OUT><<<grid, kFastThreads, 0, stream>>>(
-            w.data, x, w.k, w.n, rows, w.row_bytes, bf_out, f_out, out_stride);
+        if (rpw == 2) {
+            gemv_pair_kernel<DFType::Q8_0, BF16_OUT, 2><<<grid, kFastThreads, 0, stream>>>(
+                w.data, x, w.k, w.n, rows, w.row_bytes, bf_out, f_out, out_stride);
+        } else {
+            gemv_pair_kernel<DFType::Q8_0, BF16_OUT, 1><<<grid, kFastThreads, 0, stream>>>(
+                w.data, x, w.k, w.n, rows, w.row_bytes, bf_out, f_out, out_stride);
+        }
     } else if (w.type == DFType::Q4_K) {
-        gemv_pair_kernel<DFType::Q4_K, BF16_OUT><<<grid, kFastThreads, 0, stream>>>(
-            w.data, x, w.k, w.n, rows, w.row_bytes, bf_out, f_out, out_stride);
+        if (rpw == 2) {
+            gemv_pair_kernel<DFType::Q4_K, BF16_OUT, 2><<<grid, kFastThreads, 0, stream>>>(
+                w.data, x, w.k, w.n, rows, w.row_bytes, bf_out, f_out, out_stride);
+        } else {
+            gemv_pair_kernel<DFType::Q4_K, BF16_OUT, 1><<<grid, kFastThreads, 0, stream>>>(
+                w.data, x, w.k, w.n, rows, w.row_bytes, bf_out, f_out, out_stride);
+        }
     } else {
-        gemv_pair_kernel<DFType::Q4_0, BF16_OUT><<<grid, kFastThreads, 0, stream>>>(
-            w.data, x, w.k, w.n, rows, w.row_bytes, bf_out, f_out, out_stride);
+        if (rpw == 2) {
+            gemv_pair_kernel<DFType::Q4_0, BF16_OUT, 2><<<grid, kFastThreads, 0, stream>>>(
+                w.data, x, w.k, w.n, rows, w.row_bytes, bf_out, f_out, out_stride);
+        } else {
+            gemv_pair_kernel<DFType::Q4_0, BF16_OUT, 1><<<grid, kFastThreads, 0, stream>>>(
+                w.data, x, w.k, w.n, rows, w.row_bytes, bf_out, f_out, out_stride);
+        }
     }
     QWR_HIP_CHECK(hipGetLastError());
 }
@@ -770,6 +923,23 @@ __global__ __launch_bounds__(256) void capture_tap_kernel(const float* __restric
                                  base[2 * kDflashHidden + d] + base[3 * kDflashHidden + d]);
         dst[d] = hip_bfloat16(m);
     }
+}
+
+// QWR_W12_ASC_DFLASH_INF: capture the learned post-mix hidden instead of the uniform 0.25
+// four-stream mean. ws.mix_bf16 is exactly what the simulator consumed at the same layer
+// (H128(x * attn_gr.suh) * svh), so the drafter sees the representation it was trained on.
+// Pure row copy: no arithmetic, so the master tap path is untouched when this is not called.
+__global__ __launch_bounds__(256) void capture_tap_bf16_kernel(const hip_bfloat16* __restrict__ mix,
+                                                              int row_offset, int slot,
+                                                              hip_bfloat16* __restrict__ feat) {
+    const int out_t = int(blockIdx.x);
+    const int tid   = int(threadIdx.x);
+    // kDflashHidden = 2048 bf16 = 256 int4: one vector per thread, fully coalesced.
+    const int4* src = reinterpret_cast<const int4*>(
+        mix + std::size_t(row_offset + out_t) * kDflashHidden);
+    int4* dst = reinterpret_cast<int4*>(feat + std::size_t(out_t) * (kDflashNumTaps * kDflashHidden) +
+                                        std::size_t(slot) * kDflashHidden);
+    dst[tid] = src[tid];
 }
 
 // 2. Plain BF16 RMSNorm over [T][2048].
@@ -1006,7 +1176,7 @@ __global__ __launch_bounds__(256) void swa_split_kernel(
     const hip_bfloat16* __restrict__ v_block, const hip_bfloat16* __restrict__ k_ring,
     const hip_bfloat16* __restrict__ v_ring, const std::int32_t* __restrict__ frontier_dev,
     std::int32_t B, std::int32_t sliding_window, std::int32_t ring_mask, bool is_causal,
-    float* __restrict__ split_ws) {
+    float* __restrict__ split_ws, bool fast) {
     const int split_id = int(blockIdx.x);
     const int kv_h     = int(blockIdx.y);
     const int q_pair   = int(blockIdx.z);
@@ -1050,8 +1220,8 @@ __global__ __launch_bounds__(256) void swa_split_kernel(
     }
     float o00 = 0, o01 = 0, o02 = 0, o03 = 0, m0 = -INFINITY, l0 = 0.0f;
     float o10 = 0, o11 = 0, o12 = 0, o13 = 0, m1 = -INFINITY, l1 = 0.0f;
-    __shared__ hip_bfloat16 s_k[kAttnTileKeys][kDflashHeadDim];
-    __shared__ hip_bfloat16 s_v[kAttnTileKeys][kDflashHeadDim];
+    __shared__ __align__(16) hip_bfloat16 s_k[kAttnTileKeys][kDflashHeadDim];
+    __shared__ __align__(16) hip_bfloat16 s_v[kAttnTileKeys][kDflashHeadDim];
     const int load_tk  = int(threadIdx.x) >> 4;
     const int load_dim = (int(threadIdx.x) & 15) * 8;
     for (std::int32_t p0 = k_begin; p0 < k_end; p0 += kAttnTileKeys) {
@@ -1077,14 +1247,42 @@ __global__ __launch_bounds__(256) void swa_split_kernel(
             const int tk_begin = max(0, my_lo - p0);
             const int tk_end   = min(count, my_hi - p0 + 1);
             for (int tk = tk_begin; tk < tk_end; ++tk) {
-                const float kf0 = float(s_k[tk][lane * 4 + 0]);
-                const float kf1 = float(s_k[tk][lane * 4 + 1]);
-                const float kf2 = float(s_k[tk][lane * 4 + 2]);
-                const float kf3 = float(s_k[tk][lane * 4 + 3]);
+                // QWR_W12_CITADEL_DFLASH: one 8-byte LDS load per head-dim quad instead of four
+                // 2-byte loads (same values, same order), and the two warp reductions are
+                // interleaved so their shuffle chains overlap. Both keep every fp add identical.
+                float kf0, kf1, kf2, kf3;
+                float vf0, vf1, vf2, vf3;
+                if (fast) {
+                    const uint2 kv = *reinterpret_cast<const uint2*>(&s_k[tk][lane * 4]);
+                    const uint2 vv = *reinterpret_cast<const uint2*>(&s_v[tk][lane * 4]);
+                    const auto* kb = reinterpret_cast<const hip_bfloat16*>(&kv);
+                    const auto* vb = reinterpret_cast<const hip_bfloat16*>(&vv);
+                    kf0 = float(kb[0]); kf1 = float(kb[1]);
+                    kf2 = float(kb[2]); kf3 = float(kb[3]);
+                    vf0 = float(vb[0]); vf1 = float(vb[1]);
+                    vf2 = float(vb[2]); vf3 = float(vb[3]);
+                } else {
+                    kf0 = float(s_k[tk][lane * 4 + 0]);
+                    kf1 = float(s_k[tk][lane * 4 + 1]);
+                    kf2 = float(s_k[tk][lane * 4 + 2]);
+                    kf3 = float(s_k[tk][lane * 4 + 3]);
+                    vf0 = float(s_v[tk][lane * 4 + 0]);
+                    vf1 = float(s_v[tk][lane * 4 + 1]);
+                    vf2 = float(s_v[tk][lane * 4 + 2]);
+                    vf3 = float(s_v[tk][lane * 4 + 3]);
+                }
                 float d0 = fmaf(qr00, kf0, fmaf(qr01, kf1, fmaf(qr02, kf2, qr03 * kf3)));
                 float d1 = fmaf(qr10, kf0, fmaf(qr11, kf1, fmaf(qr12, kf2, qr13 * kf3)));
-                d0 = df_warp_sum(d0);
-                d1 = df_warp_sum(d1);
+                if (fast) {
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        d0 += __shfl_xor(d0, off);
+                        d1 += __shfl_xor(d1, off);
+                    }
+                } else {
+                    d0 = df_warp_sum(d0);
+                    d1 = df_warp_sum(d1);
+                }
                 const float m0n = fmaxf(m0, d0);
                 const float a0  = (m0 == -INFINITY) ? 0.0f : __expf(m0 - m0n);
                 const float w0  = __expf(d0 - m0n);
@@ -1093,10 +1291,6 @@ __global__ __launch_bounds__(256) void swa_split_kernel(
                 const float a1  = (m1 == -INFINITY) ? 0.0f : __expf(m1 - m1n);
                 const float w1  = __expf(d1 - m1n);
                 l1 = fmaf(l1, a1, w1); m1 = m1n;
-                const float vf0 = float(s_v[tk][lane * 4 + 0]);
-                const float vf1 = float(s_v[tk][lane * 4 + 1]);
-                const float vf2 = float(s_v[tk][lane * 4 + 2]);
-                const float vf3 = float(s_v[tk][lane * 4 + 3]);
                 o00 = fmaf(o00, a0, w0 * vf0); o01 = fmaf(o01, a0, w0 * vf1);
                 o02 = fmaf(o02, a0, w0 * vf2); o03 = fmaf(o03, a0, w0 * vf3);
                 o10 = fmaf(o10, a1, w1 * vf0); o11 = fmaf(o11, a1, w1 * vf1);
@@ -1242,7 +1436,7 @@ __global__ __launch_bounds__(256) void topk16_stage2_kernel(
     const unsigned long long* __restrict__ tile_ws, std::int32_t num_tiles,
     const std::int32_t* __restrict__ id_map, const float* __restrict__ supp_logits,
     const std::int32_t* __restrict__ supp_ids, const std::int32_t* __restrict__ supp_count_dev,
-    float* __restrict__ out_vals, std::int32_t* __restrict__ out_ids) {
+    float* __restrict__ out_vals, std::int32_t* __restrict__ out_ids, bool prune) {
     const int row  = int(blockIdx.x);
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
@@ -1250,8 +1444,18 @@ __global__ __launch_bounds__(256) void topk16_stage2_kernel(
         tile_ws + std::int64_t(row) * num_tiles * kDflashSelectorTopK;
     unsigned long long top16 = 0ull;
     for (int t = warp; t < num_tiles; t += 8) {
-        const unsigned long long cand = (lane < 16) ? row_tiles[t * kDflashSelectorTopK + lane] : 0ull;
-        top16 = warp_merge_top16(top16, cand, lane);
+        const unsigned long long cand =
+            (lane < kDflashSelectorTopK) ? row_tiles[t * kDflashSelectorTopK + lane] : 0ull;
+        // QWR_W12_CITADEL_DFLASH: per-tile blocks are written sorted descending, so lane 0 is the
+        // tile maximum and the running 16th largest (lane 15) is a hard cut. A tile whose max
+        // cannot beat it cannot contribute to the row top-16, so the bitonic merge is skipped --
+        // identical result, and most tiles short-circuit once the running list is warm.
+        bool take = true;
+        if (prune) {
+            const unsigned long long th = __shfl(top16, kDflashSelectorTopK - 1);
+            take = __shfl(cand, 0) > th;
+        }
+        if (take) top16 = warp_merge_top16(top16, cand, lane);
     }
     __shared__ unsigned long long smem[8][16];
     if (lane < 16) smem[warp][lane] = top16;
@@ -1314,7 +1518,7 @@ __global__ __launch_bounds__(256) void topk16_stage2_kernel(
 __global__ __launch_bounds__(256) void topk32_stage2_kernel(
     const unsigned long long* __restrict__ tile_ws, std::int32_t num_tiles,
     const std::int32_t* __restrict__ id_map, float* __restrict__ out_vals,
-    std::int32_t* __restrict__ out_ids) {
+    std::int32_t* __restrict__ out_ids, bool prune) {
     const int row  = int(blockIdx.x);
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
@@ -1324,7 +1528,14 @@ __global__ __launch_bounds__(256) void topk32_stage2_kernel(
     for (int t = warp; t < num_tiles; t += 8) {
         const unsigned long long cand =
             (lane < kDflashSelectorTopK) ? row_tiles[t * kDflashSelectorTopK + lane] : 0ull;
-        top32 = warp_merge_top32(top32, cand, lane);
+        // Same hard cut as the top-16 merge: top32 stays sorted descending in all 32 lanes, so the
+        // running minimum (lane 31) bounds any tile that could still place.
+        bool take = true;
+        if (prune) {
+            const unsigned long long th = __shfl(top32, kDflashDraftSupportMax - 1);
+            take = __shfl(cand, 0) > th;
+        }
+        if (take) top32 = warp_merge_top32(top32, cand, lane);
     }
     __shared__ unsigned long long smem[8][kDflashDraftSupportMax];
     smem[warp][lane] = top32;
@@ -1387,14 +1598,21 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
     const std::int32_t* __restrict__ anchor_dev, const std::int32_t* __restrict__ frontier_dev,
     const std::uint32_t* __restrict__ seq_dev, const SamplingConfig* __restrict__ cfg_ptr,
     std::int32_t slots, std::int32_t* __restrict__ drafts,
-    DraftDistribution* __restrict__ dists, std::int32_t support) {
+    DraftDistribution* __restrict__ dists, std::int32_t support, bool fast, DfAcceptCfg ac) {
     const int r     = int(threadIdx.x);
     const int lane  = r & 31;
     const int warp  = r >> 5;
-    __shared__ float red[8];
+    (void)ac;
+    __shared__ float red[8][kDflashDraftSupportMax];
     __shared__ float scores[kDflashDraftSupportMax];
     __shared__ std::int32_t s_pred;
     __shared__ std::int32_t s_cids[kDflashDraftSupportMax];
+    // QWR_W12_OV1_DF_ACCEPT: warp-sorted candidate list for the alpha-exact q.
+    static_assert(kDflashDraftSupportMax <= 32,
+                  "the warp q-build maps one candidate per lane (32-wide wavefront)");
+    __shared__ std::int32_t s_order[kDflashDraftSupportMax];
+    __shared__ float s_ordprob[kDflashDraftSupportMax];
+    __shared__ float s_ordtotal;
     const SamplingConfig cfg = *cfg_ptr;
     const bool greedy        = !(cfg.temperature > 0.0f);
     const std::int32_t frontier = *frontier_dev;
@@ -1433,17 +1651,103 @@ __global__ __launch_bounds__(256) void select_candidates_kernel(
             const auto* q = reinterpret_cast<const std::int8_t*>(p + 2);
             float acc = pg * (d * float(q[elem]));
             acc = df_warp_sum(acc);
-            if (lane == 0) red[warp] = acc;
+            // QWR_W12_CITADEL_DFLASH: each warp owns red[warp][c], so the whole candidate list is
+            // gathered back-to-back (memory-level parallelism) with a single shared sync per slot.
+            // r == 0 still sums warps 0..7 in order, so the fused score is bit-identical to the
+            // per-candidate sync walk below.
+            if (fast) {
+                if (lane == 0) red[warp][c] = acc;
+            } else {
+                if (lane == 0) red[warp][0] = acc;
+                __syncthreads();
+                if (r == 0) {
+                    float dot = 0.0f;
+                    for (int w = 0; w < 8; ++w) dot += red[w][0];
+                    scores[c] = topk_vals[i * stride + c] + dot;
+                }
+                __syncthreads();
+            }
+        }
+        if (fast) {
             __syncthreads();
             if (r == 0) {
-                float dot = 0.0f;
-                for (int w = 0; w < 8; ++w) dot += red[w];
-                scores[c] = topk_vals[i * stride + c] + dot;
+                for (int c = 0; c < nsel; ++c) {
+                    float dot = 0.0f;
+                    for (int w = 0; w < 8; ++w) dot += red[w][c];
+                    scores[c] = topk_vals[i * stride + c] + dot;
+                }
             }
             __syncthreads();
         }
 
-        if (r == 0) {
+        // ---- QWR_W12_OV1_DF_ACCEPT: alpha-exact draft q -------------------------------------
+        // alpha(p, q) = sum_c min(p_c, q_c) is maximised by q == p over the verifier's own support
+        // (the semantic top-20). No min_p / top_p / top_k truncation: those describe what the plain
+        // sampler does to p, and re-applying them to q deletes proposal mass that p still owns.
+        // The only remaining shaping knob is the temperature factor (flag block at the top of file).
+        bool ovl_done = false;
+        if constexpr (Wide) {
+            if (ac.on && !greedy) {
+                ovl_done = true;
+                if (r < kDflashDraftSupportMax) {
+                    const int c = lane;   // one candidate per lane (candidate list <= warp width)
+                    float sv    = (c < nsel) ? scores[c] : -INFINITY;
+                    if (c < nsel && cfg.token_counts != nullptr &&
+                        (cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f)) {
+                        const int cc = cfg.token_counts[s_cids[c]];
+                        if (cc > 0) sv -= cfg.presence_penalty + cfg.frequency_penalty * float(cc);
+                    }
+                    const float mx   = df_warp_max(sv);
+                    const float temp = ac.temp * (1.0f + ac.temp_decay * float(i)) * cfg.temperature;
+                    const float p    = (c < nsel) ? __expf((sv - mx) / temp) : 0.0f;
+                    // The key carries the probability in its high word, so the existing exact
+                    // warp sort yields "probability descending, token id ascending" and `p > 0` is a
+                    // hard filter: a zero-probability entry would violate the verifier's positivity
+                    // contract (head.h) and discard the whole slot's proposal.
+                    unsigned long long key = (c < nsel && p > 0.0f) ? df_order_key(p, c) : 0ull;
+                    key                    = warp_sort32_desc(key, lane);
+                    const float total      = df_warp_sum((c < nsel) ? p : 0.0f);
+                    s_order[lane]          = (key != 0ull) ? df_key_id(key) : -1;
+                    s_ordprob[lane]        = (key != 0ull) ? df_key_score(key) : 0.0f;
+                    if (lane == 0) s_ordtotal = total;
+                }
+                __syncthreads();
+                if (r == 0) {
+                    const int cap      = nsel < kQCap ? nsel : kQCap;
+                    const float target = ac.mass * s_ordtotal;
+                    int n              = 0;
+                    float cum          = 0.0f;
+                    for (int j = 0; j < cap; ++j) {
+                        if (s_order[j] < 0) break;
+                        cum += s_ordprob[j];
+                        n = j + 1;
+                        if (cum >= target) break;
+                    }
+                    if (n < 1) n = 1;
+                    float ssum = 0.0f;
+                    for (int j = 0; j < n; ++j) ssum += s_ordprob[j];
+                    const float inv = (ssum > 0.0f) ? (1.0f / ssum) : 1.0f;
+                    const float u   = df_uniform(cfg.seed, frontier + 1 + i, kSamplePurposeDraft, seq);
+                    float cdf       = 0.0f;
+                    int pick        = n - 1;
+                    for (int j = 0; j < n; ++j) {
+                        cdf += s_ordprob[j] * inv;
+                        if (u < cdf) { pick = j; break; }
+                    }
+                    if (dists) {
+                        dists[i].n = n;
+                        for (int j = 0; j < n; ++j) {
+                            dists[i].ids[j]   = s_cids[s_order[j]];
+                            dists[i].probs[j] = s_ordprob[j] * inv;
+                        }
+                    }
+                    const std::int32_t chosen = s_cids[s_order[pick]];
+                    drafts[i]                 = chosen;
+                    s_pred                    = chosen;
+                }
+            }
+        }
+        if (!ovl_done && r == 0) {
             int best = 0;
             if (greedy) {
                 float bs = scores[0];
@@ -1828,6 +2132,15 @@ void dflash_capture_tap(const float* X_streams, std::int32_t T, std::int32_t row
     capture_tap_kernel<<<unsigned(count), 256, 0, stream>>>(X_streams, row_offset, slot, feat_out);
     QWR_HIP_CHECK(hipGetLastError());
 }
+void dflash_capture_tap_bf16(const hip_bfloat16* mix, std::int32_t T, std::int32_t row_offset,
+                             std::int32_t slot, hip_bfloat16* feat_out, hipStream_t stream) {
+    const std::int32_t count = T - row_offset;
+    if (count <= 0 || mix == nullptr || feat_out == nullptr) return;
+    if (slot < 0 || slot >= kDflashNumTaps) return;
+    if (kDflashHidden != 2048) return;  // int4-per-thread copy assumes the 2048-wide tap
+    capture_tap_bf16_kernel<<<unsigned(count), 256, 0, stream>>>(mix, row_offset, slot, feat_out);
+    QWR_HIP_CHECK(hipGetLastError());
+}
 void dflash_rmsnorm_bf16(const hip_bfloat16* x, const hip_bfloat16* w, std::int32_t T, float eps,
                          hip_bfloat16* out, hipStream_t stream) {
     if (T <= 0) return;
@@ -1889,9 +2202,20 @@ void dflash_swa_attention(const hip_bfloat16* q, const hip_bfloat16* k_block,
                           bool is_causal, hip_bfloat16* attn_out, float* split_ws,
                           hipStream_t stream) {
     if ((ring_cap & (ring_cap - 1)) != 0) throw std::invalid_argument("ring_cap must be power of 2");
+    // QWR_DF_NONCAUSAL=1 (default 0): A/B the in-block attention mask. The GGUF metadata bit
+    // "dflash.attention.causal" decides whether a draft-block row may see the later rows of its own
+    // block; a block-diffusion drafter is trained either way and the deeper slots are the ones whose
+    // context the mask changes the most (row b sees b-1 earlier mask rows under the causal mask and
+    // all B-1 under the bidirectional one, so the flag is the direct test of the deep-slot cliff).
+    // Unset/0 keeps the metadata value and every legacy launch bit-identical.
+    static const bool kForceBidir = [] {
+        const char* e = std::getenv("QWR_DF_NONCAUSAL");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    const bool causal = is_causal && !kForceBidir;
     swa_split_kernel<<<dim3(kDflashAttnSplits, kDflashKvHeads, 4), 256, 0, stream>>>(
         q, k_block, v_block, k_ring, v_ring, frontier_dev, B, sliding_window, ring_cap - 1,
-        is_causal, split_ws);
+        causal, split_ws, df_citadel_fast());
     QWR_HIP_CHECK(hipGetLastError());
     swa_merge_kernel<<<dim3(kDflashQHeads, unsigned(B)), 32, 0, stream>>>(split_ws, attn_out);
     QWR_HIP_CHECK(hipGetLastError());
@@ -1905,7 +2229,7 @@ void dflash_topk16(const float* logits, std::int32_t rows, std::int32_t vocab,
     QWR_HIP_CHECK(hipGetLastError());
     topk16_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(
         tile_ws, kDflashTopkTiles, id_map, supp_logits, supp_ids, supp_count_dev, out_vals,
-        out_ids);
+        out_ids, df_citadel_fast());
     QWR_HIP_CHECK(hipGetLastError());
 }
 void dflash_topk16_merge(const unsigned long long* tile_ws, std::int32_t rows,
@@ -1913,7 +2237,8 @@ void dflash_topk16_merge(const unsigned long long* tile_ws, std::int32_t rows,
                          hipStream_t stream) {
     if (rows <= 0 || num_tiles <= 0) return;
     topk16_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(
-        tile_ws, num_tiles, nullptr, nullptr, nullptr, nullptr, out_vals, out_ids);
+        tile_ws, num_tiles, nullptr, nullptr, nullptr, nullptr, out_vals, out_ids,
+        df_citadel_fast());
     QWR_HIP_CHECK(hipGetLastError());
 }
 void dflash_topk32_merge(const unsigned long long* tile_ws, std::int32_t rows,
@@ -1922,7 +2247,7 @@ void dflash_topk32_merge(const unsigned long long* tile_ws, std::int32_t rows,
     if (rows <= 0 || num_tiles <= 0) return;
     if (num_tiles < 2) throw std::invalid_argument("dflash_topk32_merge: num_tiles must be >= 2");
     topk32_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(tile_ws, num_tiles, nullptr, out_vals,
-                                                             out_ids);
+                                                             out_ids, df_citadel_fast());
     QWR_HIP_CHECK(hipGetLastError());
 }
 void dflash_topk32(const float* logits, std::int32_t rows, std::int32_t vocab,
@@ -1937,10 +2262,12 @@ void dflash_topk32(const float* logits, std::int32_t rows, std::int32_t vocab,
     QWR_HIP_CHECK(hipGetLastError());
     if (support == kDflashDraftSupportMax) {
         topk32_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(tile_ws, kDflashTopkTiles, id_map,
-                                                                 out_vals, out_ids);
+                                                                 out_vals, out_ids,
+                                                                 df_citadel_fast());
     } else {
         topk16_stage2_kernel<<<unsigned(rows), 256, 0, stream>>>(
-            tile_ws, kDflashTopkTiles, id_map, nullptr, nullptr, nullptr, out_vals, out_ids);
+            tile_ws, kDflashTopkTiles, id_map, nullptr, nullptr, nullptr, out_vals, out_ids,
+            df_citadel_fast());
     }
     QWR_HIP_CHECK(hipGetLastError());
 }
@@ -1965,9 +2292,11 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               DraftDistribution* dists_out, hipStream_t stream) {
     select_candidates_kernel<false><<<1, 256, 0, stream>>>(
         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
-        slots, drafts_out, dists_out, kDflashSelectorTopK);
+        slots, drafts_out, dists_out, kDflashSelectorTopK, df_citadel_fast(), df_accept_cfg());
     QWR_HIP_CHECK(hipGetLastError());
 }
+
+bool dflash_accept_enabled() { return df_accept_cfg().on; }
 
 void dflash_select_candidates_topk(const float* topk_vals, const std::int32_t* topk_ids,
                                    std::int32_t support, const float* g_proj,
@@ -1985,7 +2314,7 @@ void dflash_select_candidates_topk(const float* topk_vals, const std::int32_t* t
     // therefore reproduces dflash_select_candidates() bit-for-bit even with a 32-wide list.
     select_candidates_kernel<true><<<1, 256, 0, stream>>>(
         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
-        slots, drafts_out, dists_out, support);
+        slots, drafts_out, dists_out, support, df_citadel_fast(), df_accept_cfg());
     QWR_HIP_CHECK(hipGetLastError());
 }
 

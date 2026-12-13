@@ -333,6 +333,25 @@ void exl3_qsa_kvi_sup7(const Bf16* x, std::int32_t tokens, const Exl3Weight& wk,
                        const Exl3Weight& wv, const Exl3Weight& widx, Bf16* out_k, Bf16* out_v,
                        Bf16* out_idx, void* workspace, std::size_t workspace_bytes,
                        hipStream_t stream);
+
+// QWR_SUP8_GDN_QKVZ=1 (default OFF): fuses GDN w.qkv (n=8192) || w.z (n=4096) across all 30 GDN
+// layers into 1 paired rot_rows launch + 1 96-CTA fused gemv_rows+out_had launch for T = 2..6
+// (cuts 180 -> 60 launches/rd, zero partial buffer DRAM traffic, single ws.mix_bf16 read).
+void exl3_gdn_qkvz_sup8(const Bf16* x, std::int32_t tokens, const Exl3Weight& wqkv,
+                        const Exl3Weight& wz, Bf16* out_qkvz, std::int32_t out_ld,
+                        void* workspace, std::size_t workspace_bytes, hipStream_t stream);
+
+// QWR_SUP8_GR_UPMIX=1 (default OFF): fuses gr.up EXL3 GEMV (k=256, n=8192, slices=1) + out_had +
+// GrMix + F32->BF16 into ONE launch across all 80 GR mixes/round for T = 2..6 (eliminates 80
+// WDDM launches/rd + 20.5 MB part_up traffic + 10.2 MB dead ws.gr_up writes).
+void exl3_gr_up_mix_sup8(const std::uint16_t* xr_up, std::int32_t tokens, const Exl3Weight& w_up,
+                         const float* xn, Bf16* mix_out, hipStream_t stream);
+
+// QWR_SUP11_GR_UPMIX=1 (default OFF): 64-CTA (16 dchunk x 4 stream) single-pass gr.up + had128 +
+// sigmoid*xn + L2-hot 4-stream reduce -> mix_out. Reads w_up 1x across all T tokens (fixes sup8's
+// Tx weight re-read) and eliminates 80 launches + part_up DRAM traffic across all 80 GR blocks.
+void exl3_gr_up_mix_sup11(const std::uint16_t* xr_up, std::int32_t tokens, const Exl3Weight& w_up,
+                          const float* xn, float* gr_scratch, Bf16* mix_out, hipStream_t stream);
 // T=1 pair-decode GEMV opt-in (QWR_EXL3_GEMV_PAIR=1; alias QWR_GEMV_DWORD=1): the T=1 GEMV reads
 // each lane's field from two (bits <= 4) or two aligned dwordx2 (bits 5..8) trellis loads and
 // replaces the 64-bit state extraction with constant 32-bit funnels; the quad reduce uses DPP

@@ -507,7 +507,7 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hip
 void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, std::int32_t gate_ld,
                          hip_bfloat16* q_idx, float* inj, const float* x_mtp,
                          const StepOutDev* out, float* x_ar, hipStream_t s, bool tree4 = false,
-                         const StepScratch* scratch = nullptr);
+                         const StepScratch* scratch = nullptr, std::int32_t tree_base = 3);
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
                      std::int32_t slot, hipStream_t s);
 
@@ -537,6 +537,13 @@ void step_tree4_sibling_sample(const kernels::DraftDistribution* q0, const std::
                                const std::int32_t* position,
                                const kernels::SamplingConfig* config, std::int32_t* out_id,
                                hipStream_t s);
+
+// Two additional root-level siblings from q0 without extra MTP passes:
+// d0_b ~ q0 \ {d0_a}, d0_c ~ q0 \ {d0_a, d0_b}.
+void step_tree6_siblings_sample(const kernels::DraftDistribution* q0,
+                                const std::int32_t* exclude_a, const std::int32_t* position,
+                                const kernels::SamplingConfig* config, std::int32_t* out_b,
+                                std::int32_t* out_c, hipStream_t s);
 
 // PLE conv-state fold for a tree round: n = clamp(*n_commit, 0, max_commit) rows of c_record are
 // committed. branch_mode == 0 folds rows [0, n) exactly like ple_fold; branch_mode == 1 folds

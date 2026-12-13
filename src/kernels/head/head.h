@@ -250,6 +250,21 @@ void speculative_accept_tree4(const float* logits, const std::int32_t* drafts,
                               const DraftDistribution* qpair,
                               const SpeculativeSamplingOptions* options = nullptr);
 
+// QWR_MTP_TREE6 (default OFF): exact acceptance for the 6-wide depth-3 + 3-root-sibling tree
+//   slot 0 = root/anchor at p0, slot 1 = d0_a at p0+1, slot 2 = d1_a at p0+2, slot 3 = d2_a at p0+3,
+//   slot 4 = d0_b at p0+1, slot 5 = d0_c at p0+1
+// drafts = [d0_a, d1_a, d2_a, d0_b, d0_c]; qpair[0..2] = [q0, q1, q2].
+// branch_mode: 0 = chain [0..a] (up to 4 tokens), 1 = [0, 4] (d0_b + bonus), 2 = [0, 5] (d0_c + bonus).
+void speculative_accept_tree6(const float* logits, const std::int32_t* drafts,
+                              const std::int32_t* base_position, std::int32_t token_domain,
+                              const SamplingConfig* config, std::int32_t* length,
+                              std::int32_t* anchor, std::int32_t* licensed_tokens,
+                              std::int32_t* licensed_count, std::int32_t* accepted,
+                              std::int32_t* branch_mode, void* workspace,
+                              std::size_t workspace_bytes, hipStream_t stream,
+                              const DraftDistribution* qpair,
+                              const SpeculativeSamplingOptions* options = nullptr);
+
 void mtp_prepare_next_round(const std::int32_t* verify_ids, std::int32_t k,
                             const std::int32_t* next_anchor, const std::int32_t* accepted,
                             const std::int32_t* updated_frontier,

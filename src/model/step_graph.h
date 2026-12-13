@@ -77,6 +77,7 @@ public:
     [[nodiscard]] bool dflash() const noexcept { return dflash_; }
     // Number of MTP drafts produced per round (QWR_MTP_K, clamped to [1, kMtpDrafts]).
     [[nodiscard]] std::int32_t mtp_k() const noexcept { return mtp_k_; }
+    [[nodiscard]] std::int32_t dflash_slots() const noexcept { return dflash_slots_; }
 
     void set_sampling(const kernels::SamplingConfig& config);
     StepResult first_token(std::int32_t length);
@@ -113,6 +114,10 @@ private:
     // distinct draws from one MTP distribution (no extra MTP layer) and the verifier accepts against
     // the target's per-column distributions. mtp_k_ becomes 3 so the round verifies at T=4.
     bool tree4_ = false;
+    // QWR_MTP_TREE6=1 (default OFF): exact T=6 depth-3 + 3-root-sibling native MTP tree.
+    // Slots [0=anchor, 1=d0_a, 2=d1_a, 3=d2_a, 4=d0_b, 5=d0_c]. mtp_k_ becomes 5.
+    bool tree6_ = false;
+    std::int32_t dflash_slots_ = kernels::kDflashDraftSlots;
     // QWR_W12_MOON_SHORTHEAD=1 keeps the target verify on the full dims::kVocab head but runs the
     // draft-only lm_head over the first `draft_vocab_` rows (QWR_DRAFT_VOCAB, default 32768, rounded
     // down to 128). 0 means the master full-vocabulary draft path.

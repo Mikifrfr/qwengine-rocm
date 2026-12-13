@@ -19,6 +19,7 @@
 #include "kernels/moe/moe_dot.cuh"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -34,10 +35,44 @@ constexpr int kPreUpGrid  = kMoeInter / kPreRows;    // 8 row tiles (I = 512)
 constexpr int kPreDnGrid  = kMoeHidden / kPreRows;   // 32 row tiles (H = 2048)
 
 // ------------------------------------------------------------------------------------- topk
+// QWR_MOE_EQ4_K=<1..7> (default 8 = OFF, bit-identical): Ebing & Glavas EMNLP 2026 Eq. 4
+// expert pruning: keeps top-r weights rescaled by (sum_r / sum_8) = sel_w[k] / sum_8,
+// drops k >= active_k (idx = -1, wts = 0) so dedup/rot/up/down/combine skip them.
+int env_moe_eq4_k() {
+    static const int val = []() {
+        const char* v = std::getenv("QWR_MOE_EQ4_K");
+        if (v == nullptr || *v == '\0') return kMoeTopK;
+        const int k = std::atoi(v);
+        return (k >= 1 && k < kMoeTopK) ? k : kMoeTopK;
+    }();
+    return val;
+}
+float env_moe_eq4_mass() {
+    static const float val = []() {
+        const char* v = std::getenv("QWR_MOE_EQ4_MASS");
+        if (v == nullptr || *v == '\0') return 1.0f;
+        const float m = std::strtof(v, nullptr);
+        return (m > 0.0f && m < 1.0f) ? m : 1.0f;
+    }();
+    return val;
+}
+int env_moe_eq4_mink() {
+    static const int val = []() {
+        const float m = env_moe_eq4_mass();
+        if (m >= 1.0f) return kMoeTopK;
+        const char* v = std::getenv("QWR_MOE_EQ4_MINK");
+        if (v == nullptr || *v == '\0') return 2;
+        const int k = std::atoi(v);
+        return (k >= 1 && k <= kMoeTopK) ? k : 2;
+    }();
+    return val;
+}
+
 __global__ void __launch_bounds__(kPreWarps * 32) moe_prefill_topk_kernel(
     const float* __restrict__ logits, std::int32_t ld, const float* __restrict__ shared_logits,
     std::int32_t T, std::int32_t* __restrict__ idx, float* __restrict__ wts,
-    std::int32_t* __restrict__ counts, float* __restrict__ sh_gate) {
+    std::int32_t* __restrict__ counts, float* __restrict__ sh_gate, std::int32_t active_k,
+    std::int32_t min_k = kMoeTopK, float eq4_mass = 1.0f) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int t    = static_cast<int>(blockIdx.x) * kPreWarps + warp;
@@ -105,13 +140,19 @@ __global__ void __launch_bounds__(kPreWarps * 32) moe_prefill_topk_kernel(
 #pragma unroll
         for (int k = 0; k < kMoeTopK; ++k) wsum += sel_w[k];
         const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
+        float cum = 0.0f;
 #pragma unroll
         for (int k = 0; k < kMoeTopK; ++k) {
-            idx[static_cast<std::size_t>(t) * kMoeTopK + k] = sel_e[k];
-            wts[static_cast<std::size_t>(t) * kMoeTopK + k] = sel_w[k] * inv_w;
+            const float wn  = sel_w[k] * inv_w;
+            const bool keep = (k < active_k) && (k < min_k || cum < eq4_mass);
+            if (keep) cum += wn;
+            const int eid   = keep ? sel_e[k] : -1;
+            const float ew  = keep ? wn : 0.0f;
+            idx[static_cast<std::size_t>(t) * kMoeTopK + k] = eid;
+            wts[static_cast<std::size_t>(t) * kMoeTopK + k] = ew;
             // Decode does not consume the prefill work-list counts; nullptr skips both the
             // atomic (whose order does not affect idx/wts) and the caller's 256-entry memset.
-            if (counts != nullptr) atomicAdd(counts + sel_e[k], 1);
+            if (counts != nullptr && eid >= 0) atomicAdd(counts + eid, 1);
         }
         float gate = 1.0f;
         if (shared_logits != nullptr) {
@@ -422,7 +463,7 @@ void moe_route_prefill(const float* router_logits, std::int32_t router_ld,
             "moe_route_prefill: memset failed");
     const int tw = (T + kPreWarps - 1) / kPreWarps;
     moe_prefill_topk_kernel<<<tw, kPreWarps * 32, 0, stream>>>(
-        router_logits, router_ld, shared_logits, T, idx, wts, counts, sh_gate);
+        router_logits, router_ld, shared_logits, T, idx, wts, counts, sh_gate, kMoeTopK);
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("moe_route_prefill: launch failed");
     }
@@ -440,7 +481,8 @@ void moe_route_topk(const float* router_logits, std::int32_t router_ld,
     // atomicAdd: idx/wts/sh_gate are bit-identical to moe_route_prefill for the same logits.
     const int tw = (T + kPreWarps - 1) / kPreWarps;
     moe_prefill_topk_kernel<<<tw, kPreWarps * 32, 0, stream>>>(
-        router_logits, router_ld, shared_logits, T, idx, wts, nullptr, sh_gate);
+        router_logits, router_ld, shared_logits, T, idx, wts, nullptr, sh_gate,
+        env_moe_eq4_k(), env_moe_eq4_mink(), env_moe_eq4_mass());
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("moe_route_topk: launch failed");
     }
@@ -466,7 +508,7 @@ void moe_prefill(const std::uint16_t* x_bf16, const float* router_logits, std::i
 
     const int tw = (T + kPreWarps - 1) / kPreWarps;
     moe_prefill_topk_kernel<<<tw, kPreWarps * 32, 0, stream>>>(
-        router_logits, router_ld, shared_logits, T, ws.idx, ws.wts, ws.counts, ws.sh_gate);
+        router_logits, router_ld, shared_logits, T, ws.idx, ws.wts, ws.counts, ws.sh_gate, kMoeTopK);
     moe_prefill_route_kernel<<<1, 256, 0, stream>>>(ws.idx, T, ws);
 
     const int max_tiles = moe_prefill_max_tiles(T);
