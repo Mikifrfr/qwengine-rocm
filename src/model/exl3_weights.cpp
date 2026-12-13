@@ -840,8 +840,29 @@ void bind_mixer(Binder& b, const std::string& prefix, Exl3MixerWeights& mixer) {
                                    dims::kStreamHidden * dims::kGrLowRank);
 }
 
+void bind_mtp(Binder& b, Exl3Weights& w) {
+    Exl3MtpWeights& mtp = w.mtp();
+    mtp.present         = true;
+    mtp.fc_embedding    = bind_bf16_view(b, "mtp.fc_embedding.weight",
+                                         dims::kHidden * dims::kHidden);
+    mtp.fc_hidden       = bind_bf16_view(b, "mtp.fc_hidden.weight",
+                                         dims::kHidden * dims::kHidden);
+    mtp.enorm           = bind_f32_view(b, "mtp.pre_fc_norm_embedding.weight", dims::kHidden, true);
+    mtp.hnorm           = bind_f32_view(b, "mtp.pre_fc_norm_hidden.weight", dims::kStreamHidden, true);
+    bind_mixer(b, "mtp.hyper_connection_mixer.", mtp.mixer);
+    bind_layer(b, "mtp.layers.0.", true, mtp.layer);
+}
+
 void bind_all(const io::SafetensorsSet& set, Binder& b, const Exl3ModelMeta& meta,
               const Exl3WeightsOptions& options, Exl3Weights& w) {
+    // Both planning and upload must use the same order. WDDM can demote the
+    // tail of the cold slab. Prefer spilling embedding rows to the MTP experts
+    // read twice per round. Mode 2 keeps the decoder offsets fixed as a control.
+    static const int placement = [] {
+        const char* v = std::getenv("QWR_ASTRA_RESIDENT");
+        return v ? std::atoi(v) : 0;
+    }();
+    if (options.include_mtp && placement == 1) bind_mtp(b, w);
     for (int i = 0; i < dims::kLayers; ++i) {
         Exl3LayerWeights& layer = w.layer(i);
         bind_layer(b, "model.language_model.layers." + std::to_string(i) + ".", dims::is_qsa_layer(i),
@@ -855,6 +876,7 @@ void bind_all(const io::SafetensorsSet& set, Binder& b, const Exl3ModelMeta& met
     w.lm_head() = bind_exl3_plain(b, "lm_head");
     require_dims(w.lm_head(), dims::kHidden, dims::kVocab, "lm_head");
 
+    if (options.include_mtp && placement == 2) bind_mtp(b, w);
     const io::StTensorInfo& embed = b.get("model.language_model.embed_tokens.weight");
     if (embed.dtype != io::StDtype::BF16) {
         fail("'" + embed.name + "' is not BF16");
@@ -874,18 +896,7 @@ void bind_all(const io::SafetensorsSet& set, Binder& b, const Exl3ModelMeta& met
     table.host_resident   = false;
     static_cast<void>(set);
 
-    if (options.include_mtp) {
-        Exl3MtpWeights& mtp = w.mtp();
-        mtp.present         = true;
-        mtp.fc_embedding    = bind_bf16_view(b, "mtp.fc_embedding.weight",
-                                             dims::kHidden * dims::kHidden);
-        mtp.fc_hidden       = bind_bf16_view(b, "mtp.fc_hidden.weight",
-                                             dims::kHidden * dims::kHidden);
-        mtp.enorm           = bind_f32_view(b, "mtp.pre_fc_norm_embedding.weight", dims::kHidden, true);
-        mtp.hnorm           = bind_f32_view(b, "mtp.pre_fc_norm_hidden.weight", dims::kStreamHidden, true);
-        bind_mixer(b, "mtp.hyper_connection_mixer.", mtp.mixer);
-        bind_layer(b, "mtp.layers.0.", true, mtp.layer);
-    }
+    if (options.include_mtp && placement != 1 && placement != 2) bind_mtp(b, w);
 }
 
 // ---------------------------------------------------------------------------------------------
