@@ -24,6 +24,14 @@
 #include <stdexcept>
 #include <vector>
 
+namespace qwr::kernels {
+// Defined in kernels/exl3/exl3_linear.cu. QWR_W12_MOON_SHORTHEAD lives in step_graph.h/forward.cpp,
+// and exl3.h is outside this change's scope, so the one extra entry point is declared here.
+void exl3_linear_cols(const Bf16* x, std::int32_t tokens, const Exl3Weight& w, std::int32_t n_cols,
+                      const LinearEpilogueParams& ep, void* workspace, std::size_t workspace_bytes,
+                      hipStream_t stream);
+}  // namespace qwr::kernels
+
 namespace qwr::model {
 namespace k = qwr::kernels;
 
@@ -567,6 +575,20 @@ void Forward::exl3_ple(const StepIo& io, hipStream_t s) {
     }
 }
 
+namespace {
+
+// QWR_W12_MB_ATTN_GDN_T8=1 (default OFF): fused GDN verify prologue (conv + gating + record in one
+// launch) for T = 2..8. Fixes the master path when unset or 0.
+bool attn_gdn_t8() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_W12_MB_ATTN_GDN_T8");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+}  // namespace
+
 void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
     Workspace& ws           = *ctx_.ws;
     ModelState& st          = *ctx_.state;
@@ -614,11 +636,20 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
                                 ws.core, s);
         break;
     case Pass::Verify:
-        k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(),
-                           st.gdn_records(), T, ws.conv_out, s);
-        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
-        k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(),
-                                st.gdn_records(), T, ws.core, s);
+        if (attn_gdn_t8() && T >= 2 && T <= 8) {
+            // QWR_W12_MB_ATTN_GDN_T8=1: conv + gating + record in one launch; the state tile is
+            // loaded once and stepped across all T columns in registers, and conv_out / g / beta
+            // never round-trip through VRAM. Every record plane the fold consumes is unchanged.
+            k::gdn_verify_fused(ws.qkvz, w.conv.data, ws.ab, w.A_log.data, w.dt_bias.data,
+                                st.gdn_pool(), gi, st.gdn_control(), st.gdn_records(), T, ws.core,
+                                s);
+        } else {
+            k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(),
+                               st.gdn_records(), T, ws.conv_out, s);
+            k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+            k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi,
+                                    st.gdn_control(), st.gdn_records(), T, ws.core, s);
+        }
         break;
     }
     mark(7);
@@ -831,6 +862,13 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
               dims::kStreamHidden, false, s);
 }
 
+// QWR_W12_INF_MTPGRAPH: defined in step_kernels.cu and declared in step_graph.h; forward.cpp does
+// not include step_graph.h, so the two entry points are re-declared here (same precedent as
+// exl3_linear_cols below).
+bool mtp_fc_rows_supported(std::int32_t groups, std::int32_t streams);
+void mtp_fc_rows(Bf16* out, const Bf16* x, std::int32_t groups, std::int32_t streams, const Bf16* w,
+                 std::int32_t n, std::int32_t k, hipStream_t s);
+
 void Forward::mtp_merge(const Exl3MtpWeights& m, const float* x_src, const StepIo& io,
                         hipStream_t s) {
     Workspace& ws        = *ctx_.ws;
@@ -843,11 +881,31 @@ void Forward::mtp_merge(const Exl3MtpWeights& m, const float* x_src, const StepI
     const EmbeddingTable& table = ctx_.exl3->embedding();
     k::embed_gather(table.data, table.type, dims::kHidden, io.tokens, T, nullptr, ws.emb, s);
     k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.enorm.data, ws.emb_n, s);
-    linear(bf16_weight(m.fc_embedding, dims::kHidden, dims::kHidden), ws.emb_n, T,
-           k::linear_store_bf16(ws.mtp_e), s);
+    // QWR_W12_INF_MTPGRAPH (default OFF): fc_embedding / fc_hidden are one BF16 matrix each applied to
+    // T (resp. T*kStreams) consecutive rows, and gemv_float_kernel re-reads the 8 MiB weight body once
+    // per row. The fused pass below keeps one weight sweep per matrix with the identical per-row
+    // accumulation order and warp tree, so mtp_e/mtp_h stay bit-identical. Unset/0 keeps the
+    // historical per-row launches untouched.
+    static const bool inf_mtpgraph = [] {
+        const char* v = std::getenv("QWR_W12_INF_MTPGRAPH");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const bool fused = inf_mtpgraph && mtp_fc_rows_supported(T, 1) &&
+                       mtp_fc_rows_supported(T, dims::kStreams);
+    if (fused) {
+        mtp_fc_rows(ws.mtp_e, ws.emb_n, T, 1, m.fc_embedding.data, dims::kHidden, dims::kHidden, s);
+    } else {
+        linear(bf16_weight(m.fc_embedding, dims::kHidden, dims::kHidden), ws.emb_n, T,
+               k::linear_store_bf16(ws.mtp_e), s);
+    }
     k::rmsnorm_bf16(x_src, T, dims::kStreamHidden, m.hnorm.data, ws.hid_n, s);
-    linear(bf16_weight(m.fc_hidden, dims::kHidden, dims::kHidden), ws.hid_n,
-           T * dims::kStreams, k::linear_store_bf16(ws.mtp_h), s);
+    if (fused) {
+        mtp_fc_rows(ws.mtp_h, ws.hid_n, T, dims::kStreams, m.fc_hidden.data, dims::kHidden,
+                    dims::kHidden, s);
+    } else {
+        linear(bf16_weight(m.fc_hidden, dims::kHidden, dims::kHidden), ws.hid_n,
+               T * dims::kStreams, k::linear_store_bf16(ws.mtp_h), s);
+    }
     k::mtp_merge_streams(ws.mtp_h, ws.mtp_e, T, ws.X_mtp, s);
 }
 
@@ -1226,6 +1284,17 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
                     std::chrono::duration<double, std::milli>(qh - qmid).count(),
                     std::chrono::duration<double, std::milli>(q1 - qh).count());
     }
+}
+
+// QWR_W12_MOON_SHORTHEAD: the MTP drafter's private lm_head over the first `n_cols` vocabulary
+// rows. The target verifier always keeps the full dims::kVocab head, so truncating the proposal
+// distribution q to a 128-multiple prefix is exact speculative sampling (q just stops proposing
+// ids the shortlist cannot score; the residual branch still covers the full target support).
+void lm_head_shortlist(const Exl3Weight& w, const Bf16* mix, std::int32_t rows, std::int32_t n_cols,
+                       float* logits, void* workspace, std::size_t workspace_bytes,
+                       hipStream_t s) {
+    k::exl3_linear_cols(mix, rows, exl3_view(w), n_cols, k::linear_store_f32(logits), workspace,
+                        workspace_bytes, s);
 }
 
 }  // namespace qwr::model

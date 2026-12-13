@@ -377,12 +377,38 @@ bool pair_decode_enabled() {
 // QSA k/v, indexer, GR). Those grids run 1-2 warps/SIMD, so the extra ~16 VGPR of four tiles in
 // flight costs no occupancy, and four tiles in flight attack the 65-116 GB/s latency chains.
 // Larger grids (QKV/O/head) keep the 2-deep prefetch and the 8-wave tier.
+// QWR_W12_RAIL_MIXBASE=1 (default OFF): master opt-in for the w12/mix GR stream split and the
+// deep-GEMV refill advance. Unset or 0 leaves every master launch untouched.
+bool rail_mixbase_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWR_W12_RAIL_MIXBASE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 bool deep_prefetch_enabled() {
     static const bool env = [] {
         const char* v = std::getenv("QWR_EXL3_T1_DEEP");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     return env || g_gemv_deep_force;
+}
+
+// W12 MTP batched verify: T = 2..4 rows share one trellis fetch/decode (and one weight stream)
+// per k tile. Default OFF, so the master GEMV dispatch is byte-for-byte unchanged unless this
+// reads 1. See gemv_rows_kernel below.
+bool verify_t4_enabled() {
+    static const bool env = [] {
+        // QWR_W12_MEGAMTP is the master opt-in for wide sampled MTP verify in serve: it implies the
+        // T = 2..4 batched weight-streaming verify because that kernel is the only shape fast enough
+        // to make K >= 2 pay for its read. Both are default OFF.
+        const char* m = std::getenv("QWR_W12_MEGAMTP");
+        if (m != nullptr && m[0] != '\0' && std::atoi(m) != 0) return true;
+        const char* v = std::getenv("QWR_W12_VERIFYT4");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
 }
 
 // xor 1 then xor 2 over the quad, without the ds_bpermute round trip of __shfl_xor. The add tree is
@@ -603,9 +629,177 @@ __global__ __launch_bounds__(kGemvWarps * 32) void gemv_pair_kernel(
     part_slice[col + 8] = acc1;
 }
 
+// --------------------------------------------- MTP batched verify (QWR_W12_VERIFYT4, T = 2..4)
+// The T-row verify of the MTP chain re-reads each dense weight tile once per row on the master
+// path only in the sense that the kernel geometry never widens: the same tile is decoded, then
+// dotted against Tokens rotated rows. This kernel keeps the tile in registers and applies it to
+// every row before advancing, and it replaces the generic lane_frags unpack with the two-word /
+// aligned-dword pair forms from gemv_pair_kernel. kt order, the f[0..3] fdot2 order and the
+// xor1/xor2 quad reduce tree are unchanged, so `part` is bit-identical to gemv_kernel<Tokens>.
+template <int bits, int Tokens>
+__global__ __launch_bounds__(kGemvWarps * 32) void gemv_rows_kernel(
+    const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
+    float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t kt_per_slice) {
+    static_assert(Tokens >= 2 && Tokens <= 4, "verify T4: rows 2..4");
+    constexpr int kWords = 8 * bits;
+    constexpr int D      = 2;  // two tiles in flight, as in the MoE verify strip loop
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int ntile = static_cast<int>(blockIdx.x) * kGemvWarps + warp;
+    if (ntile * 16 >= n) return;
+
+    const int g        = lane >> 2;
+    const int a        = lane & 3;
+    const int ntiles   = n >> 4;
+    const int slice    = static_cast<int>(blockIdx.y);
+    float* part_slice  = part + static_cast<std::size_t>(slice) * Tokens * n;
+
+    const int kt_total = k >> 4;
+    const int kt_begin = slice * kt_per_slice;
+    const int kt_end   = std::min(kt_total, kt_begin + kt_per_slice);
+    if (kt_begin >= kt_end) return;
+
+    float acc[Tokens][2];
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) acc[t][0] = acc[t][1] = 0.0f;
+
+    // One decoded tile feeds every row. The per-row kt order and fdot2 order match gemv_kernel.
+    auto dot = [&](int kt, const __half2 (&f)[4]) {
+        const int kbase = kt * 16 + 2 * a;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const __half* xrow = reinterpret_cast<const __half*>(xr) +
+                                 static_cast<std::size_t>(t) * k + kbase;
+            const __half2 xa = *reinterpret_cast<const __half2*>(xrow);
+            const __half2 xb = *reinterpret_cast<const __half2*>(xrow + 8);
+            acc[t][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[t][0], false);
+            acc[t][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[t][0], false);
+            acc[t][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[t][1], false);
+            acc[t][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[t][1], false);
+        }
+    };
+
+    const u32* tbase = reinterpret_cast<const u32*>(trellis);
+    const std::size_t tile_stride = static_cast<std::size_t>(ntiles) * kWords;
+    const u32* tile0 =
+        tbase + (static_cast<std::size_t>(kt_begin) * ntiles + ntile) * kWords;
+    const int avail = kt_end - kt_begin;
+    const u32* last = tile0 + static_cast<std::size_t>(avail - 1) * tile_stride;
+
+    if constexpr (bits <= 4) {
+        int i0, i1, sh;
+        exl3::lane_field_geom<bits>(lane, i0, i1, sh);
+        const u32* tp = tile0;
+        u32 c0[D], c1[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            c0[d] = src[i0];
+            c1[d] = src[i1];
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;  // >= D - 1 inside the main loop
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pd        = (D + d) <= lim ? (D + d) : lim;
+                const u32* src      = tp + static_cast<std::size_t>(pd) * tile_stride;
+                const u32 n0        = src[i0];
+                const u32 n1        = src[i1];
+                __half2 f[4];
+                exl3::lane_frags_pair<bits>(c0[d], c1[d], sh, f);
+                dot(kt + d, f);
+                c0[d] = n0;
+                c1[d] = n1;
+            }
+            tp += static_cast<std::size_t>(D) * tile_stride;
+        }
+        for (; kt < kt_end; ++kt) {
+            __half2 f[4];
+            exl3::lane_frags_pair<bits>(tp[i0], tp[i1], sh, f);
+            dot(kt, f);
+            tp += tile_stride;
+        }
+    } else {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;
+        auto load = [&](const u32* t, uint2& av, uint2& bv) {
+            av = *reinterpret_cast<const uint2*>(t + p);
+            bv = *reinterpret_cast<const uint2*>(t + q);
+        };
+        auto frags = [&](const uint2& av, const uint2& bv, __half2 (&f)[4]) {
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            u32 fw[3];
+            dword_field_words(w0, w1, w2, qsh, fw);
+            dword_field_frags<bits>(fw, f);
+        };
+        const u32* tp = tile0;
+        uint2 A[D], B[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            load(src, A[d], B[d]);
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pd        = (D + d) <= lim ? (D + d) : lim;
+                const u32* src      = tp + static_cast<std::size_t>(pd) * tile_stride;
+                uint2 An, Bn;
+                load(src, An, Bn);
+                __half2 f[4];
+                frags(A[d], B[d], f);
+                dot(kt + d, f);
+                A[d] = An;
+                B[d] = Bn;
+            }
+            tp += static_cast<std::size_t>(D) * tile_stride;
+        }
+        for (; kt < kt_end; ++kt) {
+            uint2 Av, Bv;
+            load(tp, Av, Bv);
+            __half2 f[4];
+            frags(Av, Bv, f);
+            dot(kt, f);
+            tp += tile_stride;
+        }
+    }
+
+    // Same xor 1 then xor 2 quad tree as the master path, for every row.
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        acc[t][0] += dpp_xor1(acc[t][0]);
+        acc[t][0] += dpp_xor2(acc[t][0]);
+        acc[t][1] += dpp_xor1(acc[t][1]);
+        acc[t][1] += dpp_xor2(acc[t][1]);
+    }
+    if (a != 0) return;
+
+    const int col = ntile * 16 + g;
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        float* dst = part_slice + static_cast<std::size_t>(t) * n + col;
+        dst[0]     = acc[t][0];
+        dst[8]     = acc[t][1];
+    }
+}
+
 // A5 P1: depth-4 prefetch over the unchanged legacy decode. Selected only for grids with <= 128
 // CTAs, where the extra VGPRs cannot cost an occupancy tier (these kernels run 1-2 warps/SIMD).
-template <int bits>
+template <int bits, bool advance>
 __global__ __launch_bounds__(kGemvWarps * 32) void gemv_deep_kernel(
     const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
     float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t kt_per_slice) {
@@ -658,7 +852,10 @@ __global__ __launch_bounds__(kGemvWarps * 32) void gemv_deep_kernel(
         const int lim = kt_end - 1 - kt;
 #pragma unroll
         for (int d = 0; d < D; ++d) {
-            const int pd = (D + d) <= lim ? D + d : lim;
+            // QWR_W12_RAIL_MIXBASE=1: tile0 stays at the slice origin, so the refill index must
+            // carry the tiles this CTA already consumed. The clamp still lands the last window on
+            // the last tile of the slice, and the dot order is unchanged.
+            const int pd = (advance ? kt - kt_begin : 0) + std::min(D + d, lim);
             const uint4 nxt = exl3::lane_words(
                 tile0 + static_cast<std::size_t>(pd) * tile_stride, wi);
             __half2 f[4];
@@ -1046,6 +1243,143 @@ __global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_kernel(
     }
 }
 
+// ------------------------------------------- W12 RAIL VERHEAD: streaming verify lm_head (T = 2..8)
+// QWR_W12_RAIL_VERHEAD (default OFF). The sampled-MTP verify reads the full 248320 x 2048 6-bit
+// head (381 MB) at T = 2..4 through gemm_prefill_kernel, and that kernel is a pure latency chain:
+// each k step decodes one tile, waits ~600 ns for its 192-byte trellis fetch, does one MMA, and
+// repeats 128 times. Measured 3.5-3.6 ms per round = 109 GB/s on a 624 GB/s card, i.e. the grid
+// (1940 CTAs x 8 warps) simply never keeps enough bytes in flight, and the same 381 MB stream
+// walks the 12-way-set 64 MB Infinity Cache so the 25 MB draft-only shortlist the drafter re-reads
+// every round is evicted for free.
+//
+// This kernel is gemm_prefill_kernel with two changes and no arithmetic change:
+//   * the four tile words a lane needs are loaded four k steps ahead into registers (D = 4), so
+//     each warp keeps 4 x 16 B x 32 lanes = 2 KiB in flight instead of 512 B;
+//   * those loads are non-temporal (evict-first / streaming), which lowers to a sc0 global load
+//     on gfx11: the head stream no longer allocates in the Infinity Cache, so the resident
+//     shortlist survives the verify.
+// The decode is exl3::lane_frags_from_words over the very same four words lane_frags would have
+// loaded (lane_states_words == lane_states, pinned by the repack selftest), and the kt order, the
+// sB staging, the ldmatrix pair and the mma_f32 order are unchanged, so `logits` is bit-identical
+// to the master wmma path.
+__device__ __forceinline__ std::uint32_t rail_ld_u32(const std::uint32_t* p) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+    return __builtin_nontemporal_load(p);
+#endif
+#endif
+    return *p;
+}
+
+// The four consecutive words lane_states / lane_frags would read, with the cyclic wrap folded in
+// (i0 may be -1 and i0 + 3 may pass the tile end, exactly as in lane_states).
+template <int bits>
+__device__ __forceinline__ void rail_load_tile(const std::uint32_t* __restrict__ tile,
+                                               std::int32_t lane, std::uint32_t (&w)[4]) {
+    constexpr std::int32_t kWords = 8 * bits;
+    const std::int32_t i          = (lane * 8 * bits + bits - 16) >> 5;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        std::int32_t idx = i + m;
+        if (idx < 0) idx += kWords;
+        if (idx >= kWords) idx -= kWords;
+        w[m] = rail_ld_u32(tile + idx);
+    }
+}
+
+template <int bits>
+__global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_rail_kernel(
+    const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
+    const __half* __restrict__ svh, std::int32_t k, std::int32_t n, std::int32_t rows,
+    LinearEpilogueParams ep, Exl3HeadChunk* __restrict__ head_chunks) {
+    __shared__ __align__(16) __half sB[kPrefillWarps][16][16];
+    __shared__ float sY[16][128];
+
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int col0   = static_cast<int>(blockIdx.x) * 128;
+    const int row0   = static_cast<int>(blockIdx.y) * 16;
+
+    constexpr int D        = 4;
+    constexpr std::int32_t kWords = 8 * bits;
+    const std::int32_t ntiles     = n >> 4;
+    const std::size_t stride      = static_cast<std::size_t>(ntiles) * kWords;
+    const std::uint32_t* base =
+        reinterpret_cast<const std::uint32_t*>(trellis) +
+        (static_cast<std::size_t>(col0 >> 4) + static_cast<std::size_t>(warp)) * kWords;
+
+    wmma::FragmentC acc{};
+    const int kt_end = k >> 4;
+
+    auto stage = [&](int kt, const __half2 (&f)[4]) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const __half2 hv = f[j >> 1];
+            sB[warp][exl3::tile_col(lane, j)][exl3::tile_row(lane, j)] =
+                (j & 1) ? __high2half(hv) : __low2half(hv);
+        }
+        __syncwarp();
+
+        wmma::FragmentAB<_Float16> fa;
+        wmma::FragmentAB<_Float16> fb;
+        wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sB[warp][0][0]), 16);
+        wmma::load_ldmatrix(
+            fb, reinterpret_cast<const _Float16*>(xr) + static_cast<std::size_t>(row0) * k + kt * 16,
+            k);
+        wmma::mma_f32(acc, fa, fb);
+        __syncwarp();
+    };
+
+    std::uint32_t W[D][4];
+#pragma unroll
+    for (int d = 0; d < D; ++d) {
+        const int kk = std::min(d, std::max(0, kt_end - 1));
+        rail_load_tile<bits>(base + static_cast<std::size_t>(kk) * stride, lane, W[d]);
+    }
+
+    int kb = 0;
+    for (; kb + D <= kt_end; kb += D) {
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            __half2 f[4];
+            exl3::lane_frags_from_words<bits>(W[d], lane, f);
+            const int nk = std::min(kb + D + d, kt_end - 1);
+            rail_load_tile<bits>(base + static_cast<std::size_t>(nk) * stride, lane, W[d]);
+            stage(kb + d, f);
+        }
+    }
+    for (int kt = kb; kt < kt_end; ++kt) {  // tail (kt_end % D), no pipelining
+        std::uint32_t w[4];
+        rail_load_tile<bits>(base + static_cast<std::size_t>(kt) * stride, lane, w);
+        __half2 f[4];
+        exl3::lane_frags_from_words<bits>(w, lane, f);
+        stage(kt, f);
+    }
+
+    wmma::store_c(&sY[0][warp * 16], 128, acc, lane);
+    __syncthreads();
+
+    const __half* sv = svh + col0;
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int r = warp * 2 + rr;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = sY[r][lane * 4 + i];
+        exl3::had128_wave_scaled(v, lane);
+        if (row0 + r >= rows) continue;
+        float y[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) y[i] = v[i] * __half2float(sv[lane * 4 + i]);
+        if (head_epilogue(ep, head_chunks, row0 + r, static_cast<std::int32_t>(blockIdx.x),
+                          static_cast<std::int32_t>(gridDim.x), col0, y, n)) {
+            continue;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) epi_store(ep, n, col0 + lane * 4 + i, row0 + r, y[i]);
+    }
+}
+
 // ------------------------------------------------------- weight-stationary prefill (128 x 128)
 // One block: up to 128 tokens x 128 output columns, eight waves, each wave owns 16 token rows.
 // The eight 16x16 weight tiles of a k step are decoded ONCE cooperatively (one wave per tile),
@@ -1314,10 +1648,16 @@ void check_epilogue(LinearEpilogue kind, const char* what) {
 
 template <int bits>
 void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight& w, float* part,
-                 hipStream_t stream) {
+                 hipStream_t stream, std::int32_t n_out = 0) {
     const int per    = gemv_kt_per_slice(w.n, w.k);
     const int slices = gemv_slices(w.n, w.k);
-    const dim3 grid(static_cast<unsigned>((w.n + kGemvColsPerBlock - 1) / kGemvColsPerBlock),
+    // n_out truncates the *launched* output-column range only. The kernel still steps the trellis
+    // with the full w.n (tile row stride) and the fp32 partials keep the full w.n plane stride, so
+    // every retained column is the bit-identical value of the full launch. QWR_W12_MOON_SHORTHEAD
+    // uses this for the draft-only head (the H128 output transform is per 128-column chunk, so a
+    // 128-multiple prefix is exact, not an approximation).
+    const int ncols = n_out > 0 ? n_out : w.n;
+    const dim3 grid(static_cast<unsigned>((ncols + kGemvColsPerBlock - 1) / kGemvColsPerBlock),
                     static_cast<unsigned>(slices));
 #define QWR_EXL3_GEMV(Tok)                                                                    \
     gemv_kernel<bits, Tok><<<grid, kGemvWarps * 32, 0, stream>>>(xr, w.trellis, part, w.k, w.n, \
@@ -1326,8 +1666,15 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
         const char* v = std::getenv("QWR_EXL3_T1_PREFETCH");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    const int ctas = static_cast<int>(grid.x) * static_cast<int>(grid.y);
+    // Kernel-family selection must match the *untruncated* launch so the retained columns keep the
+    // exact arithmetic (and kernel) of the full head; only the grid extent shrinks.
+    const int ctas = static_cast<int>((w.n + kGemvColsPerBlock - 1) / kGemvColsPerBlock) *
+                     static_cast<int>(slices);
     const bool deep = deep_prefetch_enabled() && ctas <= kGemvDeepMaxCtas;
+    const bool verify_t4 = verify_t4_enabled();
+#define QWR_EXL3_VERIFY(Tok)                                                                  \
+    gemv_rows_kernel<bits, Tok><<<grid, kGemvWarps * 32, 0, stream>>>(xr, w.trellis, part,     \
+                                                                     w.k, w.n, per)
     switch (tokens) {
     case 1:
         if (pair_decode_enabled() && deep) {
@@ -1340,8 +1687,13 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
                 xr, w.trellis, part, w.k, w.n, per);
         } else if (deep) {
             ++g_gemv_deep_launches;
-            gemv_deep_kernel<bits><<<grid, kGemvWarps * 32, 0, stream>>>(
-                xr, w.trellis, part, w.k, w.n, per);
+            if (rail_mixbase_enabled()) {
+                gemv_deep_kernel<bits, true><<<grid, kGemvWarps * 32, 0, stream>>>(
+                    xr, w.trellis, part, w.k, w.n, per);
+            } else {
+                gemv_deep_kernel<bits, false><<<grid, kGemvWarps * 32, 0, stream>>>(
+                    xr, w.trellis, part, w.k, w.n, per);
+            }
         } else if (t1_prefetch) {
             gemv_kernel<bits, 1, true><<<grid, kGemvWarps * 32, 0, stream>>>(
                 xr, w.trellis, part, w.k, w.n, tokens, per);
@@ -1350,9 +1702,15 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
                 xr, w.trellis, part, w.k, w.n, tokens, per);
         }
         break;
-    case 2: QWR_EXL3_GEMV(2); break;
-    case 3: QWR_EXL3_GEMV(3); break;
-    case 4: QWR_EXL3_GEMV(4); break;
+    case 2:
+        if (verify_t4) QWR_EXL3_VERIFY(2); else QWR_EXL3_GEMV(2);
+        break;
+    case 3:
+        if (verify_t4) QWR_EXL3_VERIFY(3); else QWR_EXL3_GEMV(3);
+        break;
+    case 4:
+        if (verify_t4) QWR_EXL3_VERIFY(4); else QWR_EXL3_GEMV(4);
+        break;
     case 5: QWR_EXL3_GEMV(5); break;
     case 6: QWR_EXL3_GEMV(6); break;
     // 7 rows uses the 8-row instantiation: the 7-row template spills (47 ms vs 7 ms at T=8 on
@@ -1360,20 +1718,25 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
     case 7: QWR_EXL3_GEMV(8); break;
     default: QWR_EXL3_GEMV(8); break;
     }
+#undef QWR_EXL3_VERIFY
 #undef QWR_EXL3_GEMV
 }
 
 void launch_out_had(const float* part, std::int32_t tokens, const Exl3Weight& w,
                     std::int32_t slices, const LinearEpilogueParams& ep, hipStream_t stream,
-                    Exl3HeadChunk* head_chunks = nullptr) {
-    const dim3 ogrid(static_cast<unsigned>(w.n / 128), static_cast<unsigned>(tokens));
+                    Exl3HeadChunk* head_chunks = nullptr, std::int32_t n_out = 0) {
+    // `n` stays the full head width: it is the row stride of the caller's logits and of the fp32
+    // partials. Only the number of 128-column chunks is shortened, and out_had's H128 + svh
+    // transform is confined to one chunk, so the prefix columns are bit-identical.
+    const std::int32_t ncols = n_out > 0 ? n_out : w.n;
+    const dim3 ogrid(static_cast<unsigned>(ncols / 128), static_cast<unsigned>(tokens));
     out_had_kernel<<<ogrid, 32, 0, stream>>>(part, w.svh, w.n, tokens, slices, ep, head_chunks);
 }
 
 template <int bits>
 void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
                   const LinearEpilogueParams& ep, void* workspace, hipStream_t stream,
-                  Exl3HeadChunk* head_chunks = nullptr) {
+                  Exl3HeadChunk* head_chunks = nullptr, std::int32_t n_out = 0) {
     static const int ws_min = [] {
         const char* v = std::getenv("QWR_EXL3_PREFILL_WS");
         return v != nullptr ? std::atoi(v) : 64;
@@ -1401,11 +1764,11 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
         const char* v = std::getenv("QWR_DFLASH_HEAD_WS");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    const bool ws = head_chunks == nullptr &&
+    const bool ws = n_out == 0 && head_chunks == nullptr &&
                     ((tokens >= ws_min && w.n >= ws_n_min) ||
                      (head_ws && ep.kind == LinearEpilogue::TopKTiles));
     const bool wmma =
-        !ws && (tokens >= wmma_min || (head_wmma && w.n >= 100000 && tokens >= 2));
+        n_out == 0 && !ws && (tokens >= wmma_min || (head_wmma && w.n >= 100000 && tokens >= 2));
     // Row padding is a prefill requirement only. The GEMV path (T <= 8) reads rows [0, tokens) and
     // nothing else, so it pads to `tokens`: the T <= 8 rot_rows used to launch 16 rows of which 15
     // only wrote zeros - 1024 single-warp CTAs and 240 KB of dead stores per GR down call at
@@ -1450,14 +1813,28 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
     if (wmma) {
         const dim3 grid(static_cast<unsigned>(w.n / 128),
                         static_cast<unsigned>(rows_pad / 16));
+        // W12 RAIL VERHEAD (default OFF): the T = 2..8 whole-head verify swaps the latency-bound
+        // gemm_prefill_kernel (one 192 B fetch, then one MMA, 128 times) for the four-deep
+        // non-temporal streaming variant. Same tile, same kt order, same mma order -> the logits
+        // are bit-identical; only when the fetch is issued changes. head_chunks != nullptr (the
+        // fused argmax head) keeps the master kernel, as does every prefill (tokens >= 9).
+        static const bool rail_verhead = [] {
+            const char* v = std::getenv("QWR_W12_RAIL_VERHEAD");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (rail_verhead && tokens >= 2 && tokens <= 8 && head_chunks == nullptr) {
+            gemm_prefill_rail_kernel<bits><<<grid, kPrefillThreads, 0, stream>>>(
+                xr, w.trellis, w.svh, w.k, w.n, tokens, ep, head_chunks);
+            return;
+        }
         gemm_prefill_kernel<bits><<<grid, kPrefillThreads, 0, stream>>>(xr, w.trellis, w.svh, w.k,
                                                                        w.n, tokens, ep, head_chunks);
         return;
     }
 
     const int slices = gemv_slices(w.n, w.k);
-    launch_gemv<bits>(xr, tokens, w, part, stream);
-    launch_out_had(part, tokens, w, slices, ep, stream, head_chunks);
+    launch_gemv<bits>(xr, tokens, w, part, stream, n_out);
+    launch_out_had(part, tokens, w, slices, ep, stream, head_chunks, n_out);
 }
 
 template <int bits>
@@ -1617,6 +1994,44 @@ void exl3_linear(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
     default: launch_dense<8>(x, tokens, w, ep, workspace, stream); break;
     }
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("exl3_linear: launch failed");
+}
+
+// QWR_W12_MOON_SHORTHEAD: StoreF32 dense projection over a 128-multiple prefix of the output
+// columns. Same kernels, same k-slice split, same H128/svh order as exl3_linear, only the
+// launched column count shrinks, so every written value is bit-identical to the full launch. The
+// caller already owns the full-width workspace (checked here against the untruncated w.n).
+void exl3_linear_cols(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
+                      std::int32_t n_cols, const LinearEpilogueParams& ep, void* workspace,
+                      std::size_t workspace_bytes, hipStream_t stream) {
+    if (tokens <= 0) return;
+    check_weight(w, "exl3_linear_cols");
+    check_epilogue(ep.kind, "exl3_linear_cols");
+    if (x == nullptr || ep.out == nullptr) {
+        throw std::invalid_argument("exl3_linear_cols: null buffer");
+    }
+    if (tokens > 8) {
+        throw std::invalid_argument("exl3_linear_cols: tokens must be in [1, 8]");
+    }
+    if (n_cols <= 0 || (n_cols % 128) != 0 || n_cols > w.n) {
+        throw std::invalid_argument("exl3_linear_cols: n_cols must be a 128-multiple of the head");
+    }
+    const std::size_t need = exl3_linear_workspace_bytes(w, tokens);
+    if (workspace == nullptr || workspace_bytes < need) {
+        throw std::invalid_argument("exl3_linear_cols: workspace too small");
+    }
+    switch (w.k_bits) {
+    case 1: launch_dense<1>(x, tokens, w, ep, workspace, stream, nullptr, n_cols); break;
+    case 2: launch_dense<2>(x, tokens, w, ep, workspace, stream, nullptr, n_cols); break;
+    case 3: launch_dense<3>(x, tokens, w, ep, workspace, stream, nullptr, n_cols); break;
+    case 4: launch_dense<4>(x, tokens, w, ep, workspace, stream, nullptr, n_cols); break;
+    case 5: launch_dense<5>(x, tokens, w, ep, workspace, stream, nullptr, n_cols); break;
+    case 6: launch_dense<6>(x, tokens, w, ep, workspace, stream, nullptr, n_cols); break;
+    case 7: launch_dense<7>(x, tokens, w, ep, workspace, stream, nullptr, n_cols); break;
+    default: launch_dense<8>(x, tokens, w, ep, workspace, stream, nullptr, n_cols); break;
+    }
+    if (hipGetLastError() != hipSuccess) {
+        throw std::runtime_error("exl3_linear_cols: launch failed");
+    }
 }
 
 std::size_t exl3_head_chunk_count(const Exl3Weight& w) {
@@ -2006,7 +2421,8 @@ int gemv_pair_selftest_impl() {
                 g_gemv_deep_force = deep;
                 const std::uint64_t pair_before = exl3_gemv_pair_launch_count();
                 const std::uint64_t deep_before = exl3_gemv_deep_launch_count();
-                exl3_linear(x.data(), tokens, w, linear_store_f32(static_cast<float*>(dout)), dws,
+                const Bf16* input = rail_mixbase_enabled() ? static_cast<const Bf16*>(dx) : x.data();
+                exl3_linear(input, tokens, w, linear_store_f32(static_cast<float*>(dout)), dws,
                             ws2, nullptr);
                 const bool took_pair = exl3_gemv_pair_launch_count() > pair_before;
                 const bool took_deep = exl3_gemv_deep_launch_count() > deep_before;
@@ -2108,7 +2524,8 @@ int gemv_pair_selftest_impl() {
                 g_gemv_pair_force = false;
                 g_gemv_deep_force = deep;
                 const std::uint64_t before = exl3_gemv_deep_launch_count();
-                exl3_linear(x.data(), 1, w, linear_store_f32(static_cast<float*>(dout)), dws, ws,
+                const Bf16* input = rail_mixbase_enabled() ? static_cast<const Bf16*>(dx) : x.data();
+                exl3_linear(input, 1, w, linear_store_f32(static_cast<float*>(dout)), dws, ws,
                             nullptr);
                 const bool took = exl3_gemv_deep_launch_count() > before;
                 g_gemv_deep_force = false;

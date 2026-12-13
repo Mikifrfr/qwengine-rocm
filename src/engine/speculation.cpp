@@ -517,8 +517,16 @@ SampledSpecDecision evaluate_sampled_spec(const SampledSpecConfig& config,
         d.active = false;
         return d;
     }
+    // QWR_W12_MEGAMTP: the offered width is the native MTP chain, not the adaptive probe result.
+    // The exact sampled verifier still couples every accept/reject to the target distribution, so
+    // widening here stays distribution-exact; only the *number* of offered columns changes. Default
+    // OFF keeps the adaptive clamp this policy was tuned on.
+    static const bool megamtp = [] {
+        const char* v = std::getenv("QWR_W12_MEGAMTP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
     int k = std::clamp(proposed_k, 0, limit);
-    if (telemetry_k >= 0) k = std::min(k, telemetry_k);
+    if (telemetry_k >= 0 && !megamtp) k = std::min(k, telemetry_k);
     if (k <= 0) {
         d.status = SampledSpecStatus::AcceptanceBound;
         return d;

@@ -689,12 +689,30 @@ void Engine::Impl::process(RequestState& rq) {
                     // Width adaptation uses the per-position acceptance observed on earlier
                     // sampled rounds. Only model drafts (DFlash/MTP, both SpecSource::Mtp) have
                     // an exact q; anything else falls back to the plain path.
-                    const int telemetry_k = choice.source == engine::SpecSource::Mtp
-                                                ? controller_->sampled_width(choice.k)
-                                                : -1;
+                    //
+                    // QWR_W12_MEGAMTP: the MTP chain already *is* a native K-step multi-token
+                    // prediction, and exact sampled verify licenses every one of its columns, so
+                    // offer the whole chain. Without this the adaptive probe had to climb from
+                    // K = 1 and the serving path never widened past the warmup width.
+                    static const bool megamtp = [] {
+                        const char* v = std::getenv("QWR_W12_MEGAMTP");
+                        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                    }();
+                    const int megamtp_k =
+                        (megamtp && mtp_available > 0)
+                            ? std::min({mtp_available, kmax, int(runner_->mtp_k())})
+                            : 0;
+                    const int telemetry_k =
+                        megamtp_k > 0 ? -1
+                                      : (choice.source == engine::SpecSource::Mtp
+                                             ? controller_->sampled_width(choice.k)
+                                             : -1);
+                    const engine::SpecSource proposed_source =
+                        megamtp_k > 0 ? engine::SpecSource::Mtp : choice.source;
+                    const int proposed_k = megamtp_k > 0 ? megamtp_k : choice.k;
                     const engine::SampledSpecDecision gated = engine::evaluate_sampled_spec(
                         sampled_spec_, sampled_caps, sampling.temperature, sampling.top_k,
-                        choice.source, choice.k, telemetry_k);
+                        proposed_source, proposed_k, telemetry_k);
                     if (gated.draft) {
                         choice.source = gated.source;
                         choice.k      = gated.k;

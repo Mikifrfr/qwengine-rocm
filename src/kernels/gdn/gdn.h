@@ -155,6 +155,18 @@ void gdn_recurrent_record(const hip_bfloat16* conv_out, const float* g, const fl
                           const GdnStepControl* control, const GdnRecords& records,
                           std::int32_t tokens, hip_bfloat16* core, hipStream_t stream);
 
+// QWR_W12_MB_ATTN_GDN_T8=1 (default OFF, T = 2..8): one fused launch that replaces the
+// gdn_conv_record + gdn_gating + gdn_recurrent_record prologue of a verify layer. Each CTA computes
+// the conv columns it owns, the gate of its value head, and then keeps its [16 v][128 k] state tile
+// in registers while it steps every column, so the state is read once and conv_out / g / beta are
+// never materialised. Writes the same conv / key / value / gate record planes (and core) with the
+// same values as the three-launch path, so gdn_fold is unchanged. `ab` is the raw ssm_beta_alpha
+// projection [T][64]; `tokens` is 2..16.
+void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float* ab,
+                      const float* ssm_a, const float* dt_bias, const GdnStatePool& pool,
+                      std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
+                      std::int32_t tokens, hip_bfloat16* core, hipStream_t stream);
+
 // One launch for all 30 layers: replays record columns [0, commit) from the source slot into the
 // destination slot (recurrent state, and conv history = tail3(old history || conv record)).
 // commit = 0 copies the source image. `width` is the record width of the step (1..16). `ctas` > 0

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -490,6 +491,69 @@ static __global__ void __launch_bounds__(kGrThreads)
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// QWR_W12_RAIL_MIXBASE=1: the four residual streams of the decode norm+rotate are fully
+// independent, but `gr_norm_rot_kernel` walks them serially inside ONE 1024-thread CTA (four block
+// reductions, then one 8192-wide rotate over 32 warps), so a T = 1..8 GR read leaves all but
+// `tokens` CUs idle for this stage. This variant keeps every per-stream reduction bit-identical
+// (same 1024-thread CTA, same `norm_streams` mapping d0 = tid * 2 and the same `block_sum<kGrWaves>`
+// tree) and splits the four streams over four CTAs, one per stream. The H128 rotate butterflies
+// never cross a 128-value chunk and each stream is 2048 = 16 * 128 values wide, so a per-stream CTA
+// rotates exactly the same chunks at the same global offsets: results are bit-identical.
+__device__ __forceinline__ void norm_stream_one(const float* __restrict__ xt,
+                                                const float* __restrict__ hc_norm,
+                                                float* __restrict__ dst,
+                                                hip_bfloat16* __restrict__ dst_bf16,
+                                                hip_bfloat16* __restrict__ s_bf16, float* s_red,
+                                                int tid) {
+    const int d0 = tid * kPerStream;
+    const float a = xt[d0];
+    const float b = xt[d0 + 1];
+    const float ss = hip::block_sum<kGrWaves>(fmaf(a, a, b * b), s_red);
+    const float r  = rsqrtf(ss * (1.0f / static_cast<float>(kHidden)) + dims::kRmsEps);
+    const float n0 = a * r * hc_norm[d0];
+    const float n1 = b * r * hc_norm[d0 + 1];
+    dst[d0]          = n0;
+    dst[d0 + 1]      = n1;
+    dst_bf16[d0]     = hip_bfloat16(n0);
+    dst_bf16[d0 + 1] = hip_bfloat16(n1);
+    s_bf16[d0]       = hip_bfloat16(n0);
+    s_bf16[d0 + 1]   = hip_bfloat16(n1);
+}
+
+static __global__ void __launch_bounds__(kGrThreads)
+    gr_norm_rot_stream_kernel(const float* __restrict__ x, const float* __restrict__ hc_norm,
+                              float* __restrict__ xn, hip_bfloat16* __restrict__ xn_bf16,
+                              const __half* __restrict__ suh, std::uint16_t* __restrict__ xr) {
+    __shared__ float s_red[kGrWaves];
+    __shared__ hip_bfloat16 s_xn[kHidden];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int t   = static_cast<int>(blockIdx.x);
+    const int s   = static_cast<int>(blockIdx.y);
+    const std::int64_t off =
+        static_cast<std::int64_t>(t) * kWidth + static_cast<std::int64_t>(s) * kHidden;
+    norm_stream_one(x + off, hc_norm + static_cast<std::int64_t>(s) * kHidden, xn + off,
+                    xn_bf16 + off, s_xn, s_red, tid);
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int c = warp; c < kHidden / 128; c += kGrWaves) {
+        const int local = c * 128 + lane * 4;
+        const int idx   = s * kHidden + local;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = bf16_to_float_d(s_xn[local + i]) * __half2float(suh[idx + i]);
+        }
+        exl3::had128_wave_scaled(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            xr[static_cast<std::int64_t>(t) * kWidth + idx + i] = gr_f16_bits(__float2half_rn(v[i]));
+        }
+    }
+}
+
 // out_had(down) + gr_inject_bf16 + gr_split_exl3 + rot_rows(up): one 256-thread block per token.
 // Warps 0-1 own the two 128-wide chunks of the 256-row down output (sum over slices, H128, svh,
 // silu, BF16 round, then the up rotate of their own chunk), warps 4-7 own the four inject rows.
@@ -740,6 +804,16 @@ void gr_split_exl3(const float* down_raw, const float* inject_raw, std::int32_t 
     QWR_HIP_CHECK(hipGetLastError());
 }
 
+// QWR_W12_RAIL_MIXBASE=1 (default OFF): master opt-in for the w12/mix GR stream split + the
+// deep-GEMV refill advance. Unset or 0 leaves every master launch untouched.
+bool rail_mixbase_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWR_W12_RAIL_MIXBASE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 void gr_norm_rot_exl3(const float* X, std::int32_t tokens, const float* hc_norm, float* Xn,
                       hip_bfloat16* Xn_bf16, const __half* down_suh, std::uint16_t* xr,
                       hipStream_t stream) {
@@ -751,8 +825,15 @@ void gr_norm_rot_exl3(const float* X, std::int32_t tokens, const float* hc_norm,
     require(aligned(X, 16) && aligned(hc_norm, 16) && aligned(Xn, 16) && aligned(Xn_bf16, 2) &&
                 aligned(down_suh, 2) && aligned(xr, 2),
             kOp, "pointers must be aligned");
-    gr_norm_rot_kernel<<<static_cast<unsigned>(tokens), kGrThreads, 0, stream>>>(
-        X, hc_norm, Xn, Xn_bf16, down_suh, xr);
+    // QWR_W12_RAIL_MIXBASE=1: split the four independent residual streams of the norm+rotate over
+    // four CTAs instead of running them serially in one. Bit-identical, see the kernel note.
+    if (rail_mixbase_enabled()) {
+        gr_norm_rot_stream_kernel<<<dim3(static_cast<unsigned>(tokens), kStreams), kGrThreads, 0,
+                                    stream>>>(X, hc_norm, Xn, Xn_bf16, down_suh, xr);
+    } else {
+        gr_norm_rot_kernel<<<static_cast<unsigned>(tokens), kGrThreads, 0, stream>>>(
+            X, hc_norm, Xn, Xn_bf16, down_suh, xr);
+    }
     QWR_HIP_CHECK(hipGetLastError());
 }
 

@@ -2,7 +2,9 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/common/math.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/warp.cuh"
 #include "kernels/common/top2.cuh"
 #include "kernels/head/sampling_device.cuh"
 #include "kernels/head/sampling_workspace.h"
@@ -338,7 +340,7 @@ __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
     StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
     const kernels::SamplingConfig* __restrict__ cfg,
     const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
-    int32_t slot) {
+    int32_t slot, int32_t fast_topk) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     logits = kernels::pdl_coherent(logits);
@@ -385,39 +387,81 @@ __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
     __shared__ std::int32_t sidx[kThreads];
     float vals[K];
     std::int32_t ids[K];
-    float prev = INFINITY;
-    std::int32_t prev_id = -1;
-    for (int k = 0; k < K; ++k) {
-        float bv = -INFINITY;
-        std::int32_t bi = vocab;
-        for (int i = tid; i < vocab; i += kThreads) {
-            const float v = adjusted(i);
-            if ((v < prev || (v == prev && i > prev_id)) && (v > bv || (v == bv && i < bi))) {
-                bv = v;
-                bi = i;
+    // QWR_W12_MOON_TREE16: the same exact top-20, but selected with one pass over the vocab and the
+    // zero-overhead warp bitonic merge the speculative verifier already uses, instead of K serial
+    // full-vocab scans (K = 20) plus K block reductions. Identical support/order (logit descending,
+    // lower id first), so the drawn draft token and the exported q are unchanged; only the cost
+    // drops. Default off: the master 20-pass loop below stays byte-identical.
+    if (fast_topk != 0 && K == 20) {
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        unsigned long long top20 = 0ull;
+        // Uniform trip count across the warp/block: warp-wide ballot/shfl inside the merge needs
+        // every lane to reach it, so out-of-range tail lanes contribute a zero key.
+        const int trips = (vocab + kThreads - 1) / kThreads;
+        for (int t = 0; t < trips; ++t) {
+            const int i = t * kThreads + tid;
+            const unsigned long long key =
+                (i < vocab) ? kernels::sampling_sort_key(adjusted(i), i) : 0ull;
+            top20 = kernels::sampling_warp_merge_top20_from32(top20, key, K, lane);
+        }
+        __shared__ unsigned long long warp_keys[kThreads / 32][K];
+        if (lane < K) warp_keys[warp][lane] = top20;
+        __syncthreads();
+        if (warp == 0) {
+            unsigned long long merged = (lane < K) ? warp_keys[0][lane] : 0ull;
+            for (int w = 1; w < kThreads / 32; ++w) {
+                const unsigned long long cand = (lane < K) ? warp_keys[w][lane] : 0ull;
+                merged = kernels::sampling_warp_merge_top20(merged, cand, lane);
+            }
+            if (lane < K) {
+                sval[lane] = kernels::sampling_key_float(merged);
+                sidx[lane] = kernels::sampling_key_index(merged);
             }
         }
-        sval[tid] = bv;
-        sidx[tid] = bi;
         __syncthreads();
-        for (int stride = kThreads / 2; stride; stride >>= 1) {
-            if (tid < stride) {
-                const float ov = sval[tid + stride];
-                const std::int32_t oi = sidx[tid + stride];
-                if (ov > sval[tid] || (ov == sval[tid] && oi < sidx[tid])) {
-                    sval[tid] = ov;
-                    sidx[tid] = oi;
+        if (tid == 0) {
+            for (int k = 0; k < K; ++k) {
+                vals[k] = sval[k];
+                ids[k]  = sidx[k];
+            }
+        }
+    } else {
+        float prev = INFINITY;
+        std::int32_t prev_id = -1;
+        for (int k = 0; k < K; ++k) {
+            float bv = -INFINITY;
+            std::int32_t bi = vocab;
+            for (int i = tid; i < vocab; i += kThreads) {
+                const float v = adjusted(i);
+                if ((v < prev || (v == prev && i > prev_id)) &&
+                    (v > bv || (v == bv && i < bi))) {
+                    bv = v;
+                    bi = i;
                 }
+            }
+            sval[tid] = bv;
+            sidx[tid] = bi;
+            __syncthreads();
+            for (int stride = kThreads / 2; stride; stride >>= 1) {
+                if (tid < stride) {
+                    const float ov = sval[tid + stride];
+                    const std::int32_t oi = sidx[tid + stride];
+                    if (ov > sval[tid] || (ov == sval[tid] && oi < sidx[tid])) {
+                        sval[tid] = ov;
+                        sidx[tid] = oi;
+                    }
+                }
+                __syncthreads();
+            }
+            prev    = sval[0];
+            prev_id = sidx[0];
+            if (tid == 0) {
+                vals[k] = prev;
+                ids[k]  = prev_id;
             }
             __syncthreads();
         }
-        prev    = sval[0];
-        prev_id = sidx[0];
-        if (tid == 0) {
-            vals[k] = prev;
-            ids[k]  = prev_id;
-        }
-        __syncthreads();
     }
     if (tid != 0) return;
     float mx = vals[0];
@@ -934,11 +978,17 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
                                const std::int32_t* position, bool force_sampled) {
     // `config` is DEVICE memory (the kernel copies it), so the host must not inspect its fields;
     // the kernel's own temperature check handles the greedy case defensively.
+    // QWR_W12_MOON_TREE16=1 replaces the draft sampler's 20 serial full-vocab top-20 scans with one
+    // pass + warp bitonic merge (identical support, token and exported q). Default off.
+    static const std::int32_t moon_tree16 = [] {
+        const char* v = std::getenv("QWR_W12_MOON_TREE16");
+        return (v != nullptr && std::atoi(v) != 0) ? std::int32_t{1} : std::int32_t{0};
+    }();
     if (config != nullptr && position != nullptr &&
         (force_sampled || step_spec_sampled_enabled())) {
         sampled_draft_advance_kernel<<<1, kThreads, 0, s>>>(
             logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position, dist,
-            slot);
+            slot, moon_tree16);
         QWR_HIP_CHECK(hipGetLastError());
         return;
     }
@@ -1068,6 +1118,124 @@ void step_log_softmax_gather(const float* logits, std::int32_t rows, std::int32_
     log_softmax_gather_kernel<<<unsigned(rows), 256, 0, s>>>(logits, vocab, ref_ids, K,
                                                             out_logprobs, out_argmax);
     QWR_HIP_CHECK(hipGetLastError());
+}
+
+// ---------------------------------------------------------------------------------------------
+// QWR_W12_INF_MTPGRAPH: MTP merge projection over a shared dense BF16 matrix.
+//
+// The MTP merge applies the same [kHidden][kHidden] BF16 matrix to `groups` consecutive rows:
+// T token rows for fc_embedding and T*kStreams residual-stream rows for fc_hidden (the merge keeps
+// the four streams of the target residual, so one token owns four rows). gemv_float_kernel walks
+// `for (t = 0; t < tokens; ++t)` and re-reads the whole weight body per row, so a wide verify pays
+// 4*T + T weight sweeps of 8 MiB inside one round of MTP drafting.
+//
+// This kernel keeps the same lane-strided accumulation (lane i, i+32, i+64, ...) and the same
+// butterfly warp reduction, but holds one accumulator per row so a single weight pass feeds every
+// row. Every output element is therefore bit-identical to the per-row launch it replaces: the
+// per-row add sequence, the warp_sum tree (warp_sum4 is documented as the identical pairwise tree
+// of four warp_sum calls) and the bf16_from_float store all match gemv_float_kernel + OutBf16.
+//
+// `streams` is 1 (one row per token) or 4 (the four residual streams of one token, which the
+// warp_sum4 tree reduces in six shuffles instead of twenty).
+
+namespace {
+
+constexpr int kMtpFcWarps    = 8;
+constexpr int kMtpFcThreads  = kMtpFcWarps * 32;
+constexpr int kMtpFcMaxGroup = 8;  // T <= kMtpDrafts + 1 == 8
+
+template <int G, int S>
+__launch_bounds__(kMtpFcThreads) __global__ void mtp_fc_rows_kernel(
+    const hip_bfloat16* __restrict__ w, const hip_bfloat16* __restrict__ x,
+    hip_bfloat16* __restrict__ out, std::int32_t k, std::int32_t n) {
+    static_assert(S == 1 || S == 4, "mtp_fc_rows: only the 1- and 4-stream groups exist");
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int row  = static_cast<int>(blockIdx.x) * kMtpFcWarps + warp;
+    if (row >= n) return;  // warp-uniform: one warp owns one output row
+    const hip_bfloat16* wr = w + static_cast<std::int64_t>(row) * k;
+    float acc[G * S];
+#pragma unroll
+    for (int j = 0; j < G * S; ++j) acc[j] = 0.0f;
+    for (std::int32_t i = lane; i < k; i += 32) {
+        const float wv = kernels::bf16_to_float_d(wr[i]);
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const std::int64_t r = static_cast<std::int64_t>(g) * S + s;
+                acc[g * S + s] += wv * kernels::bf16_to_float_d(x[r * k + i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if constexpr (S == 4) {
+            // Lanes 8*r..8*r+7 receive warp_sum(acc[g*4 + r]).
+            const float sum = kernels::warp_sum4(acc[g * 4], acc[g * 4 + 1], acc[g * 4 + 2],
+                                                 acc[g * 4 + 3], lane);
+            if ((lane & 7) == 0) {
+                const std::int64_t r = static_cast<std::int64_t>(g) * 4 + (lane >> 3);
+                out[r * n + row] = kernels::bf16_from_float(sum);
+            }
+        } else {
+            const float sum = kernels::warp_sum(acc[g]);
+            if (lane == 0) {
+                out[static_cast<std::int64_t>(g) * n + row] = kernels::bf16_from_float(sum);
+            }
+        }
+    }
+}
+
+template <int G, int S>
+void launch_mtp_fc(const hip_bfloat16* w, const hip_bfloat16* x, hip_bfloat16* out,
+                   std::int32_t n, std::int32_t k, hipStream_t s) {
+    const unsigned grid = static_cast<unsigned>((n + kMtpFcWarps - 1) / kMtpFcWarps);
+    mtp_fc_rows_kernel<G, S><<<grid, kMtpFcThreads, 0, s>>>(w, x, out, k, n);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+bool launch_mtp_fc_rows(const hip_bfloat16* w, const hip_bfloat16* x, hip_bfloat16* out,
+                        std::int32_t groups, std::int32_t streams, std::int32_t n, std::int32_t k,
+                        hipStream_t s) {
+#define QWR_MTP_FC_CASE(G)                                                        \
+    if (groups == (G)) {                                                          \
+        if (streams == 4) {                                                       \
+            launch_mtp_fc<G, 4>(w, x, out, n, k, s);                              \
+            return true;                                                          \
+        }                                                                         \
+        if (streams == 1) {                                                       \
+            launch_mtp_fc<G, 1>(w, x, out, n, k, s);                              \
+            return true;                                                          \
+        }                                                                         \
+        return false;                                                             \
+    }
+    QWR_MTP_FC_CASE(1)
+    QWR_MTP_FC_CASE(2)
+    QWR_MTP_FC_CASE(3)
+    QWR_MTP_FC_CASE(4)
+    QWR_MTP_FC_CASE(5)
+    QWR_MTP_FC_CASE(6)
+    QWR_MTP_FC_CASE(7)
+    QWR_MTP_FC_CASE(8)
+#undef QWR_MTP_FC_CASE
+    return false;
+}
+
+}  // namespace
+
+bool mtp_fc_rows_supported(std::int32_t groups, std::int32_t streams) {
+    return groups >= 1 && groups <= kMtpFcMaxGroup && (streams == 1 || streams == 4);
+}
+
+void mtp_fc_rows(kernels::Bf16* out, const kernels::Bf16* x, std::int32_t groups, std::int32_t streams, const kernels::Bf16* w,
+                 std::int32_t n, std::int32_t k, hipStream_t s) {
+    if (out == nullptr || x == nullptr || w == nullptr || n <= 0 || k <= 0) {
+        throw std::invalid_argument("mtp_fc_rows: null buffer or empty geometry");
+    }
+    if (!launch_mtp_fc_rows(w, x, out, groups, streams, n, k, s)) {
+        throw std::invalid_argument("mtp_fc_rows: unsupported groups/streams");
+    }
 }
 
 }  // namespace qwr::model

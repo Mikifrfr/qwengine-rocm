@@ -69,6 +69,16 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
         const char* k_env = std::getenv("QWR_MTP_K");
         std::int32_t k    = k_env != nullptr ? std::atoi(k_env) : 1;
         mtp_k_            = std::clamp(k, 1, kMtpDrafts);
+        // QWR_W12_MOON_SHORTHEAD=1: draft-only lm_head over a compact vocabulary prefix. The target
+        // verify below keeps the full dims::kVocab head, which is what makes exact sampled
+        // speculative decoding lossless with a truncated proposal q. Default OFF (0).
+        if (env_flag("QWR_W12_MOON_SHORTHEAD") && rt_.forward().is_exl3()) {
+            const char* v_env = std::getenv("QWR_DRAFT_VOCAB");
+            std::int32_t v    = v_env != nullptr ? std::atoi(v_env) : 16384;
+            v                 = std::clamp<std::int32_t>(v, 128, dims::kVocab);
+            v -= v % 128;
+            if (v > 0 && v < dims::kVocab) draft_vocab_ = v;
+        }
     }
     const DevLayout l = dev_layout();
     dev_ = DeviceBuffer(l.total);
@@ -263,11 +273,20 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
                                    const float* src_hidden, float* dst_hidden) {
     Forward& fwd  = rt_.forward();
     Workspace& ws = rt_.ws();
-    fwd.lm_head(ws.mix_bf16, 1, ws.logits, s);
+    // QWR_W12_MOON_SHORTHEAD: the draft head scores only the shortlist prefix, and the draft
+    // sampler below is told that same domain. q is therefore normalized over the shortlist ids the
+    // verifier receives, and the target p is still the full-head distribution: exact.
+    const std::int32_t dv = draft_vocab_ > 0 ? draft_vocab_ : dims::kVocab;
+    if (draft_vocab_ > 0) {
+        lm_head_shortlist(rt_.exl3_weights().lm_head(), ws.mix_bf16, 1, dv, ws.logits,
+                          ws.linear_ws, ws.linear_ws_bytes, s);
+    } else {
+        fwd.lm_head(ws.mix_bf16, 1, ws.logits, s);
+    }
     if (raw_greedy_) {
         // Deterministic draft: the kernel copies the previous MTP hidden into x_ar_ so the next
         // layer can run after X_mtp is overwritten, and exports the point-mass marker (n = 0).
-        step_greedy_draft_advance(ws.logits, dims::kVocab, nullptr, src_hidden, dst_hidden,
+        step_greedy_draft_advance(ws.logits, dv, nullptr, src_hidden, dst_hidden,
                                   out_dev_, scratch_, dist, slot, s);
         return;
     }
@@ -275,7 +294,7 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
     // the exact verifier can consume the draft unchanged. It performs the hidden staging too.
     // force_sampled keeps MTP exact even without QWR_SPEC_SAMPLED: the verifier is armed by
     // QWR_MTP alone, so the producer must never silently fall back to the point mass.
-    step_greedy_draft_advance(ws.logits, dims::kVocab, nullptr, src_hidden, dst_hidden, out_dev_,
+    step_greedy_draft_advance(ws.logits, dv, nullptr, src_hidden, dst_hidden, out_dev_,
                               scratch_, dist, slot, s, config_dev_, position,
                               /*force_sampled=*/true);
 }

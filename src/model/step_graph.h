@@ -12,6 +12,7 @@
 #include "model/step_kernels.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -45,6 +46,25 @@ struct StepResult {
         return {licensed, std::size_t(count)};
     }
 };
+
+// QWR_W12_MOON_SHORTHEAD: StoreF32 lm_head over a 128-multiple prefix of the vocabulary rows
+// (`n_cols` of `w.n`). Only the draft producer may call this: the retained logits are bit-identical
+// to the same prefix of the full head, and the target verify keeps the full-vocabulary head.
+// Implemented in forward.cpp; the kernel entry point is exl3_linear_cols() in exl3_linear.cu.
+void lm_head_shortlist(const Exl3Weight& w, const Bf16* mix, std::int32_t rows, std::int32_t n_cols,
+                       float* logits, void* workspace, std::size_t workspace_bytes,
+                       hipStream_t s);
+
+// QWR_W12_INF_MTPGRAPH: one-pass MTP merge projection over a shared dense BF16 matrix.
+// `fc_embedding` and `fc_hidden` are each a single [kHidden][kHidden] view applied to `groups`
+// consecutive rows (T token rows, or T*kStreams residual rows), so the fused kernel walks every
+// weight row once instead of once per row. The lane-strided accumulation order, the warp reduction
+// tree and the BF16 store are the ones gemv_float_kernel/OutBf16 use, so the outputs are
+// bit-identical to the per-row launches this replaces. `streams` is 1 or 4 (the four residual
+// streams of one token). Implemented in step_kernels.cu.
+[[nodiscard]] bool mtp_fc_rows_supported(std::int32_t groups, std::int32_t streams);
+void mtp_fc_rows(Bf16* out, const Bf16* x, std::int32_t groups, std::int32_t streams, const Bf16* w,
+                 std::int32_t n, std::int32_t k, hipStream_t s);
 
 class StepRunner {
 public:
@@ -88,6 +108,10 @@ private:
     bool sampled_dflash_    = false;
     float temperature_      = 0.0f;
     std::int32_t mtp_k_ = 1;  // QWR_MTP_K drafts per round (1..kMtpDrafts); the verifier uses T=k+1
+    // QWR_W12_MOON_SHORTHEAD=1 keeps the target verify on the full dims::kVocab head but runs the
+    // draft-only lm_head over the first `draft_vocab_` rows (QWR_DRAFT_VOCAB, default 16384, rounded
+    // down to 128). 0 means the master full-vocabulary draft path.
+    std::int32_t draft_vocab_ = 0;
     bool sampler_fast_ = false;  // QWR_SPEC_T1_SAMPLER=1 / QWR_SAMPLER_FAST=1 (token-identical)
     bool sampled_      = false;  // host-side temperature > 0 of the current SamplingConfig
     int32_t bg_fold_ctas_ = 128;
