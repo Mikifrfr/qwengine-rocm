@@ -73,16 +73,29 @@ static __global__ void gdn_swap_slots_kernel(GdnStepControl* control) {
 // column sequence changes: 0..commit-1 for the chain, {0, 3} for the branch-b commit.
 __device__ __forceinline__ void fold_tree_tile(const StagedParams& p, std::int32_t source_slot,
                                                std::int32_t destination_slot, std::int32_t commit,
-                                               std::int32_t branch, int tile) {
+                                               std::int32_t branch, int tile, bool contig) {
     using namespace gdn;
-    const int lane                 = static_cast<int>(threadIdx.x);
-    const int warp                 = static_cast<int>(threadIdx.y);
-    const int thread               = warp * kWaveSize + lane;
-    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kValueHeadCount);
-    const std::int32_t z           = tile / kValueHeadCount;
-    const std::uint32_t qk_head    = value_head % static_cast<std::uint32_t>(kQkHeadCount);
-    const std::int32_t layer       = z / kStateTiles;
-    const std::int32_t state_tile  = z % kStateTiles;
+    const int lane  = static_cast<int>(threadIdx.x);
+    const int warp  = static_cast<int>(threadIdx.y);
+    const int thread = warp * kWaveSize + lane;
+    std::uint32_t value_head;
+    std::int32_t layer;
+    std::int32_t state_tile;
+    if (contig) {
+        // QWR_W18_MIXER=1: flat tile-major order, consecutive CTAs stream consecutive 8 KiB state
+        // tiles inside one value head (still independent tiles, identical arithmetic).
+        constexpr int kTilesPerLayer = kValueHeadCount * kStateTiles;
+        const int local = tile % kTilesPerLayer;
+        layer           = tile / kTilesPerLayer;
+        value_head      = static_cast<std::uint32_t>(local / kStateTiles);
+        state_tile      = local - static_cast<int>(value_head) * kStateTiles;
+    } else {
+        value_head = static_cast<std::uint32_t>(tile % kValueHeadCount);
+        const std::int32_t z = tile / kValueHeadCount;
+        layer                = z / kStateTiles;
+        state_tile           = z % kStateTiles;
+    }
+    const std::uint32_t qk_head = value_head % static_cast<std::uint32_t>(kQkHeadCount);
     const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
     const std::uint32_t dv_base    = tile_dv + static_cast<std::uint32_t>(warp * kDvPerWarp);
     const std::uint32_t dqk_base   = static_cast<std::uint32_t>(lane * kQkPerLane);
@@ -163,7 +176,7 @@ static __global__ void __launch_bounds__(gdn::kThreads, 4)
     gdn_fold_tree4_kernel(StagedParams p, std::int32_t source_slot, std::int32_t destination_slot,
                           std::int32_t commit_width, const std::int32_t* __restrict__ commit_dev,
                           const std::int32_t* __restrict__ branch_dev, std::int32_t layer_begin,
-                          std::int32_t layer_end) {
+                          std::int32_t layer_end, bool contig) {
     using namespace gdn;
     const std::int32_t branch = *branch_dev;
     std::int32_t commit       = *commit_dev;
@@ -177,7 +190,7 @@ static __global__ void __launch_bounds__(gdn::kThreads, 4)
     const int ctas               = static_cast<int>(gridDim.x * gridDim.z);
     for (int tile = tile_begin + static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
          tile < tile_end; tile += ctas) {
-        fold_tree_tile(p, source_slot, destination_slot, commit, branch, tile);
+        fold_tree_tile(p, source_slot, destination_slot, commit, branch, tile, contig);
     }
 }
 
@@ -276,7 +289,7 @@ void gdn_fold_tree4(const GdnStatePool& pool, std::int32_t source_slot,
                  : dim3(gdn::kValueHeadCount, 1, gdn_dims::kLayers * gdn::kStateTiles);
     gdn_fold_tree4_kernel<<<grid, kBlock, 0, stream>>>(
         p, source_slot, destination_slot, width, commit_count_dev, branch_mode_dev, 0,
-        gdn_dims::kLayers);
+        gdn_dims::kLayers, gdn::mixer_enabled());
     QWR_HIP_CHECK(hipGetLastError());
 }
 

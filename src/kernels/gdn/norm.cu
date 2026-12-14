@@ -71,7 +71,10 @@ static __global__ void __launch_bounds__(kNormWarps* gdn::kWaveSize)
 
 // QWR_SUP12_GDN_NORM_ROT=1: fused gdn_out_norm + EXL3 H128 input rotation for w.out.
 // Each wave already owns exactly one 128-dim head = one 128-element Hadamard chunk.
-static __global__ void __launch_bounds__(kNormWarps* gdn::kWaveSize)
+// QWR_W18_MIXER=1: for small token widths the same kernel runs one wave per workgroup (grid = rows),
+// spreading the 128 rows of a T = 4 GDN layer over all 60 CUs instead of 16 CTA slots.
+template <int kWarpsPerCta>
+static __global__ void __launch_bounds__(kWarpsPerCta* gdn::kWaveSize)
     gdn_out_norm_rot_exl3_kernel(const hip_bfloat16* __restrict__ core,
                                  const hip_bfloat16* __restrict__ z, std::int64_t z_ld,
                                  const float* __restrict__ w, const __half* __restrict__ out_suh,
@@ -79,7 +82,7 @@ static __global__ void __launch_bounds__(kNormWarps* gdn::kWaveSize)
     pdl_trigger();
     const int lane         = static_cast<int>(threadIdx.x) & (gdn::kWaveSize - 1);
     const std::int64_t row =
-        static_cast<std::int64_t>(blockIdx.x) * kNormWarps + threadIdx.x / gdn::kWaveSize;
+        static_cast<std::int64_t>(blockIdx.x) * kWarpsPerCta + threadIdx.x / gdn::kWaveSize;
     if (row >= rows) return;
     const std::int64_t t = row / gdn_dims::kValueHeads;
     const std::int64_t h = row - t * gdn_dims::kValueHeads;
@@ -161,9 +164,16 @@ void gdn_out_norm_rot_exl3(const hip_bfloat16* core, const hip_bfloat16* z, std:
     require(z_ld >= gdn_dims::kValueDim && z_ld % 4 == 0, kOp, "invalid z row stride");
     require(tokens >= 1, kOp, "tokens must be positive");
     const std::int64_t rows = static_cast<std::int64_t>(tokens) * gdn_dims::kValueHeads;
-    gdn_out_norm_rot_exl3_kernel<<<dim3(static_cast<unsigned>((rows + kNormWarps - 1) / kNormWarps)),
-                                   dim3(kNormWarps * gdn::kWaveSize), 0, stream>>>(
-        core, z, std::int64_t(z_ld), w, static_cast<const __half*>(out_suh), xr_out, rows);
+    if (gdn::mixer_enabled() && tokens <= 8) {
+        gdn_out_norm_rot_exl3_kernel<1><<<dim3(static_cast<unsigned>(rows)),
+                                           dim3(gdn::kWaveSize), 0, stream>>>(
+            core, z, std::int64_t(z_ld), w, static_cast<const __half*>(out_suh), xr_out, rows);
+    } else {
+        gdn_out_norm_rot_exl3_kernel<kNormWarps>
+            <<<dim3(static_cast<unsigned>((rows + kNormWarps - 1) / kNormWarps)),
+               dim3(kNormWarps * gdn::kWaveSize), 0, stream>>>(
+                core, z, std::int64_t(z_ld), w, static_cast<const __half*>(out_suh), xr_out, rows);
+    }
     QWR_HIP_CHECK(hipGetLastError());
 }
 

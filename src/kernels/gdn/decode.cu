@@ -97,6 +97,46 @@ __device__ __forceinline__ void fused_conv_scan(const hip_bfloat16* xs, const fl
     }
 }
 
+// QWR_W18_MIXER=1: exact T = 4 Tree4 conv scan. The tree's history slots are fully determined by
+// the three pre-round taps and the four raw columns, so all four channels (and both the q and k
+// channel handled by a thread) are independent. Computing the four accumulators before the four
+// silus exposes their expf latency without changing any expression: token 0 / 1 / 2 roll forward,
+// token 3 restarts from the post-token-0 window exactly like fused_conv_scan<Tree4>.
+__device__ __forceinline__ void fused_conv_scan_t4_tree(
+    const hip_bfloat16* xs, const float* weight, std::int64_t channel,
+    const hip_bfloat16* history, hip_bfloat16* destination, std::int32_t ld, std::int32_t column,
+    hip_bfloat16* conv_record) {
+    const float4 w = load_vec<float4>(weight + channel * 4);
+    const hip_bfloat16 h0 = history[channel];
+    const hip_bfloat16 h1 = history[kConvChannels + channel];
+    const hip_bfloat16 h2 = history[2 * kConvChannels + channel];
+    const hip_bfloat16 x0 = xs[0 * kQkvzLd + channel];
+    const hip_bfloat16 x1 = xs[1 * kQkvzLd + channel];
+    const hip_bfloat16 x2 = xs[2 * kQkvzLd + channel];
+    const hip_bfloat16 x3 = xs[3 * kQkvzLd + channel];
+    const auto acc_of = [&](hip_bfloat16 a, hip_bfloat16 b, hip_bfloat16 c, hip_bfloat16 d) {
+        float acc = w.x * bf16_to_f32(a);
+        acc       = fmaf(w.y, bf16_to_f32(b), acc);
+        acc       = fmaf(w.z, bf16_to_f32(c), acc);
+        acc       = fmaf(w.w, bf16_to_f32(d), acc);
+        return acc;
+    };
+    const float a0 = acc_of(h0, h1, h2, x0);
+    const float a1 = acc_of(h1, h2, x0, x1);
+    const float a2 = acc_of(h2, x0, x1, x2);
+    const float a3 = acc_of(h1, h2, x0, x3);  // branch b: window after token 0
+    destination[0 * ld + column] = to_bf16(silu(a0));
+    destination[1 * ld + column] = to_bf16(silu(a1));
+    destination[2 * ld + column] = to_bf16(silu(a2));
+    destination[3 * ld + column] = to_bf16(silu(a3));
+    if (conv_record != nullptr) {
+        conv_record[0 * kConvChannels] = x0;
+        conv_record[1 * kConvChannels] = x1;
+        conv_record[2 * kConvChannels] = x2;
+        conv_record[3 * kConvChannels] = x3;
+    }
+}
+
 }  // namespace
 
 // Grid (kValueHeadCount, 1, kStateTiles), block (kWaveSize, kNumWarps) -- identical to
@@ -109,7 +149,7 @@ __device__ __forceinline__ void fused_conv_scan(const hip_bfloat16* xs, const fl
 // `Tree4` (ORDER II FUTURA, T == 4 tree) only changes which state a column starts from: column 0
 // advances, columns 1 and 2 chain from it, column 3 is restarted from the register copy taken right
 // after column 0. Record planes are inputs, so they are written identically either way.
-template <bool Fast, bool Tree4>
+template <bool Fast, bool Tree4, bool TreeParallel>
 static __global__ void __launch_bounds__(kThreads, 4)
     gdn_verify_fused_kernel(const hip_bfloat16* __restrict__ qkvz, const float* __restrict__ conv_w,
                             const float* __restrict__ ab, const float* __restrict__ ssm_a,
@@ -134,8 +174,18 @@ static __global__ void __launch_bounds__(kThreads, 4)
     const int lane                 = static_cast<int>(threadIdx.x);
     const int warp                 = static_cast<int>(threadIdx.y);
     const int thread               = warp * kWaveSize + lane;
-    const std::uint32_t value_head = static_cast<std::uint32_t>(blockIdx.x);
-    const std::int32_t state_tile  = static_cast<std::int32_t>(blockIdx.z);
+    std::uint32_t value_head;
+    std::int32_t state_tile;
+    if constexpr (TreeParallel) {
+        // Flat tile-major grid: adjacent CTAs walk consecutive 8 KiB state tiles of one value
+        // head instead of striding 64 KiB across heads, so the layer streams contiguously.
+        const int tile = static_cast<int>(blockIdx.x);
+        value_head     = static_cast<std::uint32_t>(tile / kStateTiles);
+        state_tile     = tile - static_cast<int>(value_head) * kStateTiles;
+    } else {
+        value_head = static_cast<std::uint32_t>(blockIdx.x);
+        state_tile = static_cast<std::int32_t>(blockIdx.z);
+    }
     const std::uint32_t qk_head    = value_head % static_cast<std::uint32_t>(kQkHeadCount);
     const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
     const std::uint32_t dv_base    = tile_dv + static_cast<std::uint32_t>(warp * kDvPerWarp);
@@ -170,15 +220,38 @@ static __global__ void __launch_bounds__(kThreads, 4)
     {
         const std::int64_t channel_q = static_cast<std::int64_t>(qk_head) * kStateDim + thread;
         const bool record_qk         = state_tile == 0 && value_head < static_cast<std::uint32_t>(kQkHeadCount);
-        fused_conv_scan<Tree4>(xs, conv_w, channel_q, history, &query_raw[0][0], kStateDim, thread,
-                               record_qk ? conv_record + record_base + channel_q : nullptr, valid);
-        // k block starts at qkvz column kKeyDim, v block at 2 * kKeyDim.
-        const std::int64_t channel_k =
-            static_cast<std::int64_t>(gdn_dims::kKeyDim) + channel_q;
-        fused_conv_scan<Tree4>(xs, conv_w, channel_k, history, &key_raw[0][0], kStateDim, thread,
-                               record_qk ? conv_record + record_base + channel_k : nullptr, valid);
+        if constexpr (TreeParallel) {
+            fused_conv_scan_t4_tree(
+                xs, conv_w, channel_q, history, &query_raw[0][0], kStateDim, thread,
+                record_qk ? conv_record + record_base + channel_q : nullptr);
+            // k block starts at qkvz column kKeyDim, v block at 2 * kKeyDim.
+            const std::int64_t channel_k = static_cast<std::int64_t>(gdn_dims::kKeyDim) + channel_q;
+            fused_conv_scan_t4_tree(
+                xs, conv_w, channel_k, history, &key_raw[0][0], kStateDim, thread,
+                record_qk ? conv_record + record_base + channel_k : nullptr);
+        } else {
+            fused_conv_scan<Tree4>(xs, conv_w, channel_q, history, &query_raw[0][0], kStateDim,
+                                   thread,
+                                   record_qk ? conv_record + record_base + channel_q : nullptr,
+                                   valid);
+            // k block starts at qkvz column kKeyDim, v block at 2 * kKeyDim.
+            const std::int64_t channel_k =
+                static_cast<std::int64_t>(gdn_dims::kKeyDim) + channel_q;
+            fused_conv_scan<Tree4>(xs, conv_w, channel_k, history, &key_raw[0][0], kStateDim,
+                                   thread,
+                                   record_qk ? conv_record + record_base + channel_k : nullptr,
+                                   valid);
+        }
     }
-    if constexpr (Fast) {
+    if constexpr (TreeParallel) {
+        if (thread < kBlockDv) {
+            const std::int64_t channel_v = 2 * static_cast<std::int64_t>(gdn_dims::kKeyDim) +
+                                           static_cast<std::int64_t>(value_head) * kStateDim +
+                                           static_cast<std::int64_t>(tile_dv) + thread;
+            fused_conv_scan_t4_tree(xs, conv_w, channel_v, history, &value_raw[0][0], kBlockDv,
+                                    thread, conv_record + record_base + channel_v);
+        }
+    } else if constexpr (Fast) {
         // One value channel per 8 lanes: threads 0,8,...,120 own columns 0..15, so the value scan is
         // spread evenly over the four waves instead of loading warp 0 with a third conv column.
         if ((thread & 7) == 0) {
@@ -240,6 +313,132 @@ static __global__ void __launch_bounds__(kThreads, 4)
 
     const int local_dv  = warp * kDvPerWarp;
     const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
+    if constexpr (TreeParallel) {
+        // QWR_W18_MIXER=1: T = 4 Tree4 recurrence scheduled along the real tree:
+        //   root 0 advances S0 -> S1 and keeps S1 as the branch-b state;
+        //   columns 1 and 3 both start from S1 and are evaluated together (independent delta
+        //   rules and independent query projections), then column 2 continues from column 1's S2.
+        // Every column keeps the exact expression order of the chain path; only scheduling and
+        // the state-copy direction (save S1 once, no restore) change.
+        float branch_state[kDvPerWarp][kQkPerLane];
+        const auto store_output = [&](std::int32_t token, float attn_val) {
+            if ((lane & 7) == 0) {
+                out[static_cast<std::int64_t>(token) * gdn_dims::kValueDim +
+                    static_cast<std::int64_t>(value_head) * kStateDim + dv_base + owned_row] =
+                    to_bf16(attn_val * kOutputScale);
+            }
+        };
+        const auto key_row = [&](std::int32_t token, float (&key)[kQkPerLane]) {
+            const RawQkLane lane_raw = load_raw_qk_lane(key_raw[token], dqk_base);
+            const float factor       = key_scale[token];
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) key[c] = lane_raw.value[c] * factor;
+        };
+        const auto query_row = [&](std::int32_t token, float (&query)[kQkPerLane]) {
+            const RawQkLane lane_raw = load_raw_qk_lane(query_raw[token], dqk_base);
+            const float factor       = query_scale[token];
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) query[c] = lane_raw.value[c] * factor;
+        };
+        const auto delta_of = [&](std::int32_t token, float (&key)[kQkPerLane],
+                                  float (&partial)[kDvPerWarp], float alpha, float beta) {
+            row_partials(state, key, partial);
+            const float projection = gdn_row_sums(partial, lane);
+            const float v_r        = bf16_to_f32(value_raw[token][local_dv + owned_row]);
+            return gdn_delta(beta, v_r, alpha, projection);
+        };
+
+        // Column 0: root, then snapshot S1 for branch b.
+        {
+            const float alpha = decay[0];
+            const float beta  = __uint_as_float(gate_raw[0].y);
+            float key[kQkPerLane];
+            float partial[kDvPerWarp];
+            key_row(0, key);
+            const float owned_delta = delta_of(0, key, partial, alpha, beta);
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+                const float delta = __shfl_sync(kWaveMask, owned_delta, r * 8);
+#pragma unroll
+                for (int c = 0; c < kQkPerLane; ++c) {
+                    state[r][c] = gdn_update(alpha, state[r][c], delta, key[c]);
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+#pragma unroll
+                for (int c = 0; c < kQkPerLane; ++c) branch_state[r][c] = state[r][c];
+            }
+            float query[kQkPerLane];
+            query_row(0, query);
+            row_partials(state, query, partial);
+            store_output(0, gdn_row_sums(partial, lane));
+        }
+
+        // Columns 1 (branch a child) and 3 (branch b child), both from S1.
+        {
+            const float alpha1 = decay[1];
+            const float alpha3 = decay[3];
+            const float beta1  = __uint_as_float(gate_raw[1].y);
+            const float beta3  = __uint_as_float(gate_raw[3].y);
+            float key1[kQkPerLane];
+            float key3[kQkPerLane];
+            key_row(1, key1);
+            key_row(3, key3);
+            float partial1[kDvPerWarp];
+            float partial3[kDvPerWarp];
+            row_partials(state, key1, partial1);
+            row_partials(branch_state, key3, partial3);
+            const float proj1 = gdn_row_sums(partial1, lane);
+            const float proj3 = gdn_row_sums(partial3, lane);
+            const float v1    = bf16_to_f32(value_raw[1][local_dv + owned_row]);
+            const float v3    = bf16_to_f32(value_raw[3][local_dv + owned_row]);
+            const float delta1 = gdn_delta(beta1, v1, alpha1, proj1);
+            const float delta3 = gdn_delta(beta3, v3, alpha3, proj3);
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+                const float sh1 = __shfl_sync(kWaveMask, delta1, r * 8);
+                const float sh3 = __shfl_sync(kWaveMask, delta3, r * 8);
+#pragma unroll
+                for (int c = 0; c < kQkPerLane; ++c) {
+                    state[r][c]        = gdn_update(alpha1, state[r][c], sh1, key1[c]);
+                    branch_state[r][c] = gdn_update(alpha3, branch_state[r][c], sh3, key3[c]);
+                }
+            }
+            float query1[kQkPerLane];
+            float query3[kQkPerLane];
+            query_row(1, query1);
+            query_row(3, query3);
+            row_partials(state, query1, partial1);
+            row_partials(branch_state, query3, partial3);
+            const float attn1 = gdn_row_sums(partial1, lane);
+            const float attn3 = gdn_row_sums(partial3, lane);
+            store_output(1, attn1);
+            store_output(3, attn3);
+        }
+
+        // Column 2: branch-a continuation from S2.
+        {
+            const float alpha = decay[2];
+            const float beta  = __uint_as_float(gate_raw[2].y);
+            float key[kQkPerLane];
+            float partial[kDvPerWarp];
+            key_row(2, key);
+            const float owned_delta = delta_of(2, key, partial, alpha, beta);
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+                const float delta = __shfl_sync(kWaveMask, owned_delta, r * 8);
+#pragma unroll
+                for (int c = 0; c < kQkPerLane; ++c) {
+                    state[r][c] = gdn_update(alpha, state[r][c], delta, key[c]);
+                }
+            }
+            float query[kQkPerLane];
+            query_row(2, query);
+            row_partials(state, query, partial);
+            store_output(2, gdn_row_sums(partial, lane));
+        }
+    } else {
     // Tree4: the state tile right after column 0, the fork point of the two branches. Kept in
     // registers only in the tree instantiation, so the chain path is unchanged.
     [[maybe_unused]] float state_fork[kDvPerWarp][kQkPerLane];
@@ -352,6 +551,7 @@ static __global__ void __launch_bounds__(kThreads, 4)
                 to_bf16(attn_val * kOutputScale);
         }
     }
+    }
 }
 
 }  // namespace gdn
@@ -394,26 +594,34 @@ void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float
         return value != nullptr && std::atoi(value) != 0;
     }();
     const bool tree = tree4 && (tokens == 4 || tokens == 6);
+    const bool mixer = gdn::mixer_enabled();
     if (fast) {
         if (tree) {
-            gdn::gdn_verify_fused_kernel<true, true><<<grid, block, 0, stream>>>(
+            gdn::gdn_verify_fused_kernel<true, true, false><<<grid, block, 0, stream>>>(
                 qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
                 records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
                 tokens);
         } else {
-            gdn::gdn_verify_fused_kernel<true, false><<<grid, block, 0, stream>>>(
+            gdn::gdn_verify_fused_kernel<true, false, false><<<grid, block, 0, stream>>>(
                 qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
                 records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
                 tokens);
         }
+    } else if (mixer && tree && tokens == 4) {
+        // QWR_W18_MIXER=1 (default OFF): tree-parallel T = 4 kernel on a flat, contiguous tile grid.
+        const dim3 flat_grid(gdn::kValueHeadCount * gdn::kStateTiles);
+        gdn::gdn_verify_fused_kernel<false, true, true><<<flat_grid, block, 0, stream>>>(
+            qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
+            records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
+            tokens);
     } else {
         if (tree) {
-            gdn::gdn_verify_fused_kernel<false, true><<<grid, block, 0, stream>>>(
+            gdn::gdn_verify_fused_kernel<false, true, false><<<grid, block, 0, stream>>>(
                 qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
                 records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
                 tokens);
         } else {
-            gdn::gdn_verify_fused_kernel<false, false><<<grid, block, 0, stream>>>(
+            gdn::gdn_verify_fused_kernel<false, false, false><<<grid, block, 0, stream>>>(
                 qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,
                 records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
                 tokens);

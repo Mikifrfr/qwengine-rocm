@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace qwr::kernels::gdn {
 
@@ -34,6 +35,13 @@ using hip::to_bf16;
 using hip::unpack_bf16x2;
 using hip::warp_sum;
 using hip::warp_sum_n;
+
+// QWR_W18_MIXER=1 (default OFF): host-side switch for the w18 mixed attention/GDN schedule.
+// Read per launch so the same process can A/B it; every gated kernel keeps the exact FP order.
+inline bool mixer_enabled() {
+    const char* value = std::getenv("QWR_W18_MIXER");
+    return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
+}
 
 inline constexpr std::int32_t kStateDim      = gdn_dims::kHeadDim;   // 128 key columns
 inline constexpr std::int32_t kChunkSize     = gdn_dims::kChunk;     // 64

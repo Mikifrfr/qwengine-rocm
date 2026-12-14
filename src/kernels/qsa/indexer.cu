@@ -151,19 +151,29 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
 
 // The ring is read at most three positions back. Slots +6 and +7 are
 // scratch until commit. Row 3 follows the anchor, independently of A.
-__global__ __launch_bounds__(256) void indexer_prepare_tree_kernel(
+template <int kThreads>
+__global__ __launch_bounds__(kThreads) void indexer_prepare_tree_kernel(
     const hip_bfloat16* idx, const int* positions, const float* q_norm, const float* k_norm,
     hip_bfloat16* ring, hip_bfloat16* keys, hip_bfloat16* q_idx) {
     const int p = positions[0], tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    ring_update(idx, p, 3, ring, tid, 256);
+    ring_update(idx, p, 3, ring, tid, kThreads);
     if (tid < kIdxDim) ring[((p+6)%kIdxRing)*kIdxDim+tid] =
         idx[3*kIdxLd + kIdxHeads*kIdxDim + tid];
     __syncthreads();
-    for (int r = warp; r <= 3*kIdxHeads; r += 8)
-        prepare_row(r, idx, p, 3, q_norm, k_norm, ring, keys, q_idx, lane);
-    if (warp <= kIdxHeads)
-        prepare_row<true>(warp, idx + 3*kIdxLd, p+1, 1, q_norm, k_norm, ring,
-                          ring + ((p+7)%kIdxRing)*kIdxDim, q_idx + 3*kIdxHeads*kIdxDim, lane);
+    if constexpr (kThreads >= 1024) {
+        // QWR_W18_MIXER=1: one wave per prepare row (13 chain rows + 5 staged rows all at once).
+        if (warp <= 3*kIdxHeads)
+            prepare_row(warp, idx, p, 3, q_norm, k_norm, ring, keys, q_idx, lane);
+        else if (warp >= 13 && warp <= 13 + kIdxHeads)
+            prepare_row<true>(warp - 13, idx + 3*kIdxLd, p+1, 1, q_norm, k_norm, ring,
+                              ring + ((p+7)%kIdxRing)*kIdxDim, q_idx + 3*kIdxHeads*kIdxDim, lane);
+    } else {
+        for (int r = warp; r <= 3*kIdxHeads; r += 8)
+            prepare_row(r, idx, p, 3, q_norm, k_norm, ring, keys, q_idx, lane);
+        if (warp <= kIdxHeads)
+            prepare_row<true>(warp, idx + 3*kIdxLd, p+1, 1, q_norm, k_norm, ring,
+                              ring + ((p+7)%kIdxRing)*kIdxDim, q_idx + 3*kIdxHeads*kIdxDim, lane);
+    }
 }
 
 __global__ __launch_bounds__(256) void indexer_ring_update_kernel(
@@ -704,8 +714,13 @@ bool indexer_tree4_enabled() {
 void indexer_prepare_tree4(const hip_bfloat16* idx, const int* positions,
                            const float* q_norm, const float* k_norm, hip_bfloat16* ring,
                            hip_bfloat16* keys, hip_bfloat16* q_idx, hipStream_t stream) {
-    indexer_prepare_tree_kernel<<<1, 256, 0, stream>>>(idx, positions, q_norm, k_norm,
-                                                      ring, keys, q_idx);
+    if (qsa_detail::w18_mixer_enabled()) {
+        indexer_prepare_tree_kernel<1024><<<1, 1024, 0, stream>>>(idx, positions, q_norm, k_norm,
+                                                                ring, keys, q_idx);
+    } else {
+        indexer_prepare_tree_kernel<256><<<1, 256, 0, stream>>>(idx, positions, q_norm, k_norm,
+                                                               ring, keys, q_idx);
+    }
 }
 
 void indexer_prepare(const hip_bfloat16* idx, const std::int32_t* positions, std::int32_t tokens,

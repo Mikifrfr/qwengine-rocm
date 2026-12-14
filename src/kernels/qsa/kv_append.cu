@@ -179,8 +179,8 @@ __device__ __forceinline__ void append_value_row(const hip_bfloat16 (&values)[8]
 // the normed query, the paged K/V planes and (optionally) the normed key.
 constexpr int kFusedRows = kQsaHeads + 2 * kQsaKvHeads;  // 20
 
-template <bool Hadamard>
-__global__ __launch_bounds__(kWarps * 32) void qsa_norm_rope_append_split_kernel(
+template <bool Hadamard, bool RowCta>
+__global__ __launch_bounds__(RowCta ? 32 : kWarps * 32) void qsa_norm_rope_append_split_kernel(
     const hip_bfloat16* __restrict__ q, std::int32_t q_ld, const hip_bfloat16* __restrict__ k,
     std::int32_t k_ld, const hip_bfloat16* __restrict__ v, std::int32_t v_ld,
     const float* __restrict__ q_weight, const float* __restrict__ k_weight,
@@ -197,8 +197,11 @@ __global__ __launch_bounds__(kWarps * 32) void qsa_norm_rope_append_split_kernel
     const int branch_base       = (tokens == 6) ? 4 : 3;
     const bool staged           = tree && token >= branch_base;
     const int staged_idx        = staged ? (token - branch_base) : 0;
+    unsigned char* const row_scratch = scratch + (RowCta ? 0 : warp) * kQ4_0HeadBytes;
+    const int row_begin = RowCta ? static_cast<int>(blockIdx.y) : warp;
+    const int row_step  = RowCta ? kFusedRows : kWarps;
 
-    for (int row = warp; row < kFusedRows; row += kWarps) {
+    for (int row = row_begin; row < kFusedRows; row += row_step) {
         hip_bfloat16 out[8];
         if (row < kQsaHeads) {  // query: norm + RoPE, gate column is copied later by attention
             const hip_bfloat16* src = q + static_cast<std::int64_t>(token) * q_ld +
@@ -222,7 +225,7 @@ __global__ __launch_bounds__(kWarps * 32) void qsa_norm_rope_append_split_kernel
             }
             append_value_row<Hadamard>(
                 out, row_destination(cache, kv_head, position, false, staged, staged_idx),
-                scratch + warp * kQ4_0HeadBytes, lane, quantized);
+                row_scratch, lane, quantized);
         } else {  // value: no norm, straight into the V plane
             const int kv_head       = row - kQsaHeads - kQsaKvHeads;
             const hip_bfloat16* src = v + static_cast<std::int64_t>(token) * v_ld +
@@ -231,7 +234,7 @@ __global__ __launch_bounds__(kWarps * 32) void qsa_norm_rope_append_split_kernel
             for (int r = 0; r < 8; ++r) out[r] = src[lane + kWarpSize * r];
             append_value_row<Hadamard>(
                 out, row_destination(cache, kv_head, position, true, staged, staged_idx),
-                scratch + warp * kQ4_0HeadBytes, lane, quantized);
+                row_scratch, lane, quantized);
         }
         __syncwarp();
     }
@@ -359,16 +362,31 @@ void qsa_qk_norm_rope_kv_append_split(const QsaKvCache& cache, const hip_bfloat1
             "qsa_qk_norm_rope_kv_append_split: the ROCm QSA path supports Q4_0 and BF16 only");
     }
     const bool tree = require_tree4(cache, tokens, tree4, "qsa_qk_norm_rope_kv_append_split");
-    const dim3 grid(static_cast<unsigned>(tokens));
-    const dim3 block(kWarps * 32);
+    const bool row_cta = qsa_detail::w18_mixer_enabled() && tokens <= 8;
+    const dim3 grid = row_cta
+                          ? dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(kFusedRows))
+                          : dim3(static_cast<unsigned>(tokens));
+    const dim3 block = row_cta ? dim3(32) : dim3(kWarps * 32);
     if (cache.hadamard && quantized) {
-        qsa_norm_rope_append_split_kernel<true><<<grid, block, 0, stream>>>(
-            q, q_ld, k, k_ld, v, v_ld, q_norm, k_norm, positions, cache, q_out, k_out, tokens,
-            quantized, tree);
+        if (row_cta) {
+            qsa_norm_rope_append_split_kernel<true, true><<<grid, block, 0, stream>>>(
+                q, q_ld, k, k_ld, v, v_ld, q_norm, k_norm, positions, cache, q_out, k_out, tokens,
+                quantized, tree);
+        } else {
+            qsa_norm_rope_append_split_kernel<true, false><<<grid, block, 0, stream>>>(
+                q, q_ld, k, k_ld, v, v_ld, q_norm, k_norm, positions, cache, q_out, k_out, tokens,
+                quantized, tree);
+        }
     } else {
-        qsa_norm_rope_append_split_kernel<false><<<grid, block, 0, stream>>>(
-            q, q_ld, k, k_ld, v, v_ld, q_norm, k_norm, positions, cache, q_out, k_out, tokens,
-            quantized, tree);
+        if (row_cta) {
+            qsa_norm_rope_append_split_kernel<false, true><<<grid, block, 0, stream>>>(
+                q, q_ld, k, k_ld, v, v_ld, q_norm, k_norm, positions, cache, q_out, k_out, tokens,
+                quantized, tree);
+        } else {
+            qsa_norm_rope_append_split_kernel<false, false><<<grid, block, 0, stream>>>(
+                q, q_ld, k, k_ld, v, v_ld, q_norm, k_norm, positions, cache, q_out, k_out, tokens,
+                quantized, tree);
+        }
     }
 }
 

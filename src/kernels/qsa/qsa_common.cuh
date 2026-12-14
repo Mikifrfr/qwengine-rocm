@@ -11,12 +11,20 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace qwr::kernels::qsa_detail {
 
 // gfx11 is Wave32; the HIP shuffles require a 64-bit mask even on a 32-wide wave.
 inline constexpr int kWarpSize                    = 32;
 inline constexpr unsigned long long kFullWarpMask = 0xffffffffffffffffull;
+
+// QWR_W18_MIXER=1 (default OFF): host-side switch for the w18 mixed QSA schedule. Read per launch
+// so one process can A/B it; the gated kernels keep the same per-row FP operations.
+inline bool w18_mixer_enabled() {
+    const char* value = std::getenv("QWR_W18_MIXER");
+    return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
+}
 
 // ---------------------------------------------------------------------------------------------
 // BF16 conversion. ROCm's <hip/hip_bfloat16.h> is a storage type only (it has no vector or
