@@ -441,8 +441,35 @@ void StepRunner::audit_dump(int T, bool draft) {
     if (!audit_.p || !sampled_dflash_ || T > 4) return;
     std::vector<float> v(6 * dims::kVocab);
     QWR_HIP_CHECK(hipMemcpy(v.data(), audit_.p, v.size() * sizeof(float), hipMemcpyDeviceToHost));
+    // Audit mode 2 ranks the logits the samplers see, including the actual
+    // prefix penalties. The counts at this point include the just-emitted
+    // tokens, so rewind them only for the target columns.
+    const bool adjusted = std::atoi(std::getenv("QWR_ASTRA_AUDIT")) == 2;
+    if (adjusted) {
+        std::vector<std::int32_t> counts(dims::kVocab);
+        k::SamplingConfig cfg{};
+        QWR_HIP_CHECK(hipMemcpy(&cfg, config_dev_, sizeof(cfg), hipMemcpyDeviceToHost));
+        QWR_HIP_CHECK(hipMemcpy(counts.data(), token_counts_, counts.size()*sizeof(int), hipMemcpyDeviceToHost));
+        auto adjust = [&](int row, int n) {
+            float* x = v.data() + row * dims::kVocab;
+            for (int j = 0; j < n; ++j)
+                if (counts[j] > 0) x[j] -= cfg.presence_penalty + cfg.frequency_penalty * counts[j];
+        };
+        if (draft) {
+            adjust(4, audit_cols_[0]);
+            if (mtp_k_ >= 2) adjust(5, audit_cols_[1]);
+        }
+        for (int i = 0; i < out_host_->licensed_count; ++i) --counts[out_host_->licensed[i]];
+        for (int row = 0; row < T; ++row) {
+            const int start = row == 3 ? 2 : 0;
+            for (int i = start; i < row; ++i) ++counts[in_host_->drafts[i]];
+            adjust(row, dims::kVocab);
+            for (int i = start; i < row; ++i) --counts[in_host_->drafts[i]];
+        }
+    }
     std::fprintf(stderr, "[audit] %d %d %d %d", in_host_->positions[0], T,
                  out_host_->accepted, out_host_->anchor);
+    if (adjusted) std::fprintf(stderr, " %d %d %d", in_host_->drafts[0], in_host_->drafts[1], in_host_->drafts[2]);
     for (int r = 0; r < 6; ++r) {
         if (r >= T && r < 4) continue;
         if (r >= 4 && (!draft || r - 4 >= mtp_k_)) continue;
