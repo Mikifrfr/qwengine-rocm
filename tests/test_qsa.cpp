@@ -1551,6 +1551,27 @@ void bench_qsa() {
     (void)_putenv_s("QWR_QSA_LEGACY", "");
     timed("attention T=512 dense new kernel", 10, run_dense);
     timed("attention T=512 sparse new kernel", 10, run_sparse);
+    if (std::getenv("QWR_ASTRA_QSA_AB")) {
+        std::vector<qsa_bf16> ref(q.size()), result(q.size());
+        auto compare = [&](auto&& run, const char* label) {
+            (void)_putenv_s("QWR_ASTRA_QSA_PIPE", "");
+            run(); stream.sync();
+            out_dev.download(ref.data(), ref.size() * sizeof(qsa_bf16));
+            (void)_putenv_s("QWR_ASTRA_QSA_PIPE", "1");
+            run(); stream.sync();
+            out_dev.download(result.data(), result.size() * sizeof(qsa_bf16));
+            require(!std::memcmp(ref.data(), result.data(), ref.size()*sizeof(qsa_bf16)), label);
+        };
+        compare(run_dense, "exact dense pipe");
+        compare(run_sparse, "exact sparse pipe");
+        for (int pass = 0; pass < 4; ++pass) {
+            const bool pipe = pass == 0 || pass == 3;
+            (void)_putenv_s("QWR_ASTRA_QSA_PIPE", pipe ? "1" : "");
+            timed(pipe ? "dense pipe" : "dense reference", 32, run_dense);
+            timed(pipe ? "sparse pipe" : "sparse reference", 24, run_sparse);
+        }
+        (void)_putenv_s("QWR_ASTRA_QSA_PIPE", "");
+    }
     (void)_putenv_s("QWR_QSA_LEGACY", "1");
     timed("attention T=512 dense old kernel (warm)", 10, run_dense);
     timed("attention T=512 sparse old kernel (warm)", 10, run_sparse);

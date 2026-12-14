@@ -872,7 +872,7 @@ struct PrefillLayout {
 static_assert(PrefillLayout<KvFormat::Q4_0>::bytes < 64 * 1024);
 static_assert(PrefillLayout<KvFormat::BF16>::bytes < 64 * 1024);
 
-template <KvFormat Format, bool StoreF32>
+template <KvFormat Format, bool StoreF32, bool Lookahead = false>
 __global__ __launch_bounds__(kAttnThreads) void qsa_attention_prefill_kernel(
     QsaKvCache cache, const hip_bfloat16* __restrict__ q, const hip_bfloat16* __restrict__ gate,
     std::int32_t gate_ld, const std::int32_t* __restrict__ positions,
@@ -922,11 +922,39 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_prefill_kernel(
 
     float o[kRows] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
+    // Each Q4 chunk occupies 288 aligned vectors per plane. A thread carries
+    // one or (first wave only) two pairs while computing QK and PV. Keep the
+    // original LDS format, slice order, and FP32 softmax for identical output.
+    constexpr int parts = kRowBytes / 16;
+    constexpr int rounds = (kPrefillChunk * parts + kAttnThreads - 1) / kAttnThreads;
+    int4 kbuf[rounds], vbuf[rounds];
+    auto issue = [&](int base) {
+#pragma unroll
+        for (int i = 0; i < rounds; ++i) {
+            const int u = thread + i * kAttnThreads;
+            const int key = u / parts;
+            if (key >= kPrefillChunk) continue;
+            int p = base + key < list.keys ? list.position(sel, base + key) : -1;
+            if (p < 0) p = 0;
+            const int offset = (u % parts) * 16;
+            kbuf[i] = __ldg(reinterpret_cast<const int4*>(kv_row(cache, kv_head, p, false) + offset));
+            vbuf[i] = __ldg(reinterpret_cast<const int4*>(kv_row(cache, kv_head, p, true) + offset));
+        }
+    };
+    if constexpr (Lookahead) issue(0);
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int key_base = chunk * kPrefillChunk;
         const int valid    = min(kPrefillChunk, list.keys - key_base);
         __syncthreads();  // the previous chunk's P.V reads of svraw are done
-        {
+        if constexpr (Lookahead) {
+#pragma unroll
+            for (int i = 0; i < rounds; ++i) {
+                const int u = thread + i * kAttnThreads;
+                if (u >= kPrefillChunk * parts) continue;
+                __builtin_memcpy(skraw + u * 16, &kbuf[i], 16);
+                __builtin_memcpy(svraw + u * 16, &vbuf[i], 16);
+            }
+        } else {
             constexpr int kParts = kRowBytes / 16;
             for (int u = thread; u < kPrefillChunk * kParts; u += kAttnThreads) {
                 const int key  = u / kParts;
@@ -944,6 +972,9 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_prefill_kernel(
         }
         __syncthreads();
 
+        if constexpr (Lookahead) {
+            if (chunk + 1 < chunks) issue(key_base + kPrefillChunk);
+        }
         // ---- S = Q K^T for the chunk: 8 heads x 32 keys, FP32. Wave w dequantizes block w of
         // every key (lane = key) and accumulates the 32-dim slice of all 8 head scores; the
         // softmax wave adds the 8 slices. No cross-lane reduction is needed anywhere.
@@ -1462,6 +1493,15 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
                 nullptr, out, false, false);
         } else {
             const dim3 grid(kQsaKvHeads, static_cast<unsigned>(tokens));
+            if constexpr (Format == KvFormat::Q4_0) {
+                const char* opt = std::getenv("QWR_ASTRA_QSA_PIPE");
+                if (opt && std::atoi(opt) == 1) {
+                    qsa_attention_prefill_kernel<Format, StoreF32, true>
+                        <<<grid, dim3(kAttnThreads), 0, stream>>>(cache, q, qkv, gate_ld, positions,
+                                                                 selected, counts, out);
+                    return;
+                }
+            }
             qsa_attention_prefill_kernel<Format, StoreF32>
                 <<<grid, dim3(kAttnThreads), 0, stream>>>(cache, q, qkv, gate_ld, positions,
                                                          selected, counts, out);
