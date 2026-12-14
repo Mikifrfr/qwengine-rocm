@@ -454,7 +454,13 @@ void moe_route_prefill(const float* router_logits, std::int32_t router_ld,
                        const float* shared_logits, std::int32_t T, std::int32_t* idx, float* wts,
                        float* sh_gate, std::int32_t* counts, hipStream_t stream) {
     if (T <= 0) return;
-    require(T <= 512, "moe_route_prefill: T must be <= 512");
+    // The EXL3 prefill path uses this histogram route even when decode
+    // routes directly. It has one wave per token and 256 global counters.
+    static const int limit = [] {
+        const char* v = std::getenv("QWR_ASTRA_LONG_CHUNK");
+        return v && std::atoi(v) == 1 ? 2048 : 512;
+    }();
+    require(T <= limit, "moe_route_prefill: T exceeds configured prefill range");
     require(router_logits != nullptr && idx != nullptr && wts != nullptr && sh_gate != nullptr &&
                 counts != nullptr,
             "moe_route_prefill: null pointer");
@@ -473,11 +479,7 @@ void moe_route_topk(const float* router_logits, std::int32_t router_ld,
                     const float* shared_logits, std::int32_t T, std::int32_t* idx, float* wts,
                     float* sh_gate, hipStream_t stream) {
     if (T <= 0) return;
-    static const int limit = [] {
-        const char* v = std::getenv("QWR_ASTRA_LONG_CHUNK");
-        return v && std::atoi(v) == 1 ? 2048 : 512;
-    }();
-    require(T <= limit, "moe_route_topk: T exceeds configured prefill range");
+    require(T <= 512, "moe_route_topk: T must be <= 512");
     require(router_logits != nullptr && idx != nullptr && wts != nullptr && sh_gate != nullptr,
             "moe_route_topk: null pointer");
     require(router_ld >= kMoeExperts, "moe_route_topk: router_ld < 256");
