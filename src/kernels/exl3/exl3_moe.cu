@@ -294,6 +294,25 @@ bool sup9_moe_dn_s1_enabled() {
     return env;
 }
 
+// QWR_W18_EXPERT=1 (default OFF): scheduling/register-pipeline pass over the horizontal
+// shared+routed T=4 verify MoE (up_oneshot_horiz_kernel + down_oneshot_s1_horiz_kernel). It does
+// not change any k-tile order, FMA order, slice reduction order, partial layout or fence:
+//   * the shared-expert CTAs (32 up / 16 down, the only short-grid/last-block CTAs) are packed
+//     into the first work slots instead of the tail wave, so they no longer extend the launch;
+//   * the routed strip prefetch loads the next LDS chunk into registers before the current chunk's
+//     decode+dot and stores it to LDS afterwards, so the global load no longer sits on the LDS
+//     store before the current chunk can execute;
+//   * the routed up epilogue drops the dead `act` store when SUP12_GR_NOWRITE is on (down reads
+//     xr_dn directly).
+// Same blocks, same work, same arithmetic; unset/0 leaves the master horizontal path untouched.
+bool w18_expert_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_W18_EXPERT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
 // QWR_SUP11_MOE_UP_S1=1 (default OFF): 1-slice zero-fence, zero-atomic, zero-up_part MoE up
 // oneshot kernel (4 colblks x ~25 unique experts = 100+ CTAs, 8 KB LDS via kKtc=2 + union).
 bool sup11_moe_up_s1_enabled() {
@@ -3029,7 +3048,7 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_decode_kernel(
 }
 
 // QWR_C14_MOE_HORIZ=1: Horizontal Shared+Routed up kernel (T = 4, sh_bits = 6).
-template <int bits, int ShBits, int Tokens>
+template <int bits, int ShBits, int Tokens, bool W18 = false>
 __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     const Bf16* __restrict__ x_bf16, const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -3064,15 +3083,33 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     const int g      = lane >> 2;
     const int a      = lane & 3;
 
-    if (static_cast<int>(blockIdx.y) >= nslots) {
-        if (blockIdx.z >= 2u) return;
+    int sched_w = 0;
+    bool is_shared = false;
+    if constexpr (W18) {
+        // Pack all 8 shared (slice, projection) tasks into work slots 0..7 (32 CTAs) so they
+        // enter the grid first instead of trailing the routed slices.
+        sched_w   = static_cast<int>(blockIdx.y) +
+                    static_cast<int>(gridDim.y) * static_cast<int>(blockIdx.z);
+        is_shared = sched_w < 8;
+    } else {
+        is_shared = static_cast<int>(blockIdx.y) >= nslots;
+    }
+    if (is_shared) {
+        int sh_slice;
+        bool is_up;
+        if constexpr (W18) {
+            sh_slice = sched_w >> 1;
+            is_up    = (sched_w & 1) != 0;
+        } else {
+            if (blockIdx.z >= 2u) return;
+            sh_slice = static_cast<int>(blockIdx.y) - nslots;
+            is_up    = (blockIdx.z != 0);
+        }
         constexpr int kShSlices = 4;
         constexpr int kShKtPer  = 32;  // 2048 / 16 / 4
         constexpr int kShChunks = 4;   // 32 * 16 / 128
         constexpr int kWords    = 8 * ShBits;
         constexpr int D         = 2;
-        const int sh_slice      = static_cast<int>(blockIdx.y) - nslots;
-        const bool is_up        = (blockIdx.z != 0);
         const int kt_begin      = sh_slice * kShKtPer;
         const int n             = sh_gate.n;  // 512
         const int k             = sh_gate.k;  // 2048
@@ -3227,10 +3264,21 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
         return;
     }
 
-    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
-    const std::int32_t e = uniq[blockIdx.y];
+    int rtask_y = 0;
+    int slice   = 0;
+    if constexpr (W18) {
+        const int rtask = sched_w - 8;
+        if (rtask < 0 || rtask >= nslots * slices) return;
+        rtask_y = rtask % nslots;
+        slice   = rtask / nslots;
+    } else {
+        rtask_y = static_cast<int>(blockIdx.y);
+        slice   = static_cast<int>(blockIdx.z);
+    }
+    if (rtask_y >= *uniq_n) return;
+    const std::int32_t e = uniq[rtask_y];
     const std::uint64_t* mask =
-        uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
+        uniq_mask + static_cast<std::size_t>(rtask_y) * kMoeMaskWords;
     std::int32_t slots[Tokens];
     const int cnt = mask_slots<Tokens>(mask, slots);
     if (cnt == 0) return;
@@ -3243,7 +3291,6 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     const __half* xg        = reinterpret_cast<const __half*>(xr);
     const __half* xu = reinterpret_cast<const __half*>(xr) + static_cast<std::size_t>(nslots + 1) * k;
 
-    const int slice    = static_cast<int>(blockIdx.z);
     const int kt_begin = slice * kt_per_slice;
     const int kt_end   = std::min(kt_total, kt_begin + kt_per_slice);
     if (kt_begin >= kt_end) return;
@@ -3265,6 +3312,8 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     const __half2* xg2 = reinterpret_cast<const __half2*>(xg);
     const __half2* xu2 = reinterpret_cast<const __half2*>(xu);
     constexpr int W    = 8 * bits;
+    constexpr int kUpVec = (kKtc * kS) / 4;
+    static_assert(kUpVec <= kThreads, "up_oneshot_horiz: 1 uint4/thread max");
 
     int kt  = kt_begin;
     int buf = 0;
@@ -3276,7 +3325,15 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     for (;;) {
         const int nxt   = kt + kKtc;
         const bool more = nxt < kt_end;
-        if (more) {
+        [[maybe_unused]] uint4 rg{}, ru{};
+        if constexpr (W18) {
+            if (more && tid < kUpVec) {
+                rg = reinterpret_cast<const uint4*>(
+                         tgu + sbase + static_cast<std::size_t>(nxt) * kS)[tid];
+                ru = reinterpret_cast<const uint4*>(
+                         tuu + sbase + static_cast<std::size_t>(nxt) * kS)[tid];
+            }
+        } else if (more) {
             up_oneshot_fetch<bits>(sm.r.sT[0][buf ^ 1], sm.r.sT[1][buf ^ 1],
                                    tgu + sbase + static_cast<std::size_t>(nxt) * kS,
                                    tuu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
@@ -3295,6 +3352,12 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
                                             k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
         }
         if (!more) break;
+        if constexpr (W18) {
+            if (tid < kUpVec) {
+                reinterpret_cast<uint4*>(&sm.r.sT[0][buf ^ 1][0][0])[tid] = rg;
+                reinterpret_cast<uint4*>(&sm.r.sT[1][buf ^ 1][0][0])[tid] = ru;
+            }
+        }
         __syncthreads();
         buf ^= 1;
         kt = nxt;
@@ -3336,7 +3399,7 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     if (tid == 0) {
         const unsigned last = static_cast<unsigned>(slices) - 1u;
         const unsigned old  = atomicInc(reinterpret_cast<unsigned*>(ctr) +
-                                           static_cast<std::size_t>(blockIdx.y) * kUpTiles +
+                                           static_cast<std::size_t>(rtask_y) * kUpTiles +
                                            static_cast<std::size_t>(blockIdx.x),
                                        last);
         sm.r.sWin = old == last ? 1 : 0;
@@ -3396,7 +3459,7 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
 }
 
 // QWR_C14_MOE_HORIZ=1: Horizontal Shared+Routed down_oneshot_s1 kernel (T = 4, sh_bits = 6).
-template <int bits, int ShBits, int Tokens, int ChunkKt = kSupDnChunkKt>
+template <int bits, int ShBits, int Tokens, int ChunkKt = kSupDnChunkKt, bool W18 = false>
 __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -3424,7 +3487,16 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
     const int g      = lane >> 2;
     const int a      = lane & 3;
 
-    if (static_cast<int>(blockIdx.y) == nslots) {
+    bool is_shared = false;
+    int routed_y   = 0;
+    if constexpr (W18) {
+        is_shared = static_cast<int>(blockIdx.y) == 0;
+        routed_y  = static_cast<int>(blockIdx.y) - 1;
+    } else {
+        is_shared = static_cast<int>(blockIdx.y) == nslots;
+        routed_y  = static_cast<int>(blockIdx.y);
+    }
+    if (is_shared) {
         constexpr int kShKt     = 32;  // 512 / 16
         constexpr int kShChunks = 4;   // 512 / 128
         constexpr int kWords    = 8 * ShBits;
@@ -3534,10 +3606,10 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
         return;
     }
 
-    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
-    const std::int32_t e = uniq[blockIdx.y];
+    if (routed_y < 0 || routed_y >= *uniq_n) return;
+    const std::int32_t e = uniq[routed_y];
     const std::uint64_t* mask =
-        uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
+        uniq_mask + static_cast<std::size_t>(routed_y) * kMoeMaskWords;
     std::int32_t slots[Tokens];
     const int cnt = mask_slots<Tokens>(mask, slots);
     if (cnt == 0) return;
@@ -3563,12 +3635,25 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
 
     int kt  = 0;
     int buf = 0;
+    constexpr int kDnVec  = (ChunkKt * kS) / 4;
+    constexpr int kDnPerT = (kDnVec + kThreads - 1) / kThreads;
     down_oneshot_fetch<bits, ChunkKt>(sm.r.sD[0], tdu + sbase, tid);
     __syncthreads();
     for (;;) {
         const int nxt   = kt + ChunkKt;
         const bool more = nxt < kt_total;
-        if (more) {
+        [[maybe_unused]] uint4 rd[kDnPerT];
+        if constexpr (W18) {
+            if (more) {
+                const uint4* src4 = reinterpret_cast<const uint4*>(
+                    tdu + sbase + static_cast<std::size_t>(nxt) * kS);
+#pragma unroll
+                for (int r = 0; r < kDnPerT; ++r) {
+                    const int idx = tid + r * kThreads;
+                    if (idx < kDnVec) rd[r] = src4[idx];
+                }
+            }
+        } else if (more) {
             down_oneshot_fetch<bits, ChunkKt>(sm.r.sD[buf ^ 1],
                                               tdu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
         }
@@ -3586,6 +3671,14 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
                                                        sh, kt * 8, acc);
         }
         if (!more) break;
+        if constexpr (W18) {
+            uint4* dst4 = reinterpret_cast<uint4*>(&sm.r.sD[buf ^ 1][0][0]);
+#pragma unroll
+            for (int r = 0; r < kDnPerT; ++r) {
+                const int idx = tid + r * kThreads;
+                if (idx < kDnVec) dst4[idx] = rd[r];
+            }
+        }
         __syncthreads();
         buf ^= 1;
         kt = nxt;
@@ -6571,17 +6664,38 @@ void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& 
     const int up_s           = choose_slices(up_kt, kTkUpSlices, up_env_slices());
     const int kt_per_slice   = up_kt / up_s;
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots + 4), static_cast<unsigned>(std::max(up_s, 2)));
+    const bool w18 = w18_expert_enabled() &&
+                     exl3_trellis_layout() == kExl3TrellisLayoutStrip && up_s >= 2 &&
+                     ex.gate.k_bits >= 1 && ex.gate.k_bits <= 4 &&
+                     ex.down.k_bits >= 1 && ex.down.k_bits <= 4 &&
+                     ws.up_part != nullptr && ws.fuse_ctr != nullptr && ws.xr_dn != nullptr;
+    if (w18) {
+        std::uint16_t* act_arg = sup12_gr_nowrite_enabled() ? nullptr : ws.act;
+#define QWR_UP_HORIZ_W18(B)                                                                      \
+    up_oneshot_horiz_kernel<B, 6, 4, true><<<g, kThreads, 0, stream>>>(                          \
+        x, ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, act_arg, ws.up_part,             \
+        kt_per_slice, ws.fuse_ctr, ws.xr_dn, up_s, sh_gate, sh_up, sh_ws.part_gu, sh_ws.ctr,     \
+        sh_act)
+        switch (ex.gate.k_bits) {
+        case 1: QWR_UP_HORIZ_W18(1); break;
+        case 2: QWR_UP_HORIZ_W18(2); break;
+        case 3: QWR_UP_HORIZ_W18(3); break;
+        default: QWR_UP_HORIZ_W18(4); break;
+        }
+#undef QWR_UP_HORIZ_W18
+    } else {
 #define QWR_UP_HORIZ(B)                                                                          \
     up_oneshot_horiz_kernel<B, 6, 4><<<g, kThreads, 0, stream>>>(                                \
         x, ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice,\
         ws.fuse_ctr, ws.xr_dn, up_s, sh_gate, sh_up, sh_ws.part_gu, sh_ws.ctr, sh_act)
-    switch (ex.gate.k_bits) {
-    case 1: QWR_UP_HORIZ(1); break;
-    case 2: QWR_UP_HORIZ(2); break;
-    case 3: QWR_UP_HORIZ(3); break;
-    default: QWR_UP_HORIZ(4); break;
-    }
+        switch (ex.gate.k_bits) {
+        case 1: QWR_UP_HORIZ(1); break;
+        case 2: QWR_UP_HORIZ(2); break;
+        case 3: QWR_UP_HORIZ(3); break;
+        default: QWR_UP_HORIZ(4); break;
+        }
 #undef QWR_UP_HORIZ
+    }
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("exl3_moe_up_decode_horiz: launch failed");
     }
@@ -6599,6 +6713,32 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
     const std::int32_t nslots = M * kTopK;
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots + 1), 1u);
     const bool dn4 = c14_moe_dn4_enabled();
+    const bool w18 = w18_expert_enabled() &&
+                     exl3_trellis_layout() == kExl3TrellisLayoutStrip &&
+                     ex.down.k_bits >= 1 && ex.down.k_bits <= 4 &&
+                     ws.xr_dn != nullptr && ws.yrot != nullptr && ws.uniq != nullptr &&
+                     ws.uniq_mask != nullptr && ws.uniq_n != nullptr && ws.wts != nullptr;
+    if (w18) {
+#define QWR_DN_HORIZ_W18(B)                                                                      \
+    do {                                                                                         \
+        if (dn4) {                                                                               \
+            down_oneshot_s1_horiz_kernel<B, 6, 4, 4, true><<<g, kThreads, 0, stream>>>(          \
+                ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, sh_act, sh_down,\
+                sh_ws.part_down);                                                                \
+        } else {                                                                                 \
+            down_oneshot_s1_horiz_kernel<B, 6, 4, 8, true><<<g, kThreads, 0, stream>>>(          \
+                ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, sh_act, sh_down,\
+                sh_ws.part_down);                                                                \
+        }                                                                                        \
+    } while (0)
+        switch (ex.down.k_bits) {
+        case 1: QWR_DN_HORIZ_W18(1); break;
+        case 2: QWR_DN_HORIZ_W18(2); break;
+        case 3: QWR_DN_HORIZ_W18(3); break;
+        default: QWR_DN_HORIZ_W18(4); break;
+        }
+#undef QWR_DN_HORIZ_W18
+    } else {
 #define QWR_DN_HORIZ(B)                                                                          \
     do {                                                                                         \
         if (dn4) {                                                                               \
@@ -6611,13 +6751,14 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
                 sh_ws.part_down);                                                                \
         }                                                                                        \
     } while (0)
-    switch (ex.down.k_bits) {
-    case 1: QWR_DN_HORIZ(1); break;
-    case 2: QWR_DN_HORIZ(2); break;
-    case 3: QWR_DN_HORIZ(3); break;
-    default: QWR_DN_HORIZ(4); break;
-    }
+        switch (ex.down.k_bits) {
+        case 1: QWR_DN_HORIZ(1); break;
+        case 2: QWR_DN_HORIZ(2); break;
+        case 3: QWR_DN_HORIZ(3); break;
+        default: QWR_DN_HORIZ(4); break;
+        }
 #undef QWR_DN_HORIZ
+    }
     if (sup12_combine_64_enabled()) {
         combine_shared_64_kernel<<<dim3(kHid / 128, static_cast<unsigned>(M)), 32, 0, stream>>>(
             ws.yrot, ws.wts, sh_ws.part_down, 1, sh_down.svh, ws.sh_gate, inj, X, kHid, M);
