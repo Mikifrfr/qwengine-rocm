@@ -4598,6 +4598,17 @@ constexpr int kPreTile = 16;
 constexpr int kHotTile   = 64;
 constexpr int kHotGroups = kHotTile / kPreTile;
 constexpr int kHotMin    = 64;
+// A 33..63-slot remainder normally costs 3 or 4 separate tile decodes.
+// The grouped path already zero-pads its input, and masks all output writes.
+// Size the work list and grids from the same lower bound as the planner.
+int astra_group_min() {
+    static const int threshold = [] {
+        const char* s = std::getenv("QWR_ASTRA_GROUP_MIN");
+        const int n = s ? std::atoi(s) : 0;
+        return n > kPreTile && n < kHotTile ? n : kHotMin;
+    }();
+    return threshold;
+}
 constexpr int kHotK      = 128; // k values staged per LDS block in the hot-expert kernels
 constexpr int kHotBlocks = 2;   // hot-expert CTAs/CU the 23 KB KStage leaves room for
 
@@ -4617,8 +4628,8 @@ __global__ void build_tiles_kernel(const std::int32_t* __restrict__ idx, std::in
             slot_off[e] = o;
             const std::int32_t c = counts[e];
             if (hot_min > 0 && c >= hot_min) {
-                const std::int32_t hg = c / kHotTile;
-                const std::int32_t rm = c - hg * kHotTile;
+                const std::int32_t hg = (c + kHotTile - hot_min) / kHotTile;
+                const std::int32_t rm = std::max(0, c - hg * kHotTile);
                 hl += hg;
                 tl += (rm + kPreTile - 1) / kPreTile;
             } else {
@@ -4633,11 +4644,11 @@ __global__ void build_tiles_kernel(const std::int32_t* __restrict__ idx, std::in
         for (int e = 0; e < kMoeExperts; ++e) {
             const std::int32_t c = counts[e];
             if (hot_min > 0 && c >= hot_min) {
-                const std::int32_t hg  = c / kHotTile;
-                const std::int32_t rem = c - hg * kHotTile;
+                const std::int32_t hg  = (c + kHotTile - hot_min) / kHotTile;
+                const std::int32_t rem = std::max(0, c - hg * kHotTile);
                 for (int i = 0; i < hg; ++i) {
                     hot_tiles[hl + i] =
-                        make_int4(e, slot_off[e] + i * kHotTile, kHotTile, 0);
+                        make_int4(e, slot_off[e] + i * kHotTile, std::min(kHotTile, c - i * kHotTile), 0);
                 }
                 hl += hg;
                 const std::int32_t nt = (rem + kPreTile - 1) / kPreTile;
@@ -5339,9 +5350,9 @@ constexpr std::int32_t prefill_max_tiles(std::int32_t max_tokens) {
     return kMoeExperts + (max_tokens * kMoeTopK + kPreTile - 1) / kPreTile + 1;
 }
 
-// 64-slot tiles are only ever full groups, so at most slots / 64 of them can exist.
-constexpr std::int32_t prefill_max_hot_tiles(std::int32_t max_tokens) {
-    return (max_tokens * kMoeTopK) / kHotTile + 1;
+// Every grouped tile consumes at least astra_group_min() input slots.
+std::int32_t prefill_max_hot_tiles(std::int32_t max_tokens) {
+    return (max_tokens * kMoeTopK) / astra_group_min() + 1;
 }
 
 // Runtime split-K geometry. QWR_MOE_UP_SLICES / QWR_MOE_DN_SLICES pick the live slice count for
@@ -6127,7 +6138,7 @@ Exl3MoeWorkspace make_exl3_moe_workspace(void* base, std::int32_t max_tokens) {
     if (ws.fuse_ctr != nullptr) {
         (void)hipMemset(ws.fuse_ctr, 0, sizeof(std::uint32_t) * kFuseCtrCount);
     }
-    ws.hot_min   = kHotMin;
+    ws.hot_min   = astra_group_min();
     ws.max_tokens = max_tokens;
     return ws;
 }
