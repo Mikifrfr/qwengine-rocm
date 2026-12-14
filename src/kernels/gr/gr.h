@@ -100,6 +100,8 @@ void gr_split_exl3_rot(const float* part, std::int32_t slices, const __half* svh
 // (3) gr_mix_exl3_up = out_had(up) + dflash_gr_mix + f32_to_bf16:
 //     `part` is the [slices][T][8192] F32 GEMV partials buffer, `svh` the up output sign vector.
 //     Writes the F32 gr_up staging row (kept for diagnostics) and mix[t][2048] as BF16.
+// QWR_W18_RESIDUAL=1 (default OFF) selects bit-identical decode kernels for (1)-(3) that remove
+// redundant CTA barriers, the GrMix LDS transpose, and repeated inject-weight loads across tokens.
 void gr_mix_exl3_up(const float* part, std::int32_t slices, const __half* svh, const float* Xn,
                     std::int32_t tokens, float* gr_up, hip_bfloat16* mix, hipStream_t stream);
 

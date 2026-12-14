@@ -117,6 +117,17 @@ bool ov2_gr_rows(std::int32_t tokens) {
     return tokens >= 2 && tokens <= 4 && ov2_gr_enabled();
 }
 
+// QWR_W18_RESIDUAL=1 (default OFF): bit-identical decode GR residual path. The kernels selected
+// below keep the active ordered reductions and FP expressions, but remove redundant barriers,
+// LDS round-trips and global weight reloads. Unset or 0 leaves every launch untouched.
+bool w18_residual_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWR_W18_RESIDUAL");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 // Phase A: group RMSNorm of the four streams into `dst` (global FP32 for the standalone kernel or
 // the owning fused workgroup) and, when `stage` is non-null, the same values quantized into the
 // Q8_1 pair LDS blocks. Per stream: 2048 values over 1024 threads, one deterministic block sum.
@@ -903,6 +914,210 @@ static __global__ void __launch_bounds__(256)
     }
 }
 
+// QWR_W18_RESIDUAL=1: 512-thread (16-warp) stream kernel, one 128-value chunk per warp. Each
+// thread owns four consecutive values, i.e. two adjacent threads of the original 1024-thread
+// mapping. The two partials replay the original xor butterfly offsets 16,8,4,2 on both halves and
+// finish with the offset-1 pair add, giving the exact same per-warp sum before the same ordered
+// 32-wave scratch accumulation. Because a warp now owns a full 128-value chunk, the BF16-rounded
+// values are rotated directly from registers: no s_xn LDS fill and no second CTA barrier. The
+// remaining writes (Xn, Xn_bf16, xr) are the same values at the same offsets.
+static __global__ void __launch_bounds__(512)
+    gr_norm_rot_stream_w18_kernel(const float* __restrict__ x, const float* __restrict__ hc_norm,
+                                  float* __restrict__ xn, hip_bfloat16* __restrict__ xn_bf16,
+                                  const __half* __restrict__ suh, std::uint16_t* __restrict__ xr) {
+    __shared__ float s_red[kGrWaves];
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int t    = static_cast<int>(blockIdx.x);
+    const int s    = static_cast<int>(blockIdx.y);
+    const int d0   = tid * 4;
+    const std::int64_t off =
+        static_cast<std::int64_t>(t) * kWidth + static_cast<std::int64_t>(s) * kHidden;
+    const float4 xv = load_vec<float4>(x + off + d0);
+    const float4 wv = load_vec<float4>(hc_norm + static_cast<std::int64_t>(s) * kHidden + d0);
+
+    // c0/c1 are the original partials of threads 2j and 2j+1. Offsets 8,4,2,1 on lane bits
+    // correspond to original offsets 16,8,4,2; c0+c1 is the original final offset-1 add.
+    float c0 = fmaf(xv.x, xv.x, xv.y * xv.y);
+    float c1 = fmaf(xv.z, xv.z, xv.w * xv.w);
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) {
+        c0 += __shfl_xor_sync(hip::kWaveMask, c0, o);
+        c1 += __shfl_xor_sync(hip::kWaveMask, c1, o);
+    }
+    if ((lane & 15) == 0) s_red[(warp << 1) + (lane >> 4)] = c0 + c1;
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kGrWaves; ++w) total += s_red[w];
+    const float r  = rsqrtf(total * (1.0f / static_cast<float>(kHidden)) + dims::kRmsEps);
+    const float n0 = xv.x * r * wv.x;
+    const float n1 = xv.y * r * wv.y;
+    const float n2 = xv.z * r * wv.z;
+    const float n3 = xv.w * r * wv.w;
+    store_vec<float4>(xn + off + d0, make_float4(n0, n1, n2, n3));
+
+    const std::uint16_t h0 = bf16_bits_of(n0);
+    const std::uint16_t h1 = bf16_bits_of(n1);
+    const std::uint16_t h2 = bf16_bits_of(n2);
+    const std::uint16_t h3 = bf16_bits_of(n3);
+    const std::uint32_t p01 =
+        static_cast<std::uint32_t>(h0) | (static_cast<std::uint32_t>(h1) << 16);
+    const std::uint32_t p23 =
+        static_cast<std::uint32_t>(h2) | (static_cast<std::uint32_t>(h3) << 16);
+    store_vec<uint2>(xn_bf16 + off + d0, make_uint2(p01, p23));
+
+    const int idx = s * kHidden + d0;
+    const uint2 sb  = load_vec<uint2>(suh + idx);
+    const __half2 sh0 = *reinterpret_cast<const __half2*>(&sb.x);
+    const __half2 sh1 = *reinterpret_cast<const __half2*>(&sb.y);
+    float v[4];
+    v[0] = bf16_to_float_d(bf16_dev_from_bits(h0)) * __half2float(__low2half(sh0));
+    v[1] = bf16_to_float_d(bf16_dev_from_bits(h1)) * __half2float(__high2half(sh0));
+    v[2] = bf16_to_float_d(bf16_dev_from_bits(h2)) * __half2float(__low2half(sh1));
+    v[3] = bf16_to_float_d(bf16_dev_from_bits(h3)) * __half2float(__high2half(sh1));
+    exl3::had128_wave_scaled(v, lane);
+    const std::uint16_t o0 = gr_f16_bits(__float2half_rn(v[0]));
+    const std::uint16_t o1 = gr_f16_bits(__float2half_rn(v[1]));
+    const std::uint16_t o2 = gr_f16_bits(__float2half_rn(v[2]));
+    const std::uint16_t o3 = gr_f16_bits(__float2half_rn(v[3]));
+    const std::uint32_t q01 =
+        static_cast<std::uint32_t>(o0) | (static_cast<std::uint32_t>(o1) << 16);
+    const std::uint32_t q23 =
+        static_cast<std::uint32_t>(o2) | (static_cast<std::uint32_t>(o3) << 16);
+    store_vec<uint2>(xr + static_cast<std::int64_t>(t) * kWidth + idx, make_uint2(q01, q23));
+}
+
+// QWR_W18_RESIDUAL=1: one launch for the down epilogue + inject + up rotate. Lo warps keep the
+// exact ASTRA_GR independent representation (one 128-wide chunk per warp). Inject warps are grouped
+// by stream so all T token warps of a stream share that stream's BF16 weight rows through the same
+// CTA L1; each warp walks the same lane-stride-32 FMA chain and xor tree as the ordered kernel.
+static __global__ void __launch_bounds__(256)
+    gr_split_exl3_rot_w18_kernel(const float* __restrict__ part, int slices,
+                                 const __half* __restrict__ svh,
+                                 const hip_bfloat16* __restrict__ inject,
+                                 const hip_bfloat16* __restrict__ xn,
+                                 const __half* __restrict__ suh_up, float* __restrict__ lo,
+                                 hip_bfloat16* __restrict__ lo_bf16, float* __restrict__ inj_raw,
+                                 float* __restrict__ inj, std::uint16_t* __restrict__ xr_up,
+                                 int tokens) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int bid  = static_cast<int>(blockIdx.x);
+
+    if (bid < 2 * tokens) {
+        if (warp != 0) return;
+        const int t     = bid >> 1;
+        const int chunk = (bid & 1) * 128;
+        float v[4]      = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+        for (int s = 0; s < slices; ++s) {
+            const float* p = part + (static_cast<std::int64_t>(s) * tokens + t) * kLowRank +
+                             chunk + lane * 4;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] += p[i];
+        }
+        exl3::had128_wave_scaled(v, lane);
+        const __half* sv = svh + chunk;
+        hip_bfloat16 bf[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx  = chunk + lane * 4 + i;
+            const float y  = v[i] * __half2float(sv[lane * 4 + i]);
+            const float vv = y * 0.25f;
+            const float s_val = vv / (1.0f + __expf(-vv));
+            if (lo != nullptr) lo[static_cast<std::int64_t>(t) * kLowRank + idx] = s_val;
+            bf[i] = hip_bfloat16(s_val);
+            if (lo_bf16 != nullptr) {
+                lo_bf16[static_cast<std::int64_t>(t) * kLowRank + idx] = bf[i];
+            }
+        }
+        const int uidx = chunk + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = bf16_to_float_d(bf[i]) * __half2float(suh_up[uidx + i]);
+        }
+        exl3::had128_wave_scaled(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            xr_up[static_cast<std::int64_t>(t) * kLowRank + uidx + i] =
+                gr_f16_bits(__float2half_rn(v[i]));
+        }
+        return;
+    }
+
+    const int group = tokens < 4 ? tokens : 4;
+    const int ib    = bid - 2 * tokens;
+    const int s     = ib % kStreams;
+    const int g     = ib / kStreams;
+    const int t     = g * group + warp;
+    if (t >= tokens || warp >= group) return;
+    const hip_bfloat16* xrow = xn + static_cast<std::int64_t>(t) * kWidth;
+    const hip_bfloat16* w    = inject + static_cast<std::int64_t>(s) * kWidth;
+    float acc                = 0.0f;
+#pragma unroll 32
+    for (int i = lane; i < kWidth; i += 32) {
+        acc = fmaf(bf16_to_float_d(xrow[i]), bf16_to_float_d(w[i]), acc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
+    if (lane == 0) {
+        if (inj_raw != nullptr) inj_raw[static_cast<std::int64_t>(t) * kStreams + s] = acc;
+        const float vv = acc * 0.25f;
+        inj[static_cast<std::int64_t>(t) * kStreams + s] = 2.0f / (1.0f + __expf(-vv));
+    }
+}
+
+// QWR_W18_RESIDUAL=1: one 32-lane block per (token, 128-column chunk). A single warp now computes
+// all four streams of its chunk, so the stream gate values stay in registers and are consumed in
+// the exact 0..3 accumulation order of the original kernel. This removes the sy[4][128] LDS
+// transpose, the CTA barrier, four-fold warp duplication, and vectorizes the part/xn loads; all FP
+// operations and their order per mix element are unchanged.
+static __global__ void __launch_bounds__(32)
+    gr_mix_exl3_up_w18_kernel(const float* __restrict__ part, int slices,
+                              const __half* __restrict__ svh, const float* __restrict__ xn,
+                              float* __restrict__ gr_up, hip_bfloat16* __restrict__ mix,
+                              int tokens) {
+    const int t      = static_cast<int>(blockIdx.x);
+    const int dchunk = static_cast<int>(blockIdx.y) * 128;
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    float m[4]       = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        const int col = s * kHidden + dchunk;
+        float v[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+        for (int sl = 0; sl < slices; ++sl) {
+            const float* p =
+                part + (static_cast<std::int64_t>(sl) * tokens + t) * kWidth + col + lane * 4;
+            const float4 pv = load_vec<float4>(p);
+            v[0] += pv.x;
+            v[1] += pv.y;
+            v[2] += pv.z;
+            v[3] += pv.w;
+        }
+        exl3::had128_wave_scaled(v, lane);
+        const __half* sv = svh + col;
+        const float4 xv  = load_vec<float4>(xn + static_cast<std::int64_t>(t) * kWidth + col +
+                                           lane * 4);
+        const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c  = lane * 4 + i;
+            const float y = v[i] * __half2float(sv[c]);
+            if (gr_up != nullptr) gr_up[static_cast<std::int64_t>(t) * kWidth + col + c] = y;
+            m[i] += (1.0f / (1.0f + __expf(-y))) * xs[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        mix[static_cast<std::int64_t>(t) * kHidden + dchunk + lane * 4 + i] =
+            hip_bfloat16(0.25f * m[i]);
+    }
+}
+
 // out_had(down) + gr_inject_bf16 + gr_split_exl3 + rot_rows(up): one 256-thread block per token.
 // Warps 0-1 own the two 128-wide chunks of the 256-row down output (sum over slices, H128, svh,
 // silu, BF16 round, then the up rotate of their own chunk), warps 4-7 own the four inject rows.
@@ -1318,7 +1533,11 @@ void gr_norm_rot_exl3(const float* X, std::int32_t tokens, const float* hc_norm,
     require(aligned(X, 16) && aligned(hc_norm, 16) && aligned(Xn, 16) && aligned(Xn_bf16, 2) &&
                 aligned(down_suh, 2) && aligned(xr, 2),
             kOp, "pointers must be aligned");
-    if (c14_gr_fast_enabled() && aligned(Xn_bf16, 16) && aligned(down_suh, 8) && aligned(xr, 8)) {
+    if (w18_residual_enabled() && aligned(Xn_bf16, 8) && aligned(down_suh, 8) &&
+        aligned(xr, 8)) {
+        gr_norm_rot_stream_w18_kernel<<<dim3(static_cast<unsigned>(tokens), kStreams), 512, 0,
+                                        stream>>>(X, hc_norm, Xn, Xn_bf16, down_suh, xr);
+    } else if (c14_gr_fast_enabled() && aligned(Xn_bf16, 16) && aligned(down_suh, 8) && aligned(xr, 8)) {
         gr_norm_rot_256_kernel<<<dim3(static_cast<unsigned>(tokens), kStreams), 256, 0, stream>>>(
             X, hc_norm, Xn, Xn_bf16, down_suh, xr);
     } else if (rail_mixbase_enabled()) {
@@ -1354,7 +1573,14 @@ void gr_split_exl3_rot(const float* part, std::int32_t slices, const __half* svh
         const char* v = std::getenv("QWR_ASTRA_GR");
         return v && std::atoi(v) == 1;
     }();
-    if (c14_gr_fast_enabled() && aligned(part, 16) && aligned(inject, 16) && aligned(Xn_bf16, 16)) {
+    if (w18_residual_enabled()) {
+        const int group    = tokens < 4 ? tokens : 4;
+        const int ngroups  = (tokens + group - 1) / group;
+        const int blocks   = tokens * 2 + kStreams * ngroups;
+        const int threads  = group * 32;
+        gr_split_exl3_rot_w18_kernel<<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+            part, slices, svh, inject, Xn_bf16, up_suh, lo_w, lb, ir_w, inj, xr_up, tokens);
+    } else if (c14_gr_fast_enabled() && aligned(part, 16) && aligned(inject, 16) && aligned(Xn_bf16, 16)) {
         gr_split_exl3_rot_kernel<true, true, true><<<dim3(static_cast<unsigned>(tokens), 6), 32, 0,
                                                      stream>>>(
             part, slices, svh, inject, Xn_bf16, up_suh, lo_w, lb, ir_w, inj, xr_up);
@@ -1384,7 +1610,10 @@ void gr_mix_exl3_up(const float* part, std::int32_t slices, const __half* svh, c
     }();
     float* gu_w = gr_nowrite ? nullptr : gr_up;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kHidden / 128));
-    if (ov2_gr_rows(tokens) || (c14_gr_fast_enabled() && aligned(part, 16))) {
+    if (w18_residual_enabled() && aligned(part, 16) && aligned(Xn, 16)) {
+        gr_mix_exl3_up_w18_kernel<<<grid, 32, 0, stream>>>(part, slices, svh, Xn, gu_w, mix,
+                                                          tokens);
+    } else if (ov2_gr_rows(tokens) || (c14_gr_fast_enabled() && aligned(part, 16))) {
         gr_mix_exl3_up_kernel<true><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gu_w, mix);
     } else {
         gr_mix_exl3_up_kernel<false><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gu_w, mix);
