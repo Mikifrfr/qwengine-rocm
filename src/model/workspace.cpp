@@ -167,11 +167,58 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     const std::size_t qsa_end = c.off;
     c.off = std::max({c.off, gdn_end, qsa_end});
 
-    w.router     = c.take<float>(T * dims::kRouterRows);
-    w.shexp_gate = c.take<float>(T);
-    w.shared_h   = c.take<hip_bfloat16>(T * dims::kSharedInter);
-    w.shared_up  = c.take<hip_bfloat16>(T * dims::kSharedInter);
-    w.y_shared   = c.take<float>(T * dims::kHidden);
+    auto carve_router = [&] {
+        w.router     = c.take<float>(T * dims::kRouterRows);
+        w.shexp_gate = c.take<float>(T);
+        w.shared_h   = c.take<hip_bfloat16>(T * dims::kSharedInter);
+        w.shared_up  = c.take<hip_bfloat16>(T * dims::kSharedInter);
+        w.y_shared   = c.take<float>(T * dims::kHidden);
+    };
+    auto carve_scores = [&] {
+        if (cut) {
+            // logits, the indexer score matrix and the QSA split/union scratch never hold live data at
+            // the same time inside one step (scores -> attention -> lm_head), so they share one region.
+            const std::size_t logit_bytes =
+                std::size_t(o.logit_rows) * dims::kVocab * sizeof(float);
+            const std::size_t score_bytes =
+                kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
+            const std::size_t attn_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens);
+            unsigned char* region = static_cast<unsigned char*>(
+                c.bytes(std::max({logit_bytes, score_bytes, attn_bytes})));
+            w.logits      = reinterpret_cast<float*>(region);
+            w.score_ws    = region;
+            w.score_ws_bytes = score_bytes;
+            w.attn_ws     = region;
+            w.attn_ws_bytes  = attn_bytes;
+        } else {
+            w.logits = c.take<float>(std::size_t(o.logit_rows) * dims::kVocab);
+        }
+    };
+    // QSA/GDN and the expert FFN are consecutive phases, including in the MTP
+    // layer. No QSA row or score survives the attention output projection.
+    // Keep residuals, injectors, PLE records, shared counters and linear
+    // scratch outside the overlap. DFlash uses a different lifetime model.
+    static const bool arena_requested = [] {
+        const char* v = std::getenv("QWR_ASTRA_ARENA");
+        return v && std::atoi(v) == 1;
+    }();
+    const bool arena = arena_requested && cut && o.has_exl3 && !o.has_dflash;
+    if (arena) {
+        carve_scores();
+        const std::size_t attn_end = c.off;
+        c.off = mixer_base;
+        carve_router();
+        const auto bytes = kernels::exl3_moe_workspace_bytes(o.max_tokens);
+        // The atomic last-arrival counters at the tail of the expert arena
+        // must always stay zero between calls. Reserve at least the entire
+        // one-token layout beyond attention, even for tiny prefill limits.
+        const auto reusable = bytes - kernels::exl3_moe_workspace_bytes(1);
+        if (attn_end > c.off + reusable) c.off = attn_end - reusable;
+        void* moe = c.bytes(bytes);
+        if (base) w.exl3_moe = kernels::make_exl3_moe_workspace(moe, o.max_tokens);
+    } else {
+        carve_router();
+    }
     if (!cut) {
         void* p = c.bytes(kernels::moe_decode_workspace_bytes());
         if (base) w.moe_decode = kernels::make_moe_decode_workspace(p);
@@ -187,24 +234,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
         w.V = c.take<hip_bfloat16>(T * dims::kHidden);
     }
     w.c_record = c.take<hip_bfloat16>(T * dims::kStreamHidden);
-    if (cut) {
-        // logits, the indexer score matrix and the QSA split/union scratch never hold live data at
-        // the same time inside one step (scores -> attention -> lm_head), so they share one region.
-        const std::size_t logit_bytes =
-            std::size_t(o.logit_rows) * dims::kVocab * sizeof(float);
-        const std::size_t score_bytes =
-            kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
-        const std::size_t attn_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens);
-        unsigned char* region = static_cast<unsigned char*>(
-            c.bytes(std::max({logit_bytes, score_bytes, attn_bytes})));
-        w.logits      = reinterpret_cast<float*>(region);
-        w.score_ws    = region;
-        w.score_ws_bytes = score_bytes;
-        w.attn_ws     = region;
-        w.attn_ws_bytes  = attn_bytes;
-    } else {
-        w.logits = c.take<float>(std::size_t(o.logit_rows) * dims::kVocab);
-    }
+    if (!arena) carve_scores();
 
     if (o.has_exl3) {
         w.exl3_lo        = c.take<float>(T * dims::kGrLowRankPadded);
@@ -217,9 +247,11 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
         // the required counter state (atomicInc wraps back to zero after each pass).
         void* shared_t1 = c.bytes(kernels::exl3_shared_t1_workspace_bytes());
         if (base) w.exl3_shared_t1 = kernels::make_exl3_shared_t1_workspace(shared_t1);
-        const std::size_t moe_bytes = kernels::exl3_moe_workspace_bytes(o.max_tokens);
-        void* moe_base              = c.bytes(moe_bytes);
-        if (base) w.exl3_moe = kernels::make_exl3_moe_workspace(moe_base, o.max_tokens);
+        if (!arena) {
+            const std::size_t moe_bytes = kernels::exl3_moe_workspace_bytes(o.max_tokens);
+            void* moe_base              = c.bytes(moe_bytes);
+            if (base) w.exl3_moe = kernels::make_exl3_moe_workspace(moe_base, o.max_tokens);
+        }
     }
 
     if (o.has_dflash) {
