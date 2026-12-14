@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(__x86_64__) || defined(__i386__)
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace qwr::model {
@@ -105,6 +107,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
             const std::int32_t tk = std::atoi(k2_env);
             if (tk > 0) draft_topk_ = std::clamp<std::int32_t>(tk, 1, 20);
         }
+        pair_root_ = env_flag("QWR_ASTRA_PAIR");
         // QWR_MTP_TREE4=1: exact T=4 two-branch tree (3 drafts per round, verify width 4). It needs
         // the fused, tree-aware GDN verify: the deployed three-launch verify prologue steps the
         // records sequentially, so slot 3 would see slot 1/2's state and the round would not be the
@@ -244,6 +247,76 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     set_sampling(k::SamplingConfig{});
 }
 
+void StepRunner::apply_loop_mode_fields(std::size_t slot) noexcept {
+    const StepLoopMode& m = loop_modes_[slot];
+    draft_temp_  = m.draft_temp;
+    draft_vocab_ = m.draft_vocab;
+    draft_topk_  = m.draft_topk;
+    pair_root_   = m.pair_root;
+}
+
+void StepRunner::reset_loop_runtime_state() noexcept {
+    tail_mass_        = 0.0f;
+    wide_head_        = false;
+    raw_greedy_       = true;
+    sampled_dflash_   = false;
+    sampled_          = false;
+    temperature_      = 0.0f;
+    draft_confidence_ = 0.0f;
+    draft_entropy_    = 0.0f;
+    last_mtp_count_   = 0;
+    last_mtp_.fill(0);
+}
+
+void StepRunner::configure_loop_modes(std::span<const StepLoopMode> modes) {
+    if (modes.empty() || modes.size() > kMaxLoopModes) {
+        throw std::invalid_argument("StepRunner: loop mode allowlist must contain 1.." +
+                                    std::to_string(kMaxLoopModes) + " entries");
+    }
+    for (std::size_t i = 0; i < modes.size(); ++i) {
+        const StepLoopMode& m = modes[i];
+        if (!std::isfinite(m.draft_temp) || m.draft_temp < 0.05f || m.draft_temp > 2.0f) {
+            throw std::invalid_argument("StepRunner: loop mode " + std::to_string(i) +
+                                        " draft temp is outside [0.05, 2.0]");
+        }
+        if (m.draft_topk < 1 || m.draft_topk > 20) {
+            throw std::invalid_argument("StepRunner: loop mode " + std::to_string(i) +
+                                        " draft topk is outside [1, 20]");
+        }
+        if (m.draft_vocab != 0 &&
+            (m.draft_vocab < 128 || m.draft_vocab >= dims::kVocab || m.draft_vocab % 128 != 0)) {
+            throw std::invalid_argument("StepRunner: loop mode " + std::to_string(i) +
+                                        " draft vocab must be 0 or a 128-multiple < kVocab");
+        }
+        if (m.draft_vocab > 0 && !rt_.forward().is_exl3()) {
+            throw std::invalid_argument("StepRunner: loop mode " + std::to_string(i) +
+                                        " draft vocab requires an EXL3 checkpoint");
+        }
+    }
+    loop_modes_.fill(StepLoopMode{});
+    for (std::size_t i = 0; i < modes.size(); ++i) loop_modes_[i] = modes[i];
+    loop_mode_count_ = modes.size();
+    active_loop_mode_ = 0;
+    apply_loop_mode_fields(0);
+    reset_loop_runtime_state();
+}
+
+bool StepRunner::activate_loop_mode(std::size_t slot) {
+    if (slot >= loop_mode_count_) throw std::out_of_range("StepRunner: loop mode out of range");
+    if (slot == active_loop_mode_) return false;
+    active_loop_mode_ = slot;
+    apply_loop_mode_fields(slot);
+    reset_loop_runtime_state();
+    hipStream_t s = rt_.stream();
+    QWR_HIP_CHECK(hipStreamSynchronize(s));
+    // Drop any stale proposal q/counters/scratch from the previous mode. set_sampling() rewrites
+    // both configs before the request runs; graphs from this mode live in graphs_[slot].
+    dev_.fill(0);
+    std::memset(in_host_, 0, sizeof(StepInDev));
+    std::memset(out_host_, 0, sizeof(StepOutDev));
+    return true;
+}
+
 void StepRunner::set_sampling(const k::SamplingConfig& config) {
     tail_mass_ = 0.0f;
     wide_head_ = false;
@@ -271,8 +344,9 @@ void StepRunner::set_sampling(const k::SamplingConfig& config) {
 }
 
 void StepRunner::reset_graphs() {
-    for (auto& bank : graphs_)
-        for (auto& g : bank) g.reset();
+    for (auto& mode_banks : graphs_)
+        for (auto& bank : mode_banks)
+            for (auto& g : bank) g.reset();
 }
 
 void StepRunner::warmup_graphs() {
@@ -284,6 +358,7 @@ void StepRunner::warmup_graphs() {
     const float saved_tmp    = temperature_;
     const bool saved_sampled = sampled_;
     const bool draft_en      = mtp_ || dflash_;
+    auto& mode_graphs        = graphs_[active_loop_mode_];
     std::vector<std::int32_t> widths;
     if (dflash_) {
         widths = {1, dflash_slots_ + 1};
@@ -308,7 +383,7 @@ void StepRunner::warmup_graphs() {
             temperature_    = (m == 1) ? 0.0f : 1.0f;
             sampled_dflash_ = (m >= 2);
             sampled_        = (m != 1);
-            auto& bank      = graphs_[std::size_t(m)];
+            auto& bank      = mode_graphs[std::size_t(m)];
             for (const std::int32_t T : widths) {
                 if (wide_head_ && T != 4) continue;
                 if (T > dims::kMaxGraphWidth || bank[std::size_t(T)]) continue;
@@ -579,17 +654,13 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
     // so the master path stays byte-for-byte identical.
     const k::SamplingConfig* dcfg =
         (draft_temp_ != 1.0f || draft_topk_ != 20) ? draft_config_dev_ : config_dev_;
-    static const bool pair = [] {
-        const char* v = std::getenv("QWR_ASTRA_PAIR");
-        return v && std::atoi(v) == 1;
-    }();
     static const bool triple6 = [] {
         const char* v = std::getenv("QWR_C14_TREE6_TRIPLE");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     const bool use_det_root =
         slot == 0 && sampled_dflash_ &&
-        ((pair && tree4_ && mtp_k_ == 3) || (triple6 && tree6_ && mtp_k_ == 5));
+        ((pair_root_ && tree4_ && mtp_k_ == 3) || (triple6 && tree6_ && mtp_k_ == 5));
     step_greedy_draft_advance(ws.logits, dv, nullptr, src_hidden, dst_hidden, out_dev_,
                               scratch_, dist, slot, s, dcfg, position,
                               /*force_sampled=*/true, use_det_root);
@@ -976,7 +1047,8 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
 
     wide_head_ = bands_ && tree4_round && tail_mass_ >= 0.045f;
     const int bank = wide_head_ ? 3 : static_cast<int>(step_graph_mode(raw_greedy_, sampled_dflash_));
-    auto& graph_slot = graphs_[std::size_t(bank)][std::size_t(T)];
+    auto& graph_slot =
+        graphs_[active_loop_mode_][std::size_t(bank)][std::size_t(T)];
     if (graph && !graph_slot) {
         DecodeGraphDefinition def;
         def.capture(s, [&] { enqueue_step(T, s, draft); });

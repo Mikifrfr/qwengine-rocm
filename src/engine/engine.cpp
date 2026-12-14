@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -27,14 +28,18 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace qwr {
 namespace {
@@ -62,6 +67,189 @@ engine::SampledVerifyCapability exact_sampled_verify_probe() {
     return engine::SampledVerifyCapability{
         true, true, engine::SpeculationController::kMaxWidth,
         engine::SpeculationController::kMaxModelDrafts, engine::kSampledSupportDefault};
+}
+
+std::string_view trim_ascii(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
+        text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+        text.remove_suffix(1);
+    return text;
+}
+
+bool parse_float_strict(std::string_view text, float& out) {
+    const std::string tmp(text);
+    char* end = nullptr;
+    const float value = std::strtof(tmp.c_str(), &end);
+    if (end == tmp.c_str() || *end != '\0' || !std::isfinite(value)) return false;
+    out = value;
+    return true;
+}
+
+bool parse_long_strict(std::string_view text, long& out) {
+    const std::string tmp(text);
+    char* end = nullptr;
+    const long value = std::strtol(tmp.c_str(), &end, 10);
+    if (end == tmp.c_str() || *end != '\0') return false;
+    out = value;
+    return true;
+}
+
+// QWR_W18_LOOP_MODES is the process-local allowlist: semicolon-separated immutable mode specs,
+// each starting from the baseline constructor values and overriding temp/vocab/topk/pair.
+std::vector<model::StepLoopMode> parse_loop_modes(std::string_view text,
+                                                  const model::StepLoopMode& base) {
+    std::vector<model::StepLoopMode> modes;
+    if (trim_ascii(text).empty()) {
+        throw StartupError("QWR_W18_LOOP=1 requires a non-empty QWR_W18_LOOP_MODES allowlist");
+    }
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t semi = text.find(';', start);
+        const std::string_view segment =
+            trim_ascii(text.substr(start, semi == std::string_view::npos ? std::string_view::npos
+                                                                         : semi - start));
+        if (segment.empty()) {
+            if (semi == std::string_view::npos && start == text.size()) break;
+            throw StartupError("QWR_W18_LOOP_MODES contains an empty mode entry");
+        }
+        if (modes.size() >= model::StepRunner::kMaxLoopModes) {
+            throw StartupError("QWR_W18_LOOP_MODES allows at most " +
+                               std::to_string(model::StepRunner::kMaxLoopModes) + " modes");
+        }
+        model::StepLoopMode mode = base;
+        bool seen_temp = false, seen_vocab = false, seen_topk = false, seen_pair = false;
+        std::size_t pos = 0;
+        for (;;) {
+            const std::size_t comma = segment.find(',', pos);
+            const std::string_view token = trim_ascii(
+                segment.substr(pos, comma == std::string_view::npos ? std::string_view::npos
+                                                                    : comma - pos));
+            if (token.empty()) {
+                throw StartupError("QWR_W18_LOOP_MODES has an empty key=value token");
+            }
+            const std::size_t eq = token.find('=');
+            if (eq == std::string_view::npos || eq == 0 || eq + 1 >= token.size()) {
+                throw StartupError(std::string("QWR_W18_LOOP_MODES token must be key=value: ") +
+                                   std::string(token));
+            }
+            const std::string_view key = trim_ascii(token.substr(0, eq));
+            const std::string_view val = trim_ascii(token.substr(eq + 1));
+            if (key == "temp") {
+                if (seen_temp) throw StartupError("QWR_W18_LOOP_MODES duplicate temp");
+                float v = 0.0f;
+                if (!parse_float_strict(val, v))
+                    throw StartupError("QWR_W18_LOOP_MODES invalid temp: " + std::string(val));
+                mode.draft_temp = v;
+                seen_temp = true;
+            } else if (key == "vocab") {
+                if (seen_vocab) throw StartupError("QWR_W18_LOOP_MODES duplicate vocab");
+                long v = 0;
+                if (!parse_long_strict(val, v) || v < 0 || v > std::numeric_limits<int>::max())
+                    throw StartupError("QWR_W18_LOOP_MODES invalid vocab: " + std::string(val));
+                mode.draft_vocab = static_cast<std::int32_t>(v);
+                seen_vocab = true;
+            } else if (key == "topk") {
+                if (seen_topk) throw StartupError("QWR_W18_LOOP_MODES duplicate topk");
+                long v = 0;
+                if (!parse_long_strict(val, v) || v < 1 || v > 20)
+                    throw StartupError("QWR_W18_LOOP_MODES invalid topk: " + std::string(val));
+                mode.draft_topk = static_cast<std::int32_t>(v);
+                seen_topk = true;
+            } else if (key == "pair") {
+                if (seen_pair) throw StartupError("QWR_W18_LOOP_MODES duplicate pair");
+                if (val != "0" && val != "1")
+                    throw StartupError("QWR_W18_LOOP_MODES pair must be 0 or 1");
+                mode.pair_root = val == "1";
+                seen_pair = true;
+            } else {
+                throw StartupError("QWR_W18_LOOP_MODES unknown key: " + std::string(key));
+            }
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1;
+        }
+        modes.push_back(mode);
+        if (semi == std::string_view::npos) break;
+        start = semi + 1;
+    }
+    return modes;
+}
+
+std::filesystem::path validate_loop_control_path(const char* raw) {
+    if (raw == nullptr || *raw == '\0') {
+        throw StartupError("QWR_W18_LOOP=1 requires QWR_W18_LOOP_FILE");
+    }
+    const std::filesystem::path path(raw);
+    const std::string text = path.string();
+    // Private local file only: absolute, no UNC/network or Windows device path prefix.
+    if (!path.is_absolute() || text.rfind("\\\\", 0) == 0 || text.rfind("//", 0) == 0) {
+        throw StartupError("QWR_W18_LOOP_FILE must be an absolute local file path");
+    }
+    return path;
+}
+
+std::optional<int> read_loop_control_mode(const std::filesystem::path& path, int mode_count,
+                                          std::string& error) {
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(path, ec);
+    if (ec) {
+        error = "cannot stat control file: " + ec.message();
+        return std::nullopt;
+    }
+    if (st.type() == std::filesystem::file_type::not_found) {
+        error = "control file missing";
+        return std::nullopt;
+    }
+    if (std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) {
+        error = "control file is not a regular local file";
+        return std::nullopt;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "cannot open control file";
+        return std::nullopt;
+    }
+    std::array<char, 65> buf{};
+    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    const std::streamsize n = in.gcount();
+    if (in.bad()) {
+        error = "cannot read control file";
+        return std::nullopt;
+    }
+    if (n <= 0) {
+        error = "control file is empty";
+        return std::nullopt;
+    }
+    if (n >= static_cast<std::streamsize>(buf.size())) {
+        error = "control file is too large";
+        return std::nullopt;
+    }
+    std::string_view text = trim_ascii(std::string_view(buf.data(), std::size_t(n)));
+    if (text.rfind("mode", 0) == 0) {
+        text = trim_ascii(text.substr(4));
+        if (text.empty() || text.front() != '=') {
+            error = "control file must contain N or mode=N";
+            return std::nullopt;
+        }
+        text = trim_ascii(text.substr(1));
+    }
+    if (text.empty()) {
+        error = "control file mode is empty";
+        return std::nullopt;
+    }
+    long id = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9' || id > 1000000) {
+            error = "control file must contain only a decimal mode id";
+            return std::nullopt;
+        }
+        id = id * 10 + (c - '0');
+    }
+    if (id < 0 || id >= mode_count) {
+        error = "control file mode " + std::to_string(id) + " is not in the allowlist";
+        return std::nullopt;
+    }
+    return static_cast<int>(id);
 }
 
 struct Event {
@@ -196,6 +384,7 @@ public:
 private:
     void run(std::promise<void>* ready);
     void start_runtime();
+    void apply_loop_control();
     void process(RequestState& request);
     void publish_stats();
 
@@ -212,6 +401,14 @@ private:
     bool sampled_spec_warned_ = false;
     bool dflash_active_       = false;
     bool mtp_active_          = false;
+    bool loop_enabled_        = false;
+    std::filesystem::path loop_control_path_;
+    std::size_t loop_mode_count_ = 1;
+    int active_loop_mode_        = 0;
+    std::string last_loop_error_;
+    engine::SpeculationMode proposal_mode_ = engine::SpeculationMode::Auto;
+    int proposal_max_mtp_                  = 0;
+    int proposal_max_lookup_               = 0;
     RuntimeStats local_;
 };
 
@@ -320,6 +517,24 @@ void Engine::Impl::start_runtime() {
     rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_hip_graph, mtp,
                                                   /*logit_diagnostics=*/false, dflash);
+    {
+        const char* loop_env = std::getenv("QWR_W18_LOOP");
+        const bool want_loop = loop_env != nullptr && *loop_env != '\0' && std::atoi(loop_env) != 0;
+        if (want_loop) {
+            loop_control_path_ = validate_loop_control_path(std::getenv("QWR_W18_LOOP_FILE"));
+            const char* modes_env = std::getenv("QWR_W18_LOOP_MODES");
+            if (modes_env == nullptr) {
+                throw StartupError("QWR_W18_LOOP=1 requires QWR_W18_LOOP_MODES");
+            }
+            const auto modes = parse_loop_modes(modes_env, runner_->current_loop_mode());
+            runner_->configure_loop_modes(modes);
+            loop_mode_count_ = modes.size();
+            active_loop_mode_ = 0;
+            loop_enabled_ = true;
+            spdlog::info("[w18.loop] enabled modes={} control={}", modes.size(),
+                         loop_control_path_.string());
+        }
+    }
     // Publish the exact sampled-verify capability before the first request is prepared. DFlash
     // keeps its QWR_SPEC_SAMPLED gate; MTP is opted in by QWR_MTP and must verify drafts exactly
     // at temperature > 0 so its emitted marginal stays the target p.
@@ -340,10 +555,13 @@ void Engine::Impl::start_runtime() {
                              : static_cast<int>(std::min<std::uint32_t>(
                                    options.speculative.max_lookup_drafts,
                                    engine::SpeculationController::kMaxLookupDrafts));
+    proposal_mode_ = mtp ? engine::SpeculationMode::Mtp
+                         : (dflash ? engine::SpeculationMode::DFlash
+                                   : to_mode(options.speculative.backend));
+    proposal_max_mtp_    = max_mtp;
+    proposal_max_lookup_ = max_look;
     controller_ = std::make_unique<engine::SpeculationController>(
-        mtp ? engine::SpeculationMode::Mtp
-            : (dflash ? engine::SpeculationMode::DFlash : to_mode(options.speculative.backend)),
-        max_mtp, max_look);
+        proposal_mode_, proposal_max_mtp_, proposal_max_lookup_);
     sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
 
     const auto& ws = rt_->weights().stats();
@@ -392,6 +610,7 @@ void Engine::Impl::run(std::promise<void>* ready) {
             current = request;
         }
         try {
+            if (loop_enabled_) apply_loop_control();
             process(*request);
         } catch (...) {
             request->fail(std::current_exception());
@@ -430,6 +649,38 @@ void Engine::Impl::publish_stats() {
     stats.active_request        = is_active;
     memory.snapshot_occupied    = sessions_->occupied();
     memory.host_pinned_bytes    = rt_->host_pinned_bytes() + sessions_->pinned_bytes();
+}
+
+void Engine::Impl::apply_loop_control() {
+    std::string error;
+    const auto selected =
+        read_loop_control_mode(loop_control_path_, static_cast<int>(loop_mode_count_), error);
+    if (!selected) {
+        if (error != last_loop_error_) {
+            last_loop_error_ = error;
+            spdlog::warn("[w18.loop] keeping mode {}: {}", active_loop_mode_, error);
+        }
+        return;
+    }
+    last_loop_error_.clear();
+    const int next = *selected;
+    const bool slot_changed = runner_->activate_loop_mode(std::size_t(next));
+    if (!slot_changed && next == active_loop_mode_) return;
+    // Boundary-only state/cache reset: no proposal history, controller telemetry or prefix
+    // snapshots cross between immutable modes. Graph capture for the new bank happens here,
+    // before process() starts its request/decode timestamps.
+    rt_->reset_sequence();
+    sessions_->clear();
+    seq_.clear();
+    lookup_ = text::PromptLookup{};
+    controller_ = std::make_unique<engine::SpeculationController>(
+        proposal_mode_, proposal_max_mtp_, proposal_max_lookup_);
+    runner_->warmup_graphs();
+    active_loop_mode_ = next;
+    const model::StepLoopMode mode = runner_->current_loop_mode();
+    spdlog::info("[w18.loop] active mode={} temp={:.3f} vocab={} topk={} pair={}", next,
+                 double(mode.draft_temp), mode.draft_vocab, mode.draft_topk,
+                 mode.pair_root ? 1 : 0);
 }
 
 void Engine::Impl::process(RequestState& rq) {

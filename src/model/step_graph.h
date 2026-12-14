@@ -30,6 +30,17 @@ enum class StepGraphMode : int { SampledPlain = 0, RawGreedy = 1, SampledDflash 
     return sampled_dflash ? StepGraphMode::SampledDflash : StepGraphMode::SampledPlain;
 }
 
+// QWR_W18_LOOP=1 (default OFF): an immutable proposal-side mode selected at request boundaries by
+// the engine. These fields only choose the draft proposal (temperature, shortlist, top-k support,
+// paired-root policy); the target verifier keeps the request SamplingConfig and its exact q
+// snapshot. Each mode owns a separate graph bank, so captured kernels/pointers never alias.
+struct StepLoopMode {
+    float draft_temp = 1.0f;
+    std::int32_t draft_vocab = 0;  // 0 = full-vocabulary draft head
+    std::int32_t draft_topk = 20;
+    bool pair_root = false;
+};
+
 struct StepResult {
     std::int32_t licensed[kStepMaxTokens] = {};
     std::int32_t count                    = 0;
@@ -78,6 +89,16 @@ public:
     // Number of MTP drafts produced per round (QWR_MTP_K, clamped to [1, kMtpDrafts]).
     [[nodiscard]] std::int32_t mtp_k() const noexcept { return mtp_k_; }
     [[nodiscard]] std::int32_t dflash_slots() const noexcept { return dflash_slots_; }
+
+    static constexpr std::size_t kMaxLoopModes = 8;
+    [[nodiscard]] StepLoopMode current_loop_mode() const noexcept {
+        return StepLoopMode{draft_temp_, draft_vocab_, draft_topk_, pair_root_};
+    }
+    // Stores the process-local allowlist and activates slot 0 before warmup. Every mode is checked
+    // once and then immutable. activate_loop_mode() switches proposal fields, clears transient
+    // runner/model scratch and returns true when the active slot changed.
+    void configure_loop_modes(std::span<const StepLoopMode> modes);
+    bool activate_loop_mode(std::size_t slot);
 
     void set_sampling(const kernels::SamplingConfig& config);
     StepResult first_token(std::int32_t length);
@@ -139,6 +160,8 @@ private:
     // QWR_MTP_DRAFT_TOPK (default 20 = unchanged): proposal-side support clamp. q keeps only its
     // top-k candidates (renormalized), which trims tail mass that the target p never accepts.
     std::int32_t draft_topk_ = 20;
+    // QWR_ASTRA_PAIR=1 baseline, overridable by an immutable StepLoopMode slot.
+    bool pair_root_ = false;
     kernels::SamplingConfig* draft_config_dev_ = nullptr;
     bool sampler_fast_ = false;  // QWR_SPEC_T1_SAMPLER=1 / QWR_SAMPLER_FAST=1 (token-identical)
     bool sampled_      = false;  // host-side temperature > 0 of the current SamplingConfig
@@ -185,7 +208,14 @@ private:
     float draft_entropy_         = 0.0f;
     std::array<std::int32_t, kStepMaxTokens> last_mtp_{};
     std::int32_t last_mtp_count_ = 0;
-    std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 4> graphs_{};
+    using StepGraphBanks =
+        std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 4>;
+    std::array<StepGraphBanks, kMaxLoopModes> graphs_{};
+    std::array<StepLoopMode, kMaxLoopModes> loop_modes_{};
+    std::size_t loop_mode_count_ = 1;
+    std::size_t active_loop_mode_ = 0;
+    void apply_loop_mode_fields(std::size_t slot) noexcept;
+    void reset_loop_runtime_state() noexcept;
 };
 
 }  // namespace qwr::model
