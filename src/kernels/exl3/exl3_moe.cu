@@ -3440,7 +3440,7 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     const __half* svg  = ex.gate.svh + static_cast<std::size_t>(e) * ex.gate_svh_stride + col0;
     const __half* svu  = ex.up.svh + static_cast<std::size_t>(e) * ex.up_svh_stride + col0;
     const __half* sud  = ex.down.suh + static_cast<std::size_t>(e) * ex.down_suh_stride + col0;
-    std::uint16_t* row = act + static_cast<std::size_t>(slot) * n + col0;
+    std::uint16_t* row = act ? act + static_cast<std::size_t>(slot) * n + col0 : nullptr;
     __half* xd         = reinterpret_cast<__half*>(xr_dn +
                                            static_cast<std::size_t>(slot) * ex.down.k + col0);
     float vr[4];
