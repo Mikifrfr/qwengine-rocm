@@ -161,6 +161,8 @@ __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, fl
     }
 }
 
+
+
 __global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
                                       hip_bfloat16* q_idx, float* inj, const float* x_mtp,
                                       const StepOutDev* out, float* x_ar, int32_t tree4,
@@ -535,7 +537,7 @@ __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
     StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
     const kernels::SamplingConfig* __restrict__ cfg,
     const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
-    int32_t slot, int32_t fast_topk) {
+    int32_t slot, int32_t fast_topk, int32_t overlay_len) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     logits = kernels::pdl_coherent(logits);
@@ -547,12 +549,17 @@ __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
     }
     const kernels::SamplingConfig c = *cfg;
     const std::int32_t* counts = c.token_counts;
+    const bool has_pen = c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f;
+    const int32_t ov0 = overlay_len > 0 ? scratch->ar_token[0] : -1;
     auto adjusted = [&](int i) {
         float v = logits[i];
-        if (counts) {
-            const int cc = counts[i];
-            if (cc > 0) v -= c.presence_penalty + c.frequency_penalty * float(cc);
+        if (!has_pen) return v;
+        int cc = counts != nullptr ? counts[i] : 0;
+        if (i == ov0) ++cc;
+        for (int j = 1; j < overlay_len; ++j) {
+            if (scratch->ar_token[j] == i) ++cc;
         }
+        if (cc > 0) v -= c.presence_penalty + c.frequency_penalty * float(cc);
         return v;
     };
     if (!(c.temperature > 0.0f)) {
@@ -800,7 +807,7 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     const kernels::SamplingConfig* __restrict__ cfg,
     const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
     int32_t slot, int32_t num_tiles, int32_t tile_len, int32_t mode, bool pair_root,
-    bool overlay_b) {
+    bool overlay_b, int32_t overlay_len) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     logits = kernels::pdl_coherent(logits);
@@ -819,13 +826,19 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     const std::int32_t* counts      = c.token_counts;
     const bool greedy               = !(c.temperature > 0.0f);
     const int cap                   = greedy ? 1 : cm1::kCap;
+    const bool has_pen = c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f;
+    const int32_t ov0 = overlay_len > 0 ? scratch->ar_token[0] : -1;
     const int t_begin               = tile * tile_len;
     const int t_end                 = min(vocab, t_begin + tile_len);
     // Global id of a local draft-head column: the identity unless a shortlist remap is installed.
     auto gid = [&](int i) { return id_map != nullptr ? static_cast<int>(id_map[i]) : i; };
     auto adjg = [&](float raw, int g) {
-        if (counts == nullptr) { return raw; }
-        const int cc = counts[g];
+        if (!has_pen) { return raw; }
+        int cc = counts != nullptr ? counts[g] : 0;
+        if (g == ov0) { ++cc; }
+        for (int j = 1; j < overlay_len; ++j) {
+            if (scratch->ar_token[j] == g) { ++cc; }
+        }
         if (cc <= 0) { return raw; }
         return raw - (c.presence_penalty + c.frequency_penalty * float(cc));
     };
@@ -1405,6 +1418,7 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hip
     select_hidden_kernel<<<4, 256, 0, s>>>(src, out, dst);
     QWR_HIP_CHECK(hipGetLastError());
 }
+
 void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
                          hip_bfloat16* q_idx, float* inj, const float* x_mtp,
                          const StepOutDev* out, float* x_ar, hipStream_t s, bool tree4,
@@ -1520,6 +1534,16 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
         const char* v = std::getenv("QWR_W12_MOON_TREE16");
         return (v != nullptr && std::atoi(v) != 0) ? std::int32_t{1} : std::int32_t{0};
     }();
+    // QWR_W18_DRAFT=1 (default OFF): chained draft slot > 0 includes the pending draft tokens
+    // already chosen in this round in the presence/frequency penalty history, matching the target
+    // verifier's per-column overlay. This changes only the proposal q (and which token is drawn
+    // from it); the exact residual verifier still consumes that same exported q.
+    static const std::int32_t w18_overlay = [] {
+        const char* v = std::getenv("QWR_W18_DRAFT");
+        return (v != nullptr && std::atoi(v) != 0) ? std::int32_t{1} : std::int32_t{0};
+    }();
+    const int32_t overlay_len =
+        (w18_overlay != 0 && slot > 0) ? (slot < kMtpDrafts ? slot : kMtpDrafts) : 0;
     if (config != nullptr && position != nullptr &&
         (force_sampled || step_spec_sampled_enabled())) {
         // QWR_W12_CM1_POLSKI_MALL: tiled scan (up to 64 CTAs) instead of one 1024-thread CTA. Requires
@@ -1545,7 +1569,7 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
             if (ntiles > cm1::kTilesMax) ntiles = cm1::kTilesMax;
             sampled_draft_scan_kernel<<<unsigned(ntiles), cm1::kThreads, 0, s>>>(
                 logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
-                dist, slot, ntiles, tile_len, /*mode=*/1, false, false);
+                dist, slot, ntiles, tile_len, /*mode=*/1, false, false, overlay_len);
             QWR_HIP_CHECK(hipGetLastError());
             static const bool overlay_b = [] {
                 const char* v = std::getenv("QWR_ASTRA_OVERLAY");
@@ -1553,13 +1577,13 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
             }();
             sampled_draft_scan_kernel<<<1u, cm1::kThreads, 0, s>>>(
                 logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
-                dist, slot, ntiles, tile_len, /*mode=*/2, pair_root, overlay_b);
+                dist, slot, ntiles, tile_len, /*mode=*/2, pair_root, overlay_b, overlay_len);
             QWR_HIP_CHECK(hipGetLastError());
             return;
         }
         sampled_draft_advance_kernel<<<1, kThreads, 0, s>>>(
             logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position, dist,
-            slot, moon_tree16);
+            slot, moon_tree16, overlay_len);
         QWR_HIP_CHECK(hipGetLastError());
         return;
     }

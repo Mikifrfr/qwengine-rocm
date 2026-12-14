@@ -580,7 +580,9 @@ void step_greedy_verify_accept_chunks(const kernels::Exl3HeadChunk* chunks, std:
 // exported to `dist`; `position` keys the deterministic draw with kSamplePurposeDraft. With the
 // gate on but a greedy config, the kernel takes its greedy branch and `dist` is an explicit point
 // mass (n = 1) instead of n = 0. `force_sampled` is for callers that armed exact verification
-// without QWR_SPEC_SAMPLED (sampled MTP under QWR_MTP).
+// without QWR_SPEC_SAMPLED (sampled MTP under QWR_MTP). With QWR_W18_DRAFT=1 (default OFF), a
+// draft for slot > 0 counts pending ar_token[0..slot-1] in penalty history, matching the target
+// verifier's round-local column overlay; q is still exported verbatim for exact residual checks.
 void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const std::int32_t* id_map,
                                const float* src_hidden, float* dst_hidden, StepOutDev* out,
                                StepScratch* scratch, kernels::DraftDistribution* dist,
