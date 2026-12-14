@@ -504,15 +504,17 @@ bool c14_dense_shfl_enabled() {
     return enabled;
 }
 
-// QWR_W18_HEAD=1 (default OFF): whole-head verify and dense GDN/QSA verify share one 6/8-bit
-// reader policy. Dense tiles use the exact 24/32-lane shuffle stream at D=4; the whole head uses
-// a non-temporal coalesced variant below. Every dot/MMA order and reduction stays unchanged.
-bool w18_head_enabled() {
-    static const bool enabled = [] {
+// QWR_W18_HEAD (default OFF / 0), distinct opt-in modes:
+//   1 = previous bundle (LDS head + dense shuffle + shortlist shuffle)
+//   2 = full verify head only (previous LDS head)
+//   3 = shortlist only
+//   4 = direct-register WMMA-fragment verify head (new, no weight LDS staging)
+int w18_head_mode() {
+    static const int mode = [] {
         const char* v = std::getenv("QWR_W18_HEAD");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
     }();
-    return enabled;
+    return mode;
 }
 
 template <int bits>
@@ -3209,6 +3211,146 @@ __global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_w18_head_kernel(
     }
 }
 
+// QWR_W18_HEAD=4 (default OFF): direct-register WMMA-fragment verify head for the 6-bit 381 MB
+// head. Same non-temporal D=4 aligned-u2 loads, same dword_field_words/frags decode, same kt
+// order and same mma_f32 accumulation as gemm_prefill_rail_u2_kernel, but the decoded half2
+// fragments are transposed into the wave32 WMMA A lane layout with 16 register shuffles instead
+// of sB LDS scatter + syncwarp + ldmatrix. Only sY remains in LDS. Lanes 16..31 mirror 0..15 as
+// the A fragment contract requires, so every fa.x[k] equals the old sB[col=lane%16][k] entry.
+template <int bits>
+__global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_w18_direct_kernel(
+    const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
+    const __half* __restrict__ svh, std::int32_t k, std::int32_t n, std::int32_t rows,
+    LinearEpilogueParams ep, Exl3HeadChunk* __restrict__ head_chunks) {
+    static_assert(bits == 6, "W18 direct head: 6-bit head only");
+    __shared__ float sY[16][128];
+
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int col0   = static_cast<int>(blockIdx.x) * 128;
+    const int row0   = static_cast<int>(blockIdx.y) * 16;
+
+    constexpr int D               = 4;
+    constexpr std::int32_t kWords = 8 * bits;
+    const std::int32_t ntiles     = n >> 4;
+    const std::size_t stride      = static_cast<std::size_t>(ntiles) * kWords;
+    const std::uint32_t* base =
+        reinterpret_cast<const std::uint32_t*>(trellis) +
+        (static_cast<std::size_t>(col0 >> 4) + static_cast<std::size_t>(warp)) * kWords;
+
+    const int at = lane * 8 * bits + bits - 16;
+    const int r0 = at >> 5;
+    const int o0 = at & 31;
+    int p = r0 & ~1;
+    if (p < 0) p += kWords;
+    int q = p + 2;
+    if (q >= kWords) q -= kWords;
+    const bool odd = (r0 & 1) != 0;
+    const int qsh  = 80 - o0 - 7 * bits;
+
+    auto load_u2 = [&](const u32* t, uint2& av, uint2& bv) {
+        const auto* qp = reinterpret_cast<const std::uint64_t*>(t + p);
+        const auto* qq = reinterpret_cast<const std::uint64_t*>(t + q);
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+        const std::uint64_t va = __builtin_nontemporal_load(qp);
+        const std::uint64_t vb = __builtin_nontemporal_load(qq);
+#else
+        const std::uint64_t va = *qp, vb = *qq;
+#endif
+#else
+        const std::uint64_t va = *qp, vb = *qq;
+#endif
+        av = make_uint2(static_cast<u32>(va), static_cast<u32>(va >> 32));
+        bv = make_uint2(static_cast<u32>(vb), static_cast<u32>(vb >> 32));
+    };
+    auto frags = [&](const uint2& av, const uint2& bv, __half2 (&f)[4]) {
+        const u32 w0 = odd ? av.y : av.x;
+        const u32 w1 = odd ? bv.x : av.y;
+        const u32 w2 = odd ? bv.y : bv.x;
+        u32 fw[3];
+        dword_field_words(w0, w1, w2, qsh, fw);
+        dword_field_frags<bits>(fw, f);
+    };
+
+    wmma::FragmentC acc{};
+    const int kt_end = k >> 4;
+    const int c      = lane & 15;
+    const int g      = c & 7;
+    const bool hi    = c >= 8;
+    auto stage = [&](int kt, const __half2 (&f)[4]) {
+        wmma::FragmentAB<_Float16> fa;
+        const u32 f0 = exl3::h2_bits(f[0]);
+        const u32 f1 = exl3::h2_bits(f[1]);
+        const u32 f2 = exl3::h2_bits(f[2]);
+        const u32 f3 = exl3::h2_bits(f[3]);
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            const int src = 4 * g + a;
+            const u32 s0 = __shfl_sync(0xffffffffu, f0, src);
+            const u32 s1 = __shfl_sync(0xffffffffu, f1, src);
+            const u32 s2 = __shfl_sync(0xffffffffu, f2, src);
+            const u32 s3 = __shfl_sync(0xffffffffu, f3, src);
+            const u32 lo = hi ? s2 : s0;
+            const u32 up = hi ? s3 : s1;
+            *reinterpret_cast<u32*>(&fa.x[2 * a])     = lo;
+            *reinterpret_cast<u32*>(&fa.x[2 * a + 8]) = up;
+        }
+        wmma::FragmentAB<_Float16> fb;
+        wmma::load_ldmatrix(
+            fb, reinterpret_cast<const _Float16*>(xr) + static_cast<std::size_t>(row0) * k + kt * 16,
+            k);
+        wmma::mma_f32(acc, fa, fb);
+    };
+
+    uint2 A[D], B[D];
+#pragma unroll
+    for (int d = 0; d < D; ++d) {
+        const int kk = std::min(d, std::max(0, kt_end - 1));
+        load_u2(base + static_cast<std::size_t>(kk) * stride, A[d], B[d]);
+    }
+    int kb = 0;
+    for (; kb + D <= kt_end; kb += D) {
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            __half2 f[4];
+            frags(A[d], B[d], f);
+            const int nk = std::min(kb + D + d, kt_end - 1);
+            load_u2(base + static_cast<std::size_t>(nk) * stride, A[d], B[d]);
+            stage(kb + d, f);
+        }
+    }
+    for (int kt = kb; kt < kt_end; ++kt) {
+        uint2 av, bv;
+        load_u2(base + static_cast<std::size_t>(kt) * stride, av, bv);
+        __half2 f[4];
+        frags(av, bv, f);
+        stage(kt, f);
+    }
+
+    wmma::store_c(&sY[0][warp * 16], 128, acc, lane);
+    __syncthreads();
+
+    const __half* sv = svh + col0;
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int r = warp * 2 + rr;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = sY[r][lane * 4 + i];
+        exl3::had128_wave_scaled(v, lane);
+        if (row0 + r >= rows) continue;
+        float y[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) y[i] = v[i] * __half2float(sv[lane * 4 + i]);
+        if (!head_epilogue(ep, head_chunks, row0 + r, static_cast<std::int32_t>(blockIdx.x),
+                           static_cast<std::int32_t>(gridDim.x), col0, y, n)) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) epi_store(ep, n, col0 + lane * 4 + i, row0 + r, y[i]);
+        }
+    }
+}
+
 // QWR_SUP6_GR_WIDE=1 (default OFF): 2-warp/CTA (32 cols/block) variant of gemv_rows_kernel for
 // exl3_dense_gemv (all 160 GR GEMVs = 240 MB/rd), doubling CTA count from 128 -> 256 (4+ CTAs/CU).
 template <int bits, int Tokens>
@@ -5195,7 +5337,7 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
 #define QWR_EXL3_VERIFY(Tok)                                                                  \
     do {                                                                                      \
         if constexpr (bits == 6 || bits == 8) {                                               \
-            if (c14_dense_shfl_enabled() || w18_head_enabled()) {                             \
+            if (c14_dense_shfl_enabled() || w18_head_mode() == 1) {                           \
                 gemv_rows_kernel<bits, Tok, true><<<grid, kGemvWarps * 32, 0, stream>>>(      \
                     xr, w.trellis, part, w.k, w.n, per);                                      \
             } else {                                                                          \
@@ -5298,7 +5440,8 @@ void launch_gemv_sup(const Bf16* x, std::int32_t tokens, const Exl3Weight& w, fl
     const int slices = slices_override > 0 ? slices_override : gemv_slices(w.n, w.k);
     constexpr int kCols = kSupWarps * 16;   // 32 output columns per workgroup
     const dim3 grid(static_cast<unsigned>(w.n / kCols), static_cast<unsigned>(slices));
-    const bool use_shfl = (bits == 6 || bits == 8) && (c14_dense_shfl_enabled() || w18_head_enabled());
+    const bool use_shfl = (bits == 6 || bits == 8) &&
+                          (c14_dense_shfl_enabled() || w18_head_mode() == 1);
 #define QWR_SUP_LAUNCH(Tok)                                                                    \
     do {                                                                                       \
         if constexpr (bits == 6 || bits == 8) {                                                \
@@ -5521,9 +5664,16 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
         // non-temporal streaming variant. Same tile, same kt order, same mma order -> the logits
         // are bit-identical; only when the fetch is issued changes. head_chunks != nullptr (the
         // fused argmax head) keeps the master kernel, as does every prefill (tokens >= 9).
-        static const bool w18_head = w18_head_enabled();
+        const int w18m = w18_head_mode();
+        if constexpr (bits == 6) {
+            if (w18m == 4 && tokens >= 2 && tokens <= 8 && w.n >= 100000) {
+                gemm_prefill_w18_direct_kernel<6><<<grid, kPrefillThreads, 0, stream>>>(
+                    xr, w.trellis, w.svh, w.k, w.n, tokens, ep, head_chunks);
+                return;
+            }
+        }
         if constexpr (bits >= 5) {
-            if (w18_head && tokens >= 2 && tokens <= 8 && w.n >= 100000) {
+            if ((w18m == 1 || w18m == 2) && tokens >= 2 && tokens <= 8 && w.n >= 100000) {
                 gemm_prefill_w18_head_kernel<bits><<<grid, kPrefillThreads, 0, stream>>>(
                     xr, w.trellis, w.svh, w.k, w.n, tokens, ep, head_chunks);
                 return;
@@ -5575,7 +5725,8 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
         if (shorthead_fuse && tokens == 1 && slices == 1 && n_out > 0 && (n_out % 128) == 0 &&
             head_chunks == nullptr) {
             const unsigned blocks = static_cast<unsigned>(n_out / 128);
-            const bool w18 = w18_head_enabled();
+            const int w18m = w18_head_mode();
+            const bool w18 = (w18m == 1 || w18m == 3);
             if constexpr (bits == 6 || bits == 8) {
                 if (w18) {
                     gemv_pair_had_t1_kernel<bits, 4, true><<<blocks, 256, 0, stream>>>(
@@ -6328,7 +6479,7 @@ void exl3_gdn_pre_c14(const Bf16* x, std::int32_t tokens, const Exl3Weight& wqkv
                 out_qkvz, out_ld);
             break;
         case 6:
-            if (w18_head_enabled()) {
+            if (w18_head_mode() == 1) {
                 gemv_rows_had_pair_raw_kernel<6, 4, true><<<blocks, 256, 0, stream>>>(
                     xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
                     out_qkvz, out_ld);
@@ -6344,7 +6495,7 @@ void exl3_gdn_pre_c14(const Bf16* x, std::int32_t tokens, const Exl3Weight& wqkv
                 out_qkvz, out_ld);
             break;
         default:
-            if (w18_head_enabled()) {
+            if (w18_head_mode() == 1) {
                 gemv_rows_had_pair_raw_kernel<8, 4, true><<<blocks, 256, 0, stream>>>(
                     xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
                     out_qkvz, out_ld);
