@@ -1237,7 +1237,11 @@ void gr_post(const float* block_out, const float* residual, const float* inject,
 void gr_split_exl3(const float* down_raw, const float* inject_raw, std::int32_t tokens, float* lo,
                    float* inj, hipStream_t stream, hip_bfloat16* lo_bf16) {
     constexpr const char* kOp = "gr_split_exl3";
-    require(tokens >= 1 && tokens <= 512, kOp, "tokens must be in [1, 512]");
+    static const int limit = [] {
+        const char* v = std::getenv("QWR_ASTRA_LONG_CHUNK");
+        return v && std::atoi(v) == 1 ? 2048 : 512;
+    }();
+    require(tokens >= 1 && tokens <= limit, kOp, "tokens outside configured prefill range");
     require(down_raw != nullptr && lo != nullptr, kOp, "null pointer");
     require(inject_raw == nullptr || inj != nullptr, kOp, "inject output is required");
     const dim3 grid(static_cast<unsigned>(tokens), 1);

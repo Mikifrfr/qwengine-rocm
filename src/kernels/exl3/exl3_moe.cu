@@ -6634,7 +6634,11 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
 
 void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& ex, const float* y_shared,
                       const float* inj, float* X, const Exl3MoeWorkspace& ws, hipStream_t stream) {
-    require(T >= 1 && T <= kMaxPrefillTokens, "moe_prefill: token count must be 1..512");
+    static const int limit = [] {
+        const char* v = std::getenv("QWR_ASTRA_LONG_CHUNK");
+        return v && std::atoi(v) == 1 ? 2048 : kMaxPrefillTokens;
+    }();
+    require(T >= 1 && T <= limit, "moe_prefill: token count outside configured range");
     require(ws.max_tokens >= T, "moe_prefill: workspace too small for T");
     check_experts(ex, "moe_prefill");
     require(x != nullptr && ws.idx != nullptr && ws.wts != nullptr && ws.act != nullptr &&

@@ -473,7 +473,11 @@ void moe_route_topk(const float* router_logits, std::int32_t router_ld,
                     const float* shared_logits, std::int32_t T, std::int32_t* idx, float* wts,
                     float* sh_gate, hipStream_t stream) {
     if (T <= 0) return;
-    require(T <= 512, "moe_route_topk: T must be <= 512");
+    static const int limit = [] {
+        const char* v = std::getenv("QWR_ASTRA_LONG_CHUNK");
+        return v && std::atoi(v) == 1 ? 2048 : 512;
+    }();
+    require(T <= limit, "moe_route_topk: T exceeds configured prefill range");
     require(router_logits != nullptr && idx != nullptr && wts != nullptr && sh_gate != nullptr,
             "moe_route_topk: null pointer");
     require(router_ld >= kMoeExperts, "moe_route_topk: router_ld < 256");
