@@ -3287,10 +3287,10 @@ __global__ __launch_bounds__(kPrefillThreads) void gemm_prefill_w18_direct_kerne
 #pragma unroll
         for (int a = 0; a < 4; ++a) {
             const int src = 4 * g + a;
-            const u32 s0 = __shfl_sync(0xffffffffu, f0, src);
-            const u32 s1 = __shfl_sync(0xffffffffu, f1, src);
-            const u32 s2 = __shfl_sync(0xffffffffu, f2, src);
-            const u32 s3 = __shfl_sync(0xffffffffu, f3, src);
+            const u32 s0 = __shfl_sync(0xffffffffull, f0, src);
+            const u32 s1 = __shfl_sync(0xffffffffull, f1, src);
+            const u32 s2 = __shfl_sync(0xffffffffull, f2, src);
+            const u32 s3 = __shfl_sync(0xffffffffull, f3, src);
             const u32 lo = hi ? s2 : s0;
             const u32 up = hi ? s3 : s1;
             *reinterpret_cast<u32*>(&fa.x[2 * a])     = lo;
