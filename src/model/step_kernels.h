@@ -654,5 +654,10 @@ void step_log_softmax_gather(const float* logits, std::int32_t rows, std::int32_
                              const std::int32_t* ref_ids, std::int32_t K, float* out_logprobs,
                              std::int32_t* out_argmax, hipStream_t s);
 
+// QWR_C14_SPIN_SYNC=1 (default OFF): system-scoped release write of in_dev->seq into host-mapped
+// memory at the tail of the captured step graph, letting the host spin-poll without WDDM
+// hipStreamSynchronize interrupt latency.
+void step_signal_done(std::uint32_t* done_mapped, const StepInDev* in_dev, hipStream_t s);
+
 }  // namespace qwr::model
 

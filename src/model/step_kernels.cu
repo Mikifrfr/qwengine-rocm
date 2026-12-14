@@ -21,6 +21,16 @@ static __global__ void tick_kernel(std::uint64_t* dst) {
 void step_tick(std::uint64_t* dst, hipStream_t s) {
     tick_kernel<<<1, 1, 0, s>>>(dst);
 }
+static __global__ void signal_done_kernel(std::uint32_t* done_mapped, const StepInDev* in_dev) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *reinterpret_cast<volatile std::uint32_t*>(done_mapped) = in_dev->seq;
+        __threadfence_system();
+    }
+}
+void step_signal_done(std::uint32_t* done_mapped, const StepInDev* in_dev, hipStream_t s) {
+    signal_done_kernel<<<1, 1, 0, s>>>(done_mapped, in_dev);
+}
 namespace {
 
 constexpr int kThreads = 1024;
@@ -262,11 +272,17 @@ __global__ void tree6_siblings_sample_kernel(const kernels::DraftDistribution* q
                                              const std::int32_t* exclude_a,
                                              const std::int32_t* position,
                                              const kernels::SamplingConfig* config,
-                                             std::int32_t* out_b, std::int32_t* out_c) {
+                                             std::int32_t* out_b, std::int32_t* out_c,
+                                             bool triple) {
     if (threadIdx.x != 0) return;
     const kernels::DraftDistribution& d = *q0;
     const int n  = d.n < kernels::kDraftSupport ? d.n : kernels::kDraftSupport;
     const int ea = *exclude_a;
+    if (triple && n == 1 && d.probs[1] == -1.f && d.probs[2] == -1.f) {
+        *out_b = d.ids[1];
+        *out_c = d.ids[2];
+        return;
+    }
     int pick_b   = n > 0 ? d.ids[0] : ea;
     float mass_b = 0.0f;
     for (int j = 0; j < n; ++j) {
@@ -948,6 +964,12 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
         dist->probs[0] = 1.f;
         dist->ids[1] = sidx[1];
         dist->probs[1] = -1.f;
+        if (sidx[2] >= 0 && sidx[2] < vocab) {
+            dist->ids[2]   = sidx[2];
+            dist->probs[2] = -1.f;
+        } else {
+            dist->probs[2] = 0.f;
+        }
         g_cm1_draft_stage.arrivals[vslot] = 0;
         return;
     }
@@ -1436,7 +1458,12 @@ void step_tree6_siblings_sample(const kernels::DraftDistribution* q0,
                                 const std::int32_t* exclude_a, const std::int32_t* position,
                                 const kernels::SamplingConfig* config, std::int32_t* out_b,
                                 std::int32_t* out_c, hipStream_t s) {
-    tree6_siblings_sample_kernel<<<1, 32, 0, s>>>(q0, exclude_a, position, config, out_b, out_c);
+    static const bool triple = [] {
+        const char* v = std::getenv("QWR_C14_TREE6_TRIPLE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    tree6_siblings_sample_kernel<<<1, 32, 0, s>>>(q0, exclude_a, position, config, out_b, out_c,
+                                                  triple);
     QWR_HIP_CHECK(hipGetLastError());
 }
 

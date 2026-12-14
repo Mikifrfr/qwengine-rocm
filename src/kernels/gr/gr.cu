@@ -637,6 +637,77 @@ static __global__ void __launch_bounds__(128)
     }
 }
 
+// QWR_C14_GR_PREFILL=1 (default OFF): 8-token-per-CTA uint4 vectorized gr_inject_bf16 for prefill.
+static __global__ void __launch_bounds__(128)
+    gr_inject_bf16_prefill_kernel(const hip_bfloat16* __restrict__ inject,
+                                  const hip_bfloat16* __restrict__ xn, std::int32_t tokens,
+                                  float* __restrict__ y) {
+    constexpr int kTileT = 8;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int t0   = static_cast<int>(blockIdx.x) * kTileT;
+    if (warp >= kInjectRows) return;
+
+    const hip_bfloat16* w = inject + static_cast<std::int64_t>(warp) * kWidth;
+    float acc[kTileT];
+#pragma unroll
+    for (int r = 0; r < kTileT; ++r) acc[r] = 0.0f;
+
+    for (int base = lane * 8; base < kWidth; base += 256) {
+        const uint4 wv  = load_vec<uint4>(w + base);
+        const float2 w0 = bf16x2_bits_to_float2(wv.x);
+        const float2 w1 = bf16x2_bits_to_float2(wv.y);
+        const float2 w2 = bf16x2_bits_to_float2(wv.z);
+        const float2 w3 = bf16x2_bits_to_float2(wv.w);
+#pragma unroll
+        for (int r = 0; r < kTileT; ++r) {
+            const int tr = t0 + r;
+            if (tr < tokens) {
+                const uint4 xv  = load_vec<uint4>(xn + static_cast<std::int64_t>(tr) * kWidth + base);
+                const float2 x0 = bf16x2_bits_to_float2(xv.x);
+                const float2 x1 = bf16x2_bits_to_float2(xv.y);
+                const float2 x2 = bf16x2_bits_to_float2(xv.z);
+                const float2 x3 = bf16x2_bits_to_float2(xv.w);
+                acc[r] = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, acc[r]));
+                acc[r] = fmaf(x1.x, w1.x, fmaf(x1.y, w1.y, acc[r]));
+                acc[r] = fmaf(x2.x, w2.x, fmaf(x2.y, w2.y, acc[r]));
+                acc[r] = fmaf(x3.x, w3.x, fmaf(x3.y, w3.y, acc[r]));
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kTileT; ++r) {
+        for (int o = 16; o > 0; o >>= 1) acc[r] += __shfl_xor(acc[r], o);
+        const int tr = t0 + r;
+        if (lane == 0 && tr < tokens) {
+            y[static_cast<std::int64_t>(tr) * kStreams + warp] = acc[r];
+        }
+    }
+}
+
+// QWR_C14_GR_PREFILL=1: fused float4 gr_mix + f32_to_bf16 (skips ws.mix FP32 DRAM round-trip).
+static __global__ void __launch_bounds__(256)
+    gr_mix_to_bf16_kernel(const float* __restrict__ gr_up, const float* __restrict__ xn,
+                          hip_bfloat16* __restrict__ mix_out) {
+    const int t  = static_cast<int>(blockIdx.y);
+    const int d0 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 4;
+    const float* ub = gr_up + static_cast<std::int64_t>(t) * kWidth + d0;
+    const float* xb = xn + static_cast<std::int64_t>(t) * kWidth + d0;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        const float4 u4 = hip::ld_f4(ub + s * kHidden);
+        const float4 x4 = hip::ld_f4(xb + s * kHidden);
+        acc.x += (1.0f / (1.0f + __expf(-u4.x))) * x4.x;
+        acc.y += (1.0f / (1.0f + __expf(-u4.y))) * x4.y;
+        acc.z += (1.0f / (1.0f + __expf(-u4.z))) * x4.z;
+        acc.w += (1.0f / (1.0f + __expf(-u4.w))) * x4.w;
+    }
+    const uint2 packed = make_uint2(pack_bf16x2(acc.x * 0.25f, acc.y * 0.25f),
+                                    pack_bf16x2(acc.z * 0.25f, acc.w * 0.25f));
+    store_vec<uint2>(mix_out + static_cast<std::int64_t>(t) * kHidden + d0, packed);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fused EXL3 GR read (decode, T <= 8). See gr.h for the contract: each kernel below runs the
 // arithmetic of the launches it replaces with the same operands and reduction order.
@@ -738,10 +809,73 @@ static __global__ void __launch_bounds__(kGrThreads)
     }
 }
 
+// QWR_C14_GR_FAST=1 (default OFF): 256-thread (8-warp) float4-vectorized GR norm+rot kernel.
+// Eliminates the 16 idle warps of the 1024-thread version, uses float4/uint4 coalesced accesses,
+// and cuts LDS sync cost by 4x across all 80 GR blocks per round.
+static __global__ void __launch_bounds__(256)
+    gr_norm_rot_256_kernel(const float* __restrict__ x, const float* __restrict__ hc_norm,
+                           float* __restrict__ xn, hip_bfloat16* __restrict__ xn_bf16,
+                           const __half* __restrict__ suh, std::uint16_t* __restrict__ xr) {
+    __shared__ float s_red[8];
+    __shared__ hip_bfloat16 s_xn[kHidden];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int t   = static_cast<int>(blockIdx.x);
+    const int s   = static_cast<int>(blockIdx.y);
+    const std::int64_t off =
+        static_cast<std::int64_t>(t) * kWidth + static_cast<std::int64_t>(s) * kHidden;
+    const int d0 = tid * 8;
+    const float* xt = x + off;
+    const float* wn = hc_norm + static_cast<std::int64_t>(s) * kHidden;
+    const float4 x0 = hip::ld_f4(xt + d0);
+    const float4 x1 = hip::ld_f4(xt + d0 + 4);
+    float sq = fmaf(x0.x, x0.x, fmaf(x0.y, x0.y, fmaf(x0.z, x0.z, x0.w * x0.w)));
+    sq       = fmaf(x1.x, x1.x, fmaf(x1.y, x1.y, fmaf(x1.z, x1.z, fmaf(x1.w, x1.w, sq))));
+    const float ss = hip::block_sum<8>(sq, s_red);
+    const float r  = rsqrtf(ss * (1.0f / static_cast<float>(kHidden)) + dims::kRmsEps);
+    const float4 w0 = hip::ld_f4(wn + d0);
+    const float4 w1 = hip::ld_f4(wn + d0 + 4);
+    const float4 n0 = make_float4(x0.x * r * w0.x, x0.y * r * w0.y, x0.z * r * w0.z, x0.w * r * w0.w);
+    const float4 n1 = make_float4(x1.x * r * w1.x, x1.y * r * w1.y, x1.z * r * w1.z, x1.w * r * w1.w);
+    store_vec<float4>(xn + off + d0, n0);
+    store_vec<float4>(xn + off + d0 + 4, n1);
+    const uint4 b8 = make_uint4(pack_bf16x2(n0.x, n0.y), pack_bf16x2(n0.z, n0.w),
+                                pack_bf16x2(n1.x, n1.y), pack_bf16x2(n1.z, n1.w));
+    store_vec<uint4>(xn_bf16 + off + d0, b8);
+    store_vec<uint4>(s_xn + d0, b8);
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int c = warp; c < kHidden / 128; c += 8) {
+        const int local = c * 128 + lane * 4;
+        const int idx   = s * kHidden + local;
+        const uint2 xb  = load_vec<uint2>(s_xn + local);
+        const uint2 sb  = load_vec<uint2>(suh + idx);
+        const float2 xf0 = bf16x2_bits_to_float2(xb.x);
+        const float2 xf1 = bf16x2_bits_to_float2(xb.y);
+        const __half2 sh0 = *reinterpret_cast<const __half2*>(&sb.x);
+        const __half2 sh1 = *reinterpret_cast<const __half2*>(&sb.y);
+        float v[4];
+        v[0] = xf0.x * __half2float(__low2half(sh0));
+        v[1] = xf0.y * __half2float(__high2half(sh0));
+        v[2] = xf1.x * __half2float(__low2half(sh1));
+        v[3] = xf1.y * __half2float(__high2half(sh1));
+        exl3::had128_wave_scaled(v, lane);
+        const std::uint32_t p0 =
+            static_cast<std::uint32_t>(gr_f16_bits(__float2half_rn(v[0]))) |
+            (static_cast<std::uint32_t>(gr_f16_bits(__float2half_rn(v[1]))) << 16);
+        const std::uint32_t p1 =
+            static_cast<std::uint32_t>(gr_f16_bits(__float2half_rn(v[2]))) |
+            (static_cast<std::uint32_t>(gr_f16_bits(__float2half_rn(v[3]))) << 16);
+        store_vec<uint2>(xr + static_cast<std::int64_t>(t) * kWidth + idx, make_uint2(p0, p1));
+    }
+}
+
 // out_had(down) + gr_inject_bf16 + gr_split_exl3 + rot_rows(up): one 256-thread block per token.
 // Warps 0-1 own the two 128-wide chunks of the 256-row down output (sum over slices, H128, svh,
 // silu, BF16 round, then the up rotate of their own chunk), warps 4-7 own the four inject rows.
-template <bool Vec, bool Independent = false>
+template <bool Vec, bool Independent = false, bool VecInject = false>
 static __global__ void __launch_bounds__(256)
     gr_split_exl3_rot_kernel(const float* __restrict__ part, int slices,
                              const __half* __restrict__ svh,
@@ -828,7 +962,26 @@ static __global__ void __launch_bounds__(256)
         const int s                             = warp - 4;
         const hip_bfloat16* w                   = inject + static_cast<std::int64_t>(s) * kWidth;
         float acc                               = 0.0f;
-        if constexpr (Independent) {
+        if constexpr (VecInject) {
+            // QWR_C14_GR_FAST=1: 16 B coalesced uint4 loads (8 BF16/iter -> 32 iters vs 256).
+#pragma unroll 8
+            for (int i = lane * 8; i < kWidth; i += 32 * 8) {
+                const uint4 xv = load_vec<uint4>(xrow + i);
+                const uint4 wv = load_vec<uint4>(w + i);
+                const float2 x0 = bf16x2_bits_to_float2(xv.x), w0 = bf16x2_bits_to_float2(wv.x);
+                const float2 x1 = bf16x2_bits_to_float2(xv.y), w1 = bf16x2_bits_to_float2(wv.y);
+                const float2 x2 = bf16x2_bits_to_float2(xv.z), w2 = bf16x2_bits_to_float2(wv.z);
+                const float2 x3 = bf16x2_bits_to_float2(xv.w), w3 = bf16x2_bits_to_float2(wv.w);
+                acc = fmaf(x0.x, w0.x, acc);
+                acc = fmaf(x0.y, w0.y, acc);
+                acc = fmaf(x1.x, w1.x, acc);
+                acc = fmaf(x1.y, w1.y, acc);
+                acc = fmaf(x2.x, w2.x, acc);
+                acc = fmaf(x2.y, w2.y, acc);
+                acc = fmaf(x3.x, w3.x, acc);
+                acc = fmaf(x3.y, w3.y, acc);
+            }
+        } else if constexpr (Independent) {
             // Same 256 FMAs per lane in the same order. Broadcast the hot
             // activation from cache, without a 16 KiB LDS fill or CTA barrier.
 #pragma unroll 32
@@ -921,7 +1074,27 @@ void gr_inject_bf16(const hip_bfloat16* inject, const hip_bfloat16* xn, std::int
     constexpr const char* kOp = "gr_inject_bf16";
     require(tokens >= 1, kOp, "tokens must be positive");
     require(inject != nullptr && xn != nullptr && y != nullptr, kOp, "null pointer");
+    static const bool c14_gr_prefill = [] {
+        const char* v = std::getenv("QWR_C14_GR_PREFILL");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (c14_gr_prefill && tokens >= 16 && aligned(inject, 16) && aligned(xn, 16)) {
+        const unsigned grid = static_cast<unsigned>((tokens + 7) / 8);
+        gr_inject_bf16_prefill_kernel<<<grid, 128, 0, stream>>>(inject, xn, tokens, y);
+        QWR_HIP_CHECK(hipGetLastError());
+        return;
+    }
     gr_inject_bf16_kernel<<<static_cast<unsigned>(tokens), 128, 0, stream>>>(inject, xn, y);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void gr_mix_to_bf16(const float* gr_up, const float* Xn, std::int32_t tokens,
+                    hip_bfloat16* mix_out, hipStream_t stream) {
+    constexpr const char* kOp = "gr_mix_to_bf16";
+    require(tokens >= 1, kOp, "tokens must be positive");
+    require(gr_up != nullptr && Xn != nullptr && mix_out != nullptr, kOp, "null pointer");
+    const dim3 grid(static_cast<unsigned>(kHidden / (256 * 4)), static_cast<unsigned>(tokens));
+    gr_mix_to_bf16_kernel<<<grid, 256, 0, stream>>>(gr_up, Xn, mix_out);
     QWR_HIP_CHECK(hipGetLastError());
 }
 
@@ -1082,6 +1255,14 @@ bool rail_mixbase_enabled() {
     return enabled;
 }
 
+bool c14_gr_fast_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWR_C14_GR_FAST");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 void gr_norm_rot_exl3(const float* X, std::int32_t tokens, const float* hc_norm, float* Xn,
                       hip_bfloat16* Xn_bf16, const __half* down_suh, std::uint16_t* xr,
                       hipStream_t stream) {
@@ -1093,9 +1274,10 @@ void gr_norm_rot_exl3(const float* X, std::int32_t tokens, const float* hc_norm,
     require(aligned(X, 16) && aligned(hc_norm, 16) && aligned(Xn, 16) && aligned(Xn_bf16, 2) &&
                 aligned(down_suh, 2) && aligned(xr, 2),
             kOp, "pointers must be aligned");
-    // QWR_W12_RAIL_MIXBASE=1: split the four independent residual streams of the norm+rotate over
-    // four CTAs instead of running them serially in one. Bit-identical, see the kernel note.
-    if (rail_mixbase_enabled()) {
+    if (c14_gr_fast_enabled() && aligned(Xn_bf16, 16) && aligned(down_suh, 8) && aligned(xr, 8)) {
+        gr_norm_rot_256_kernel<<<dim3(static_cast<unsigned>(tokens), kStreams), 256, 0, stream>>>(
+            X, hc_norm, Xn, Xn_bf16, down_suh, xr);
+    } else if (rail_mixbase_enabled()) {
         gr_norm_rot_stream_kernel<<<dim3(static_cast<unsigned>(tokens), kStreams), kGrThreads, 0,
                                     stream>>>(X, hc_norm, Xn, Xn_bf16, down_suh, xr);
     } else {
@@ -1128,7 +1310,11 @@ void gr_split_exl3_rot(const float* part, std::int32_t slices, const __half* svh
         const char* v = std::getenv("QWR_ASTRA_GR");
         return v && std::atoi(v) == 1;
     }();
-    if (independent && !ov2_gr_rows(tokens)) {
+    if (c14_gr_fast_enabled() && aligned(part, 16) && aligned(inject, 16) && aligned(Xn_bf16, 16)) {
+        gr_split_exl3_rot_kernel<true, true, true><<<dim3(static_cast<unsigned>(tokens), 6), 32, 0,
+                                                     stream>>>(
+            part, slices, svh, inject, Xn_bf16, up_suh, lo_w, lb, ir_w, inj, xr_up);
+    } else if (independent && !ov2_gr_rows(tokens)) {
         gr_split_exl3_rot_kernel<false,true><<<dim3(tokens,6), 32, 0, stream>>>(
             part, slices, svh, inject, Xn_bf16, up_suh, lo_w, lb, ir_w, inj, xr_up);
     } else if (ov2_gr_rows(tokens)) {
@@ -1154,7 +1340,7 @@ void gr_mix_exl3_up(const float* part, std::int32_t slices, const __half* svh, c
     }();
     float* gu_w = gr_nowrite ? nullptr : gr_up;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kHidden / 128));
-    if (ov2_gr_rows(tokens)) {
+    if (ov2_gr_rows(tokens) || (c14_gr_fast_enabled() && aligned(part, 16))) {
         gr_mix_exl3_up_kernel<true><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gu_w, mix);
     } else {
         gr_mix_exl3_up_kernel<false><<<grid, 128, 0, stream>>>(part, slices, svh, Xn, gu_w, mix);

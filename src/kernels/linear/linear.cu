@@ -317,6 +317,205 @@ __launch_bounds__(Warps * 32) __global__ void gemv_float_wide_batch_kernel(
     }
 }
 
+// QWR_C14_ROUTER_TOPK_FUSE=1 (default OFF): fused router + shared-expert gate + top-8 softmax
+// routing in ONE 65-CTA launch for T = 2..6 (last CTA runs top-8 straight from L2-hot buffers).
+__device__ unsigned int g_c14_router_arrive = 0u;
+
+template <ggml::GgmlType T, int Tokens, int Warps = kGemvWarps,
+          int Batch = (T == GgmlType::F32 ? 2 : 1)>
+__launch_bounds__(Warps * 32) __global__ void router_gate_topk_batch_kernel(
+    const void* __restrict__ w, const Bf16* __restrict__ x, std::int32_t k, std::int32_t n,
+    float* __restrict__ out, const float* __restrict__ gate_w, float* __restrict__ gate_out,
+    std::int32_t* __restrict__ idx_out, float* __restrict__ wts_out,
+    float* __restrict__ sh_gate_out) {
+    static_assert(T == GgmlType::F32 || T == GgmlType::BF16);
+    static_assert(Tokens >= 2 && Tokens <= 6);
+    constexpr int kPerLane = (T == GgmlType::F32) ? 4 : 8;
+    constexpr int kGroup   = 32 * kPerLane;
+    constexpr int kRound   = Batch * kGroup;
+    using Vec = uint4;
+
+    extern __shared__ float smem[];
+    float* sx = smem;
+    float* sw = smem + Tokens * k;
+    __shared__ int s_win;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int total_x = Tokens * k;
+    for (int base = 0; base < total_x; base += (Warps * 32) * 8) {
+        const int i = base + tid * 8;
+        if (i + 8 <= total_x) {
+            const uint4 raw  = *reinterpret_cast<const uint4*>(x + i);
+            const float2 a0  = bf16x2_bits_to_float2(raw.x);
+            const float2 a1  = bf16x2_bits_to_float2(raw.y);
+            const float2 a2  = bf16x2_bits_to_float2(raw.z);
+            const float2 a3  = bf16x2_bits_to_float2(raw.w);
+            *reinterpret_cast<float4*>(sx + i)     = make_float4(a0.x, a0.y, a1.x, a1.y);
+            *reinterpret_cast<float4*>(sx + i + 4) = make_float4(a2.x, a2.y, a3.x, a3.y);
+        } else {
+            for (int j = 0; i + j < total_x; ++j) sx[i + j] = bf16_to_float_d(x[i + j]);
+        }
+    }
+    __syncthreads();
+
+    if (static_cast<int>(blockIdx.x) * Warps >= n) {
+        if (warp == 0) {
+            float gacc[Tokens];
+#pragma unroll
+            for (int s = 0; s < Tokens; ++s) gacc[s] = 0.0f;
+            for (int i = lane; i < k; i += 32) {
+                const float gw = gate_w[i];
+#pragma unroll
+                for (int s = 0; s < Tokens; ++s) gacc[s] = fmaf(sx[s * k + i], gw, gacc[s]);
+            }
+#pragma unroll
+            for (int s = 0; s < Tokens; ++s) {
+                const float sum = warp_sum(gacc[s]);
+                if (lane == 0) gate_out[s] = sum;
+            }
+        }
+    } else {
+        const int row = static_cast<int>(blockIdx.x) * Warps + warp;
+        if (row < n) {
+            const float* row_f = static_cast<const float*>(w) + static_cast<std::int64_t>(row) * k;
+            const Bf16* row_b  = reinterpret_cast<const Bf16*>(w) + static_cast<std::int64_t>(row) * k;
+            float* slot        = sw + warp * (Batch * kGroup);
+
+            float partial[Tokens];
+#pragma unroll
+            for (int s = 0; s < Tokens; ++s) partial[s] = 0.0f;
+
+            for (int base = 0; base < k; base += kRound) {
+#pragma unroll
+                for (int g = 0; g < Batch; ++g) {
+                    const int at = base + g * kGroup + kPerLane * lane;
+                    if constexpr (T == GgmlType::F32) {
+                        *reinterpret_cast<Vec*>(slot + g * kGroup + kPerLane * lane) =
+                            *reinterpret_cast<const Vec*>(row_f + at);
+                    } else {
+                        const Vec raw = *reinterpret_cast<const Vec*>(row_b + at);
+                        const float2 y0 = bf16x2_bits_to_float2(raw.x);
+                        const float2 y1 = bf16x2_bits_to_float2(raw.y);
+                        const float2 y2 = bf16x2_bits_to_float2(raw.z);
+                        const float2 y3 = bf16x2_bits_to_float2(raw.w);
+                        *reinterpret_cast<float4*>(slot + g * kGroup + kPerLane * lane) =
+                            make_float4(y0.x, y0.y, y1.x, y1.y);
+                        *reinterpret_cast<float4*>(slot + g * kGroup + kPerLane * lane + 4) =
+                            make_float4(y2.x, y2.y, y3.x, y3.y);
+                    }
+                }
+                __syncwarp();
+#pragma unroll
+                for (int g = 0; g < Batch; ++g) {
+#pragma unroll
+                    for (int t = 0; t < kPerLane; ++t) {
+                        const int idx = base + g * kGroup + lane + 32 * t;
+                        const float wv = slot[g * kGroup + lane + 32 * t];
+#pragma unroll
+                        for (int s = 0; s < Tokens; ++s) {
+                            partial[s] += wv * sx[s * k + idx];
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+
+#pragma unroll
+            for (int s = 0; s < Tokens; ++s) {
+                const float sum = warp_sum(partial[s]);
+                if (lane == 0) out[static_cast<std::int64_t>(s) * n + row] = sum;
+            }
+        }
+    }
+
+    __syncthreads();
+    __threadfence();
+    if (tid == 0) {
+        const unsigned last = gridDim.x - 1u;
+        s_win = (atomicInc(&g_c14_router_arrive, last) == last) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_win) return;
+    __threadfence();
+
+    // Last-arriving CTA: exact moe_prefill_topk_kernel math (softmax + top-8 + sigmoid) from L2.
+    for (int t = warp; t < Tokens; t += Warps) {
+        const volatile float* row = out + static_cast<std::int64_t>(t) * 256;
+        float v[8];
+        float vmax = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = row[lane + 32 * i];
+            vmax = fmaxf(vmax, v[i]);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor(vmax, o));
+
+        float p[8];
+        float psum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            p[i] = expf(v[i] - vmax);
+            psum += p[i];
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) psum += __shfl_xor(psum, o);
+        const float inv_sum = 1.0f / psum;
+
+        float prob[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) prob[i] = p[i] * inv_sum;
+
+        int sel_e[8];
+        float sel_w[8];
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            float best = -INFINITY;
+            int best_id = 256;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int id = lane + 32 * i;
+                if (prob[i] > best || (prob[i] == best && id < best_id)) {
+                    best = prob[i];
+                    best_id = id;
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ob = __shfl_xor(best, o);
+                const int oi   = __shfl_xor(best_id, o);
+                if (ob > best || (ob == best && oi < best_id)) {
+                    best = ob;
+                    best_id = oi;
+                }
+            }
+            sel_e[kk] = best_id;
+            sel_w[kk] = best;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (lane + 32 * i == best_id) prob[i] = -INFINITY;
+            }
+        }
+        if (lane == 0) {
+            float wsum = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) wsum += sel_w[kk];
+            const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                idx_out[t * 8 + kk] = sel_e[kk];
+                wts_out[t * 8 + kk] = sel_w[kk] * inv_w;
+            }
+            const volatile float* gp = gate_out;
+            const float gv           = gp[t];
+            sh_gate_out[t]           = 1.0f / (1.0f + expf(-gv));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Prefill: dequantize-to-BF16 tiles + 16x16x16 WMMA, FP32 accumulate.
 
@@ -502,6 +701,179 @@ __launch_bounds__(kPrefillThreads) __global__
     }
 }
 
+// QWR_C14_FLOAT_WMMA=1 (default OFF): coalesced uint4 + shared-sB WMMA for BF16/F32 prefill
+// projections (40x router = 15.14 ms, 30x GDN ab = 7.72 ms). Loads weights cooperatively with
+// 16-byte coalesced vectors, stages the activation tile once per CTA instead of 4x per warp, and
+// tiles 32 tokens per CTA when n >= 128 (halving weight traffic while keeping 64 CTAs on router).
+template <ggml::GgmlType T, int kTileT, bool OutBf16 = false>
+__launch_bounds__(kPrefillThreads) __global__
+    void gemm_float_wmma_fast_kernel(const void* __restrict__ w, const hip_bfloat16* __restrict__ x,
+                                     std::int32_t k, std::int32_t n, std::int32_t tokens,
+                                     void* __restrict__ out) {
+    static_assert(kTileT == 16 || kTileT == 32);
+    constexpr int kTileM   = kPrefillWarps * 16;  // 64
+    constexpr int kStride  = kPrefillKStep + 8;   // 72 halves (144 B, 16-B aligned, bank-conflict free)
+    constexpr bool kSplit  = (T == GgmlType::F32);
+    __shared__ __align__(16) __half sA[kTileM][kStride];
+    __shared__ __align__(16) __half sAlo[kSplit ? kTileM : 1][kSplit ? kStride : 1];
+    __shared__ __align__(16) __half sB[kTileT][kStride];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int blk_row0 = static_cast<int>(blockIdx.x) * kTileM;
+    const int row0     = blk_row0 + warp * 16;
+    const int tok0     = static_cast<int>(blockIdx.y) * kTileT;
+
+    wmma::FragmentC acc[kTileT / 16];
+#pragma unroll
+    for (int tt = 0; tt < kTileT / 16; ++tt) acc[tt] = wmma::FragmentC{};
+
+    auto pack_h4 = [](float a, float b, float c, float d) -> uint2 {
+        __half2 h0 = __floats2half2_rn(a, b);
+        __half2 h1 = __floats2half2_rn(c, d);
+        uint2 u;
+        __builtin_memcpy(&u.x, &h0, 4);
+        __builtin_memcpy(&u.y, &h1, 4);
+        return u;
+    };
+
+    for (int k0 = 0; k0 < k; k0 += kPrefillKStep) {
+        if constexpr (T == GgmlType::BF16) {
+            // 64 rows x (64 / 8) uint4s = 512 vecs -> 4 vecs/thread, 100% coalesced.
+            constexpr int kVecsPerRow = kPrefillKStep / 8;  // 8
+#pragma unroll
+            for (int it = 0; it < (kTileM * kVecsPerRow) / kPrefillThreads; ++it) {
+                const int idx  = tid + it * kPrefillThreads;
+                const int r    = idx / kVecsPerRow;
+                const int c8   = (idx % kVecsPerRow) * 8;
+                const int wr   = blk_row0 + r;
+                uint4 h8       = make_uint4(0, 0, 0, 0);
+                if (wr < n) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(
+                        static_cast<const hip_bfloat16*>(w) + static_cast<std::int64_t>(wr) * k + k0 + c8);
+                    const float2 f0 = bf16x2_bits_to_float2(raw.x);
+                    const float2 f1 = bf16x2_bits_to_float2(raw.y);
+                    const float2 f2 = bf16x2_bits_to_float2(raw.z);
+                    const float2 f3 = bf16x2_bits_to_float2(raw.w);
+                    const uint2 lo  = pack_h4(f0.x, f0.y, f1.x, f1.y);
+                    const uint2 hi  = pack_h4(f2.x, f2.y, f3.x, f3.y);
+                    h8              = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                }
+                *reinterpret_cast<uint4*>(&sA[r][c8]) = h8;
+            }
+        } else if constexpr (T == GgmlType::F32) {
+            // 64 rows x (64 / 4) float4s = 1024 vecs -> 8 vecs/thread, 100% coalesced.
+            constexpr int kVecsPerRow = kPrefillKStep / 4;  // 16
+#pragma unroll
+            for (int it = 0; it < (kTileM * kVecsPerRow) / kPrefillThreads; ++it) {
+                const int idx = tid + it * kPrefillThreads;
+                const int r   = idx / kVecsPerRow;
+                const int c4  = (idx % kVecsPerRow) * 4;
+                const int wr  = blk_row0 + r;
+                uint2 hi_p    = make_uint2(0, 0);
+                uint2 lo_p    = make_uint2(0, 0);
+                if (wr < n) {
+                    const float4 fv = *reinterpret_cast<const float4*>(
+                        static_cast<const float*>(w) + static_cast<std::int64_t>(wr) * k + k0 + c4);
+                    const __half h0 = __float2half_rn(fv.x);
+                    const __half h1 = __float2half_rn(fv.y);
+                    const __half h2 = __float2half_rn(fv.z);
+                    const __half h3 = __float2half_rn(fv.w);
+                    hi_p = pack_h4(fv.x, fv.y, fv.z, fv.w);
+                    lo_p = pack_h4(fv.x - __half2float(h0), fv.y - __half2float(h1),
+                                   fv.z - __half2float(h2), fv.w - __half2float(h3));
+                }
+                *reinterpret_cast<uint2*>(&sA[r][c4])   = hi_p;
+                *reinterpret_cast<uint2*>(&sAlo[r][c4]) = lo_p;
+            }
+        } else {
+            constexpr int kVecsPerRow = kPrefillKStep / 8;
+#pragma unroll
+            for (int it = 0; it < (kTileM * kVecsPerRow) / kPrefillThreads; ++it) {
+                const int idx = tid + it * kPrefillThreads;
+                const int r   = idx / kVecsPerRow;
+                const int c8  = (idx % kVecsPerRow) * 8;
+                const int wr  = blk_row0 + r;
+                uint4 h8      = make_uint4(0, 0, 0, 0);
+                if (wr < n) {
+                    h8 = *reinterpret_cast<const uint4*>(
+                        static_cast<const __half*>(w) + static_cast<std::int64_t>(wr) * k + k0 + c8);
+                }
+                *reinterpret_cast<uint4*>(&sA[r][c8]) = h8;
+            }
+        }
+        // Cooperative coalesced load of shared activation tile sB[kTileT][64] (once per CTA!).
+        {
+            constexpr int kVecsPerRow = kPrefillKStep / 8;  // 8
+#pragma unroll
+            for (int it = 0; it < (kTileT * kVecsPerRow) / kPrefillThreads; ++it) {
+                const int idx = tid + it * kPrefillThreads;
+                const int r   = idx / kVecsPerRow;
+                const int c8  = (idx % kVecsPerRow) * 8;
+                const int tr  = tok0 + r;
+                uint4 h8      = make_uint4(0, 0, 0, 0);
+                if (tr < tokens) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(
+                        x + static_cast<std::int64_t>(tr) * k + k0 + c8);
+                    const float2 f0 = bf16x2_bits_to_float2(raw.x);
+                    const float2 f1 = bf16x2_bits_to_float2(raw.y);
+                    const float2 f2 = bf16x2_bits_to_float2(raw.z);
+                    const float2 f3 = bf16x2_bits_to_float2(raw.w);
+                    const uint2 lo  = pack_h4(f0.x, f0.y, f1.x, f1.y);
+                    const uint2 hi  = pack_h4(f2.x, f2.y, f3.x, f3.y);
+                    h8              = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                }
+                *reinterpret_cast<uint4*>(&sB[r][c8]) = h8;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < kPrefillKStep; kk += 16) {
+            wmma::FragmentAB<_Float16> fa;
+            wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sA[warp * 16][kk]), kStride);
+            wmma::FragmentAB<_Float16> fb[kTileT / 16];
+#pragma unroll
+            for (int tt = 0; tt < kTileT / 16; ++tt) {
+                wmma::load_ldmatrix(fb[tt], reinterpret_cast<const _Float16*>(&sB[tt * 16][kk]),
+                                    kStride);
+                wmma::mma_f32(acc[tt], fa, fb[tt]);
+            }
+            if constexpr (kSplit) {
+                wmma::FragmentAB<_Float16> falo;
+                wmma::load_ldmatrix(falo, reinterpret_cast<const _Float16*>(&sAlo[warp * 16][kk]),
+                                    kStride);
+#pragma unroll
+                for (int tt = 0; tt < kTileT / 16; ++tt) {
+                    wmma::mma_f32(acc[tt], falo, fb[tt]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row0 >= n) return;
+#pragma unroll
+    for (int tt = 0; tt < kTileT / 16; ++tt) {
+        const int col = tok0 + tt * 16 + wmma::c_row(lane);
+        if (col >= tokens) continue;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const int row = row0 + wmma::c_col(l, lane);
+            if (row < n) {
+                if constexpr (OutBf16) {
+                    static_cast<hip_bfloat16*>(out)[static_cast<std::int64_t>(col) * n + row] =
+                        bf16_from_float(acc[tt].x[l]);
+                } else {
+                    static_cast<float*>(out)[static_cast<std::int64_t>(col) * n + row] =
+                        acc[tt].x[l];
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Launch helpers per weight type
 
@@ -601,13 +973,52 @@ void launch_quantized(const hip_bfloat16* x, std::int32_t tokens, const QWeight&
 template <ggml::GgmlType T>
 void launch_float(const hip_bfloat16* x, std::int32_t tokens, const QWeight& w,
                   const LinearEpilogueParams& ep, hipStream_t stream) {
-    if (tokens >= 16 && ep.kind == LinearEpilogue::StoreF32 && (w.k % kPrefillKStep) == 0 &&
-        (w.n % 16) == 0) {
-        const unsigned gx = static_cast<unsigned>(((w.n + 15) / 16 + kPrefillWarps - 1) / kPrefillWarps);
-        const unsigned gy = static_cast<unsigned>((tokens + 15) / 16);
-        gemm_float_wmma_kernel<T><<<dim3(gx, gy), kPrefillThreads, 0, stream>>>(
-            w.data, x, w.k, w.n, tokens, static_cast<float*>(ep.out));
-        return;
+    if (tokens >= 16 &&
+        (ep.kind == LinearEpilogue::StoreF32 || ep.kind == LinearEpilogue::StoreBf16) &&
+        (w.k % kPrefillKStep) == 0 && (w.n % 16) == 0 &&
+        (ep.out_ld == 0 || ep.out_ld == w.n)) {
+        static const bool c14_float_wmma = [] {
+            const char* v = std::getenv("QWR_C14_FLOAT_WMMA");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (c14_float_wmma && (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0) {
+            const unsigned gx =
+                static_cast<unsigned>(((w.n + 15) / 16 + kPrefillWarps - 1) / kPrefillWarps);
+            const bool out_bf16 = (ep.kind == LinearEpilogue::StoreBf16);
+            if (w.n >= 128 && tokens >= 32) {
+                const unsigned gy = static_cast<unsigned>((tokens + 31) / 32);
+                if (out_bf16) {
+                    gemm_float_wmma_fast_kernel<T, 32, true>
+                        <<<dim3(gx, gy), kPrefillThreads, 0, stream>>>(
+                            w.data, x, w.k, w.n, tokens, ep.out);
+                } else {
+                    gemm_float_wmma_fast_kernel<T, 32, false>
+                        <<<dim3(gx, gy), kPrefillThreads, 0, stream>>>(
+                            w.data, x, w.k, w.n, tokens, ep.out);
+                }
+            } else {
+                const unsigned gy = static_cast<unsigned>((tokens + 15) / 16);
+                if (out_bf16) {
+                    gemm_float_wmma_fast_kernel<T, 16, true>
+                        <<<dim3(gx, gy), kPrefillThreads, 0, stream>>>(
+                            w.data, x, w.k, w.n, tokens, ep.out);
+                } else {
+                    gemm_float_wmma_fast_kernel<T, 16, false>
+                        <<<dim3(gx, gy), kPrefillThreads, 0, stream>>>(
+                            w.data, x, w.k, w.n, tokens, ep.out);
+                }
+            }
+            return;
+        }
+        if (ep.kind == LinearEpilogue::StoreF32) {
+            const unsigned gx =
+                static_cast<unsigned>(((w.n + 15) / 16 + kPrefillWarps - 1) / kPrefillWarps);
+            const unsigned gy = static_cast<unsigned>((tokens + 15) / 16);
+            gemm_float_wmma_kernel<T><<<dim3(gx, gy), kPrefillThreads, 0, stream>>>(
+                w.data, x, w.k, w.n, tokens, static_cast<float*>(ep.out));
+            return;
+        }
     }
     const int units = w.n / epilogue_units(ep.kind);
     const unsigned grid = static_cast<unsigned>((units + kGemvWarps - 1) / kGemvWarps);
@@ -817,6 +1228,51 @@ bool router_gate_batch(const QWeight& router_w, const float* shared_gate_w, cons
         }
     }
 #undef QWR_SUP7_RG
+    return true;
+}
+
+bool router_gate_topk_batch(const QWeight& router_w, const float* shared_gate_w, const Bf16* x,
+                            std::int32_t tokens, float* router_out, float* shexp_gate_out,
+                            std::int32_t* idx_out, float* wts_out, float* sh_gate_out,
+                            hipStream_t stream) {
+    if (shared_gate_w == nullptr || router_out == nullptr || shexp_gate_out == nullptr ||
+        idx_out == nullptr || wts_out == nullptr || sh_gate_out == nullptr || x == nullptr ||
+        tokens < 2 || tokens > 6 || router_w.n != 256) {
+        return false;
+    }
+    if (router_w.type != GgmlType::F32 && router_w.type != GgmlType::BF16) return false;
+    if ((router_w.k % 256) != 0 || (reinterpret_cast<std::uintptr_t>(router_w.data) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(x) & 15u) != 0) {
+        return false;
+    }
+    constexpr int kSwFloats = kGemvWarps * 256;
+    const std::size_t smem =
+        (static_cast<std::size_t>(tokens) * router_w.k + kSwFloats) * sizeof(float);
+    if (smem > 60u * 1024u) return false;
+    const unsigned grid =
+        static_cast<unsigned>((router_w.n + kGemvWarps - 1) / kGemvWarps) + 1u;
+#define QWR_C14_RGT(GT, Tok)                                                                   \
+    router_gate_topk_batch_kernel<GT, Tok><<<grid, kGemvBlockThreads, smem, stream>>>(         \
+        router_w.data, x, router_w.k, router_w.n, router_out, shared_gate_w, shexp_gate_out,    \
+        idx_out, wts_out, sh_gate_out)
+    if (router_w.type == GgmlType::BF16) {
+        switch (tokens) {
+        case 2: QWR_C14_RGT(GgmlType::BF16, 2); break;
+        case 3: QWR_C14_RGT(GgmlType::BF16, 3); break;
+        case 4: QWR_C14_RGT(GgmlType::BF16, 4); break;
+        case 5: QWR_C14_RGT(GgmlType::BF16, 5); break;
+        default: QWR_C14_RGT(GgmlType::BF16, 6); break;
+        }
+    } else {
+        switch (tokens) {
+        case 2: QWR_C14_RGT(GgmlType::F32, 2); break;
+        case 3: QWR_C14_RGT(GgmlType::F32, 3); break;
+        case 4: QWR_C14_RGT(GgmlType::F32, 4); break;
+        case 5: QWR_C14_RGT(GgmlType::F32, 5); break;
+        default: QWR_C14_RGT(GgmlType::F32, 6); break;
+        }
+    }
+#undef QWR_C14_RGT
     return true;
 }
 

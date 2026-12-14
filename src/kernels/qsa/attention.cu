@@ -522,29 +522,34 @@ constexpr int kBlocksPerChunk = kChunkKeys / kIdxBlock;   // 6 blocks of 4 keys 
 static_assert(kChunkKeys % kIdxBlock == 0, "chunk must be block aligned");
 static_assert(kBlocksPerChunk * kIdxBlock == kChunkKeys);
 
-template <bool StoreF32>
+template <bool StoreF32, bool Tree = false>
 __global__ __launch_bounds__(kAttnThreads) void qsa_attention_verify_kernel(
     QsaKvCache cache, const hip_bfloat16* __restrict__ q, const hip_bfloat16* __restrict__ qkv,
     std::int32_t gate_ld, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
     std::int32_t tokens, std::int32_t splits, float* __restrict__ part_o,
-    float* __restrict__ part_ml, void* __restrict__ out) {
+    float* __restrict__ part_ml, void* __restrict__ out, bool exact_tree = false) {
     (void)qkv;
     (void)gate_ld;
     (void)out;
     constexpr int kEntries = kGroupSegment * kBlocksPerChunk;  // (token, block) pairs of one pass
     constexpr int kRowCap  = kEntries * kIdxBlock;             // worst-case union rows of one pass
     constexpr int kParts   = kQ4_0HeadBytes / 16;              // 9 int4 per Q4_0 row
+    constexpr std::size_t kTreeLds =
+        Tree ? (2 * kQ4_0HeadBytes + sizeof(float) * kQ4_0HeadBlocks) : 0;
     constexpr std::size_t kLdsBytes =
         sizeof(float) * kAttnWarps * kGroupSegment * kD + 2 * std::size_t(kRowCap * kQ4_0HeadBytes) +
         sizeof(float) * kRowCap * kQ4_0HeadBlocks +
-        sizeof(int) * (3 * kEntries + 5 * kGroupSegment + 2);
+        sizeof(int) * (3 * kEntries + 5 * kGroupSegment + 2) + kTreeLds;
     static_assert(kLdsBytes <= 64 * 1024, "grouped verify attention must fit the 64 KiB LDS budget");
 
     __shared__ float sq[kAttnWarps * kGroupSegment * kD];  // [wave][pass token][dim]
     __shared__ __align__(16) unsigned char sk[kRowCap * kQ4_0HeadBytes];
     __shared__ __align__(16) unsigned char svr[kRowCap * kQ4_0HeadBytes];
     __shared__ float s_scale[kRowCap * kQ4_0HeadBlocks];   // FP32 scale per (union row, block)
+    __shared__ __align__(16) unsigned char sk_tree[Tree ? kQ4_0HeadBytes : 16];
+    __shared__ __align__(16) unsigned char svr_tree[Tree ? kQ4_0HeadBytes : 16];
+    __shared__ float s_scale_tree[Tree ? kQ4_0HeadBlocks : 1];
     __shared__ int s_block[kEntries];                      // block id of a (token, block) entry, -1 = past the end
     __shared__ int s_rank[kEntries];                       // union rank of the entry (-1 = invalid)
     __shared__ int s_ubid[kEntries];                       // block id of a union rank
@@ -557,6 +562,22 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_verify_kernel(
     const int lane    = thread & 31;
     const int split   = static_cast<int>(blockIdx.x);
     const int kv_head = static_cast<int>(blockIdx.y);
+
+    if constexpr (Tree) {
+        if (thread < kParts) {
+            int4 kp, vp;
+            __builtin_memcpy(&kp, tree_row(cache, kv_head, false, 0) + thread * 16, sizeof(kp));
+            __builtin_memcpy(&vp, tree_row(cache, kv_head, true, 0) + thread * 16, sizeof(vp));
+            __builtin_memcpy(sk_tree + thread * 16, &kp, sizeof(kp));
+            __builtin_memcpy(svr_tree + thread * 16, &vp, sizeof(vp));
+            if (thread < kQ4_0HeadBlocks) {
+                unsigned short bits;
+                __builtin_memcpy(&bits, reinterpret_cast<const unsigned char*>(&vp) + 2 * thread,
+                                 sizeof(bits));
+                s_scale_tree[thread] = half_bits_to_float(bits);
+            }
+        }
+    }
 
     // Wide verify batches (T = 5..8, SpecInfer tree) run as ceil(T / kGroupSegment) passes over the
     // LDS query window: a pass owns at most 4 tokens, so the query stage, the ranked union and the
@@ -571,18 +592,21 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_verify_kernel(
         // covers both). Padding slots stay empty: no chunks, no scores, no partials.
         if (thread < kGroupSegment) {
             if (thread < seg) {
-                const int position = positions[base + thread];
-                const int nb       = (position + 1) / kIdxBlock;
+                const int position  = positions[base + thread];
+                const bool tree_row = Tree && (base + thread == 3);
+                const int eff_pos   = (tree_row && !exact_tree) ? (position - 1) : position;
+                const int nb        = (eff_pos + 1) / kIdxBlock;
                 int keys, selkeys, tail;
                 if (nb <= kIdxTopBlocks) {
-                    keys    = position + 1;
+                    keys    = eff_pos + 1;
                     selkeys = 0;
                     tail    = 0;
                 } else {
                     selkeys = counts[base + thread] * kIdxBlock;
                     tail    = nb * kIdxBlock;
-                    keys    = selkeys + (position + 1 - tail);
+                    keys    = selkeys + (eff_pos + 1 - tail);
                 }
+                if (tree_row && !exact_tree) keys += 1;
                 s_meta[0][thread] = keys;
                 s_meta[1][thread] = selkeys;
                 s_meta[2][thread] = tail;
@@ -621,7 +645,11 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_verify_kernel(
         const int per_split   = (chunks_max + splits - 1) / splits;
         const int chunk_begin = split * per_split;
         const int chunk_end   = min(chunks_max, chunk_begin + per_split);
-        const int pos_last    = positions[base + seg - 1];  // largest position of the pass
+        int pos_last = s_meta[4][0];
+#pragma unroll
+        for (int t = 1; t < kGroupSegment; ++t) {
+            if (t < seg) pos_last = max(pos_last, s_meta[4][t]);
+        }
 
         if (chunk_begin >= chunk_end) {  // no keys: publish empty partials for the pass
             if (thread < kRows) {
@@ -734,10 +762,20 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_verify_kernel(
                 const int valid = max(0, min(kChunkKeys, s_meta[0][t] - key_base));
                 float score     = -INFINITY;
                 if (lane < kChunkKeys && lane < valid) {
-                    const int slot = s_rank[t * kBlocksPerChunk + (lane >> 2)] * kIdxBlock + (lane & 3);
-                    score = dot_q4_0_row(sk + slot * kQ4_0HeadBytes,
-                                         sq + (warp * kGroupSegment + t) * kD) *
-                            kScaleLog2;
+                    const int rk   = s_rank[t * kBlocksPerChunk + (lane >> 2)];
+                    const int slot = rk * kIdxBlock + (lane & 3);
+                    bool is_tk     = false;
+                    if constexpr (Tree) {
+                        if (base + t == 3) {
+                            if (exact_tree) {
+                                is_tk = (s_ubid[rk] * kIdxBlock + (lane & 3) == s_meta[4][t]);
+                            } else {
+                                is_tk = (key_base + lane == s_meta[0][t] - 1);
+                            }
+                        }
+                    }
+                    const unsigned char* krow = is_tk ? sk_tree : (sk + slot * kQ4_0HeadBytes);
+                    score = dot_q4_0_row(krow, sq + (warp * kGroupSegment + t) * kD) * kScaleLog2;
                 }
 
                 const float chunk_max = warp_max(score);
@@ -752,10 +790,21 @@ __global__ __launch_bounds__(kAttnThreads) void qsa_attention_verify_kernel(
                 for (int key = 0; key < valid; ++key) {
                     const float pk = __shfl_sync(kFullWarpMask, p, key);
                     if (pk == 0.0f) continue;
-                    const int slot           = s_rank[t * kBlocksPerChunk + (key >> 2)] * kIdxBlock +
-                                               (key & (kIdxBlock - 1));
-                    const unsigned char* row = svr + slot * kQ4_0HeadBytes;
-                    const float* scale       = s_scale + slot * kQ4_0HeadBlocks;
+                    const int rk   = s_rank[t * kBlocksPerChunk + (key >> 2)];
+                    const int slot = rk * kIdxBlock + (key & (kIdxBlock - 1));
+                    bool is_tk     = false;
+                    if constexpr (Tree) {
+                        if (base + t == 3) {
+                            if (exact_tree) {
+                                is_tk = (s_ubid[rk] * kIdxBlock + (key & (kIdxBlock - 1)) ==
+                                         s_meta[4][t]);
+                            } else {
+                                is_tk = (key_base + key == s_meta[0][t] - 1);
+                            }
+                        }
+                    }
+                    const unsigned char* row = is_tk ? svr_tree : (svr + slot * kQ4_0HeadBytes);
+                    const float* scale       = is_tk ? s_scale_tree : (s_scale + slot * kQ4_0HeadBlocks);
                     const unsigned char* qs  = row + 2 + (lane & 15);
     #pragma unroll
                     for (int r = 0; r < 8; ++r) {
@@ -1192,16 +1241,162 @@ std::int32_t grouped_splits() {
     return std::clamp(want, 1, kMaxSplits);
 }
 
+// QWR_C14_QSA_NOSPLIT=1 (default OFF): single-launch 8-warp-per-CTA Q4_0 QSA attention for
+// T = 2..6 (both normal and Tree4/Tree6, all context lengths). Grid = (kQsaHeads=16, tokens)
+// = 64 CTAs at T=4, 9.1 KB LDS (6 CTAs/CU), zero __syncthreads() in key loop, in-LDS 8-warp
+// softmax merge + Hadamard + gate -> direct output store (eliminates part_o/part_ml 10.4 MB/rd
+// DRAM round-trips and qsa_attention_merge_kernel launch).
 template <bool StoreF32>
+__global__ __launch_bounds__(kAttnThreads) void qsa_attention_nosplit_kernel(
+    QsaKvCache cache, const hip_bfloat16* __restrict__ q, const hip_bfloat16* __restrict__ qkv,
+    std::int32_t gate_ld, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
+    void* __restrict__ out, bool tree, bool exact_tree) {
+    __shared__ float sq[kD];
+    __shared__ float s_o[kAttnWarps][kD];
+    __shared__ float s_m[kAttnWarps];
+    __shared__ float s_l[kAttnWarps];
+
+    const int thread  = static_cast<int>(threadIdx.x);
+    const int warp    = thread >> 5;
+    const int lane    = thread & 31;
+    const int head    = static_cast<int>(blockIdx.x);
+    const int kv_head = head >> 3;
+    const int token   = static_cast<int>(blockIdx.y);
+
+    if (warp == 0) {
+        const hip_bfloat16* src =
+            q + (static_cast<std::int64_t>(token) * kQsaHeads + head) * kD;
+        float values[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) values[r] = bf16_to_float(src[lane + kWarpSize * r]);
+        if (cache.hadamard) normalized_hadamard_d256_inplace(values, lane);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) sq[lane + kWarpSize * r] = values[r];
+    }
+    __syncthreads();
+
+    const int branch_base       = (static_cast<int>(gridDim.y) == 6) ? 4 : 3;
+    const bool tree_slot        = tree && token >= branch_base;
+    const int staged_idx        = tree_slot ? (token - branch_base) : 0;
+    const std::int32_t position = positions[token];
+    KeyList list =
+        make_key_list(tree_slot && !exact_tree ? position - 1 : position, counts[token]);
+    if (tree_slot && !exact_tree) list.keys += 1;
+    const std::int32_t* sel = selected + static_cast<std::int64_t>(token) * kIdxTopBlocks;
+
+    const int per_warp = (list.keys + kAttnWarps - 1) / kAttnWarps;
+    const int k_beg    = warp * per_warp;
+    const int k_end    = min(list.keys, k_beg + per_warp);
+
+    float o[8]  = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    for (int kb = k_beg; kb < k_end; kb += kWarpSize) {
+        const int valid = min(kWarpSize, k_end - kb);
+        int p_key       = -1;
+        float score     = -INFINITY;
+        if (lane < valid) {
+            const int idx = kb + lane;
+            if (tree_slot &&
+                (exact_tree ? list.position(sel, idx) == position : idx == list.keys - 1)) {
+                p_key = kTreeKey;
+            } else {
+                p_key = list.position(sel, idx);
+            }
+            const unsigned char* krow = (p_key == kTreeKey)
+                                            ? tree_row(cache, kv_head, false, staged_idx)
+                                            : kv_row(cache, kv_head, p_key, false);
+            score                     = dot_q4_0_row(krow, sq) * kScaleLog2;
+        }
+
+        const float chunk_max = warp_max(score);
+        const float m_new     = fmaxf(m_run, chunk_max);
+        const float alpha     = (m_run == -INFINITY) ? 0.0f : exp2f(m_run - m_new);
+        const float p         = (lane < valid) ? exp2f(score - m_new) : 0.0f;
+        l_run                 = l_run * alpha + warp_sum(p);
+        m_run                 = m_new;
+
+#pragma unroll
+        for (int r = 0; r < 8; ++r) o[r] *= alpha;
+        for (int key = 0; key < valid; ++key) {
+            const float pk = __shfl_sync(kFullWarpMask, p, key);
+            if (pk == 0.0f) continue;
+            const int pk_pos          = __shfl_sync(kFullWarpMask, p_key, key);
+            const unsigned char* vrow = (pk_pos == kTreeKey)
+                                            ? tree_row(cache, kv_head, true, staged_idx)
+                                            : kv_row(cache, kv_head, pk_pos, true);
+            const unsigned char* qs   = vrow + 2 + (lane & 15);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float sc   = q4_0_scale(vrow, r);
+                const int packed = static_cast<int>(qs[r * kQ4_0BlockBytes]);
+                const int nibble = (lane & 16) ? ((packed >> 4) & 0x0f) : (packed & 0x0f);
+                o[r] = __fmaf_rn(pk, static_cast<float>(nibble - 8) * sc, o[r]);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        s_m[warp] = m_run;
+        s_l[warp] = l_run;
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) s_o[warp][lane + kWarpSize * r] = o[r];
+    __syncthreads();
+
+    if (warp == 0) {
+        float m_tot = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kAttnWarps; ++w) m_tot = fmaxf(m_tot, s_m[w]);
+        float l_tot     = 0.0f;
+        float values[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int w = 0; w < kAttnWarps; ++w) {
+            if (s_l[w] > 0.0f) {
+                const float sc = exp2f(s_m[w] - m_tot);
+                l_tot += s_l[w] * sc;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    values[r] = __fmaf_rn(sc, s_o[w][lane + kWarpSize * r], values[r]);
+                }
+            }
+        }
+        const float inv = l_tot > 0.0f ? 1.0f / l_tot : 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) values[r] *= inv;
+        if (cache.hadamard) normalized_hadamard_d256_inplace(values, lane);
+        store_output_row<StoreF32>(values, token, head, qkv, gate_ld, out, lane);
+    }
+}
+
+bool c14_qsa_nosplit_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_C14_QSA_NOSPLIT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool c14_qsa_tree4_grp_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_C14_QSA_TREE4_GRP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+template <bool StoreF32, bool Tree = false>
 void launch_grouped(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* qkv,
                     std::int32_t gate_ld, const std::int32_t* positions,
                     const std::int32_t* selected, const std::int32_t* counts, std::int32_t tokens,
                     std::int32_t splits, float* part_o, float* part_ml, void* out,
-                    hipStream_t stream) {
-    qsa_attention_verify_kernel<StoreF32>
+                    hipStream_t stream, bool exact_tree = false) {
+    qsa_attention_verify_kernel<StoreF32, Tree>
         <<<dim3(static_cast<unsigned>(splits), kQsaKvHeads), dim3(kAttnThreads), 0, stream>>>(
             cache, q, qkv, gate_ld, positions, selected, counts, tokens, splits, part_o, part_ml,
-            out);
+            out, exact_tree);
     qsa_attention_merge_kernel<StoreF32>
         <<<dim3(static_cast<unsigned>(tokens * kQsaHeads)), dim3(kMergeThreads), 0, stream>>>(
             part_o, part_ml, splits, qkv, gate_ld, cache.hadamard, out);
@@ -1215,13 +1410,23 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
             std::int32_t* slot_of, void* out, hipStream_t stream, bool tree) {
     if (splits > 1) {
         if constexpr (Format == KvFormat::Q4_0) {
-            // The tree's appended staged key is not a block, so the token-grouped dedup path (which
-            // shares K/V rows across the batch by block id) is bypassed: the split kernel below
-            // handles the extra key exactly.
+            if (c14_qsa_nosplit_enabled() && tokens >= 2 && tokens <= 6) {
+                qsa_attention_nosplit_kernel<StoreF32>
+                    <<<dim3(kQsaHeads, static_cast<unsigned>(tokens)), dim3(kAttnThreads), 0,
+                       stream>>>(cache, q, qkv, gate_ld, positions, selected, counts, out, tree,
+                                 tree && tokens == 4 && indexer_tree4_enabled());
+                return;
+            }
+            if (tree && tokens == 4 && c14_qsa_tree4_grp_enabled()) {
+                launch_grouped<StoreF32, true>(cache, q, qkv, gate_ld, positions, selected, counts,
+                                               tokens, splits, part_o, part_ml, out, stream,
+                                               indexer_tree4_enabled());
+                return;
+            }
             if (!tree && tokens >= 2 && tokens <= grouped_token_cap() &&
                 (ov2_enabled() || group_enabled())) {
-                launch_grouped<StoreF32>(cache, q, qkv, gate_ld, positions, selected, counts,
-                                         tokens, splits, part_o, part_ml, out, stream);
+                launch_grouped<StoreF32, false>(cache, q, qkv, gate_ld, positions, selected, counts,
+                                                tokens, splits, part_o, part_ml, out, stream);
                 return;
             }
         }
@@ -1298,8 +1503,10 @@ void attention_impl(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bf
         throw std::invalid_argument("qsa_attention: tree4 staging row is not bound");
     }
     int32_t splits = qsa_attention_splits(tokens);
-    if (!tree && cache.format == KvFormat::Q4_0 && tokens >= 2 && tokens <= grouped_token_cap() &&
-        (ov2_enabled() || group_enabled())) {
+    if (cache.format == KvFormat::Q4_0 &&
+        ((!tree && tokens >= 2 && tokens <= grouped_token_cap() &&
+          (ov2_enabled() || group_enabled())) ||
+         (tree && tokens == 4 && c14_qsa_tree4_grp_enabled()))) {
         splits = grouped_splits();
     }
     float* part_o        = nullptr;

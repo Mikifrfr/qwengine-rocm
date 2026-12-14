@@ -291,8 +291,16 @@ void Forward::exl3_final_mixer(const Exl3MixerWeights& w, const float* X, std::i
     k::gr_split_exl3(ws.exl3_lo, nullptr, rows, ws.exl3_lo, nullptr, s, ws.exl3_lo_bf16);
     linear(bf16_weight(w.up, dims::kStreamHidden, dims::kGrLowRank), ws.exl3_lo_bf16, rows,
            k::linear_store_f32(ws.gr_up), s);
-    k::dflash_gr_mix(ws.gr_up, rows, ws.Xn, ws.mix, dims::kHidden, s);
-    k::dflash_f32_to_bf16(ws.mix, mix_out, rows * dims::kHidden, s);
+    static const bool c14_mtp_fast = [] {
+        const char* v = std::getenv("QWR_C14_MTP_FAST");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (c14_mtp_fast) {
+        k::gr_mix_to_bf16(ws.gr_up, ws.Xn, rows, mix_out, s);
+    } else {
+        k::dflash_gr_mix(ws.gr_up, rows, ws.Xn, ws.mix, dims::kHidden, s);
+        k::dflash_f32_to_bf16(ws.mix, mix_out, rows * dims::kHidden, s);
+    }
     debug_dump("exl3_finalXn", ws.Xn + std::size_t(rows - 1) * dims::kStreamHidden,
                std::size_t(dims::kStreamHidden) * 4, s);
     debug_dump("exl3_finallo", ws.exl3_lo + std::size_t(rows - 1) * dims::kGrLowRank,
@@ -325,8 +333,16 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
                           ws.exl3_inject, s);
         k::gr_split_exl3(ws.exl3_lo, ws.exl3_inject, T, ws.exl3_lo, ws.inj, s, ws.exl3_lo_bf16);
         exl3_linear(w.up, ws.exl3_lo_bf16, T, k::linear_store_f32(ws.gr_up), s);
-        k::dflash_gr_mix(ws.gr_up, T, ws.Xn, ws.mix, dims::kHidden, s);
-        k::dflash_f32_to_bf16(ws.mix, mix_out, T * dims::kHidden, s);
+        static const bool c14_gr_prefill = [] {
+            const char* v = std::getenv("QWR_C14_GR_PREFILL");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (c14_gr_prefill) {
+            k::gr_mix_to_bf16(ws.gr_up, ws.Xn, T, mix_out, s);
+        } else {
+            k::dflash_gr_mix(ws.gr_up, T, ws.Xn, ws.mix, dims::kHidden, s);
+            k::dflash_f32_to_bf16(ws.mix, mix_out, T * dims::kHidden, s);
+        }
         mark(1);
         return;
     }
@@ -641,32 +657,47 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
     }
     auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
     mark(0);
+    static const int c14_gdn_pre_fuse = [] {
+        const char* v = std::getenv("QWR_C14_GDN_PRE_FUSE");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+    }();
     static const bool sup8_gdn_qkvz = [] {
         const char* v = std::getenv("QWR_SUP8_GDN_QKVZ");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
-    if (sup8_gdn_qkvz && T >= 2 && T <= 8 && w.qkv.k_bits == w.z.k_bits && w.qkv.k_bits >= 5 &&
+    if (c14_gdn_pre_fuse > 0 && T == 4 && io.pass != Pass::Prefill && w.qkv.k == dims::kHidden &&
+        w.z.k == dims::kHidden && w.qkv.k_bits == w.z.k_bits && w.qkv.k_bits >= 5 &&
         w.qkv.n == dims::kGdnConvChannels) {
-        k::exl3_gdn_qkvz_sup8(ws.mix_bf16, T, exl3_view(w.qkv), exl3_view(w.z), ws.qkvz,
-                              dims::kGdnQkvzRows, ws.linear_ws, ws.linear_ws_bytes, s);
+        k::exl3_gdn_pre_c14(ws.mix_bf16, T, exl3_view(w.qkv), exl3_view(w.z), w.ab.data, ws.qkvz,
+                            dims::kGdnQkvzRows, ws.ab, ws.linear_ws, ws.linear_ws_bytes,
+                            c14_gdn_pre_fuse >= 2, s);
         mark(1);
+        mark(2);
+        mark(3);
     } else {
-        {
-            auto ep   = k::linear_store_bf16(ws.qkvz);
-            ep.out_ld = dims::kGdnQkvzRows;
-            exl3_linear(w.qkv, ws.mix_bf16, T, ep, s);
+        if (sup8_gdn_qkvz && T >= 2 && T <= 8 && w.qkv.k_bits == w.z.k_bits && w.qkv.k_bits >= 5 &&
+            w.qkv.n == dims::kGdnConvChannels) {
+            k::exl3_gdn_qkvz_sup8(ws.mix_bf16, T, exl3_view(w.qkv), exl3_view(w.z), ws.qkvz,
+                                  dims::kGdnQkvzRows, ws.linear_ws, ws.linear_ws_bytes, s);
+            mark(1);
+        } else {
+            {
+                auto ep   = k::linear_store_bf16(ws.qkvz);
+                ep.out_ld = dims::kGdnQkvzRows;
+                exl3_linear(w.qkv, ws.mix_bf16, T, ep, s);
+            }
+            mark(1);
+            {
+                auto ep   = k::linear_store_bf16(ws.qkvz + dims::kGdnConvChannels);
+                ep.out_ld = dims::kGdnQkvzRows;
+                exl3_linear(w.z, ws.mix_bf16, T, ep, s);
+            }
         }
-        mark(1);
-        {
-            auto ep   = k::linear_store_bf16(ws.qkvz + dims::kGdnConvChannels);
-            ep.out_ld = dims::kGdnQkvzRows;
-            exl3_linear(w.z, ws.mix_bf16, T, ep, s);
-        }
+        mark(2);
+        linear(f32_weight(w.ab, 2 * dims::kGdnValueHeads, dims::kHidden), ws.mix_bf16, T,
+               k::linear_store_f32(ws.ab), s);
+        mark(3);
     }
-    mark(2);
-    linear(f32_weight(w.ab, 2 * dims::kGdnValueHeads, dims::kHidden), ws.mix_bf16, T,
-           k::linear_store_f32(ws.ab), s);
-    mark(3);
     switch (io.pass) {
     case Pass::Prefill:
         k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi), st.gdn_conv(gi), ws.conv_out, T,
@@ -892,10 +923,24 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
         const char* v = std::getenv("QWR_SUP7_ROUTER_GATE");
         return v != nullptr && std::atoi(v) != 0;
     }();
+    static const bool c14_router_topk_fuse = [] {
+        const char* v = std::getenv("QWR_C14_ROUTER_TOPK_FUSE");
+        if (v == nullptr || v[0] == '\0' || std::atoi(v) == 0) return false;
+        const char* eqk = std::getenv("QWR_MOE_EQ4_K");
+        const char* eqm = std::getenv("QWR_MOE_EQ4_MASS");
+        return (eqk == nullptr || eqk[0] == '\0') && (eqm == nullptr || eqm[0] == '\0');
+    }();
     bool router_wide = false;
     bool gate_fused  = false;
+    bool topk_fused  = false;
     if (router_wide_enabled() && T == 1) {
         router_wide = k::router_gemv_wide(router_w, ws.mix_bf16, ws.router, s);
+    } else if (c14_router_topk_fuse && T >= 2 && T <= 6 && io.pass != Pass::Prefill) {
+        topk_fused = k::router_gate_topk_batch(router_w, w.shared_gate.data, ws.mix_bf16, T,
+                                               ws.router, ws.shexp_gate, ws.exl3_moe.idx,
+                                               ws.exl3_moe.wts, ws.exl3_moe.sh_gate, s);
+        gate_fused  = topk_fused;
+        router_wide = topk_fused;
     } else if (router_gate_fuse && T >= 2 && T <= 6 && io.pass != Pass::Prefill) {
         gate_fused = k::router_gate_batch(router_w, w.shared_gate.data, ws.mix_bf16, T, ws.router,
                                           ws.shexp_gate, s);
@@ -939,7 +984,23 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
           T <= 4));
     std::int32_t shared_t1_dn_slices = 0;
     const bool overlap = shexp_sup6 && ready;
-    if (shexp_sup6) {
+    static const bool c14_moe_horiz_env = [] {
+        const char* v = std::getenv("QWR_C14_MOE_HORIZ");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const bool moe_horiz =
+        c14_moe_horiz_env && shexp_sup6 && !overlap && T == 4 && io.pass == Pass::Verify &&
+        w.shared_gate_w.k_bits == 6 && w.shared_up_w.k_bits == 6 && w.shared_down_w.k_bits == 6 &&
+        k::exl3_trellis_layout() == k::kExl3TrellisLayoutStrip &&
+        w.experts.gate.k_bits <= 4 && w.experts.down.k_bits <= 4;
+    if (moe_horiz) {
+        if (!gate_fused) k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
+        mark(2);
+        mark(3);
+        mark(4);
+        mark(5);
+        mark(6);
+    } else if (shexp_sup6) {
         if (!gate_fused) k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
         mark(2);
         const auto shared_stream = overlap ? ctx_.bg_stream : s;
@@ -999,7 +1060,9 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
         const char* v = std::getenv("QWR_MOE_ROUTE_DIRECT");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    if (io.pass == Pass::Prefill) {
+    if (topk_fused) {
+        // Already computed inside router_gate_topk_batch.
+    } else if (io.pass == Pass::Prefill) {
         // Prefill keeps the counts histogram/memset (its work list consumes it).
         k::moe_route_prefill(ws.router, dims::kRouterRows, ws.shexp_gate, T, ws.exl3_moe.idx,
                              ws.exl3_moe.wts, ws.exl3_moe.sh_gate, ws.exl3_moe.counts, s);
@@ -1016,6 +1079,13 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     const auto* xq = reinterpret_cast<const Bf16*>(ws.mix_bf16);
     if (io.pass == Pass::Prefill) {
         k::exl3_moe_prefill(xq, T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s);
+    } else if (moe_horiz) {
+        k::exl3_moe_up_decode_horiz(xq, T, ex, exl3_view(w.shared_gate_w),
+                                    exl3_view(w.shared_up_w), ws.shared_h, ws.exl3_shared_t1,
+                                    ws.exl3_moe, s);
+        k::exl3_moe_down_combine_decode_horiz(T, ex, exl3_view(w.shared_down_w), ws.shared_h,
+                                              ws.exl3_shared_t1, ws.y_shared, ws.inj, X,
+                                              ws.exl3_moe, s);
     } else {
         k::exl3_moe_up_decode(xq, T, ex, ws.exl3_moe, s);
         const bool fold_shared = shexp_bw || shexp_sup6;
@@ -1119,7 +1189,11 @@ void Forward::mtp_merge(const Exl3MtpWeights& m, const float* x_src, const StepI
         const char* b = std::getenv("QWR_W12_CP1_MTP_PREFILL");
         return (a != nullptr && std::atoi(a) != 0) || (b != nullptr && std::atoi(b) != 0);
     }();
-    const bool chunked = citadel_prefill && T > kMtpFcGroupCap &&
+    static const bool c14_float_wmma = [] {
+        const char* v = std::getenv("QWR_C14_FLOAT_WMMA");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const bool chunked = citadel_prefill && !(c14_float_wmma && T >= 16) && T > kMtpFcGroupCap &&
                          mtp_fc_rows_supported(kMtpFcGroupCap, 1) &&
                          mtp_fc_rows_supported(kMtpFcGroupCap, dims::kStreams);
     if (chunked && mtp_fc_rows_chunked(ws.mtp_e, ws.emb_n, T, 1, m.fc_embedding.data,
@@ -1157,9 +1231,13 @@ void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream
         const char* v = std::getenv("QWR_SUP7_QSA_KVI_FUSE");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    if (qsa_kvi_fuse && T >= 2 && T <= 6 && w.k.k_bits >= 5 && w.k.k_bits == w.v.k_bits &&
-        w.k.k_bits == w.idx_qk.k_bits && w.k.k == dims::kHidden && w.v.k == dims::kHidden &&
-        w.idx_qk.k == dims::kHidden) {
+    static const bool c14_mtp_fast = [] {
+        const char* v = std::getenv("QWR_C14_MTP_FAST");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (qsa_kvi_fuse && ((T >= 2 && T <= 6) || (c14_mtp_fast && T == 1)) && w.k.k_bits >= 5 &&
+        w.k.k_bits == w.v.k_bits && w.k.k_bits == w.idx_qk.k_bits && w.k.k == dims::kHidden &&
+        w.v.k == dims::kHidden && w.idx_qk.k == dims::kHidden) {
         k::exl3_qsa_kvi_sup7(ws.mix_bf16, T, exl3_view(w.k), exl3_view(w.v), exl3_view(w.idx_qk),
                              ws.k, ws.attn, ws.idx, ws.linear_ws, ws.linear_ws_bytes, s);
     } else {

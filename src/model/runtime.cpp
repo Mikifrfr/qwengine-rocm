@@ -15,6 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace qwr::model {
 namespace {
@@ -378,11 +379,27 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
     QWR_HIP_CHECK(hipMemcpyAsync(w.positions, pos, sizeof(std::int32_t) * std::size_t(T),
                                  hipMemcpyHostToDevice, stream_));
     const auto wt2 = clk::now();
-    if (ple_store_ && ple_staging_host()) {
+    static const bool c14_ple_async = [] {
+        const char* v = std::getenv("QWR_C14_PLE_ASYNC");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const bool async_ple = c14_ple_async && !hooks && ple_store_ && ple_staging_host() && T >= 64;
+    std::thread ple_thr;
+    struct PleJoinGuard {
+        std::thread& t;
+        ~PleJoinGuard() {
+            if (t.joinable()) t.join();
+        }
+    } ple_guard{ple_thr};
+    if (async_ple) {
+        ple_thr = std::thread([this, tokens, T] {
+            ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
+        });
+    } else if (ple_store_ && ple_staging_host()) {
         ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
     }
     const auto wt3 = clk::now();
-    sync_ple_rows(T, stream_);
+    if (!async_ple) sync_ple_rows(T, stream_);
 
     StepIo io;
     io.T             = T;
@@ -404,6 +421,14 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
         after_layer = [&](std::int32_t l) {
             QWR_HIP_CHECK(hipStreamSynchronize(stream_));
             hooks->after_layer(l, p0, T);
+        };
+    } else if (async_ple) {
+        after_layer = [&](std::int32_t l) {
+            if (l == 0) {
+                (void)hipStreamQuery(stream_);
+                if (ple_thr.joinable()) ple_thr.join();
+                sync_ple_rows(T, stream_);
+            }
         };
     }
     if (hooks && hooks->stop_after_layer >= 0) {

@@ -117,4 +117,12 @@ bool router_gate_batch(const QWeight& router_w, const float* shared_gate_w, cons
                        std::int32_t tokens, float* router_out, float* shexp_gate_out,
                        hipStream_t stream);
 
+// QWR_C14_ROUTER_TOPK_FUSE=1 (default OFF): fuses router_gate_batch + moe_route_topk into ONE
+// 65-CTA launch for T = 2..6 (last CTA runs softmax + top-8 + sigmoid straight from L2-hot
+// router_out/shexp_gate_out, eliminating 40 moe_route_topk launches/round).
+bool router_gate_topk_batch(const QWeight& router_w, const float* shared_gate_w, const Bf16* x,
+                            std::int32_t tokens, float* router_out, float* shexp_gate_out,
+                            std::int32_t* idx_out, float* wts_out, float* sh_gate_out,
+                            hipStream_t stream);
+
 }  // namespace qwr::kernels

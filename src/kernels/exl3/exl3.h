@@ -341,6 +341,14 @@ void exl3_gdn_qkvz_sup8(const Bf16* x, std::int32_t tokens, const Exl3Weight& wq
                         const Exl3Weight& wz, Bf16* out_qkvz, std::int32_t out_ld,
                         void* workspace, std::size_t workspace_bytes, hipStream_t stream);
 
+// QWR_C14_GDN_PRE_FUSE=1|2 (default OFF): fuses 30x GDN rot_rows(qkv) + rot_rows(z) + linear(ab)
+// into ONE 32-CTA launch for T = 4 (single ws.mix_bf16 read, -60 launches/rd); mode 2 also fuses
+// qkv || z into one raw-pointer horizontal launch (-90 launches/rd total).
+void exl3_gdn_pre_c14(const Bf16* x, std::int32_t tokens, const Exl3Weight& wqkv,
+                      const Exl3Weight& wz, const float* w_ab, Bf16* out_qkvz, std::int32_t out_ld,
+                      float* out_ab, void* workspace, std::size_t workspace_bytes,
+                      bool fuse_qkvz, hipStream_t stream);
+
 // QWR_SUP8_GR_UPMIX=1 (default OFF): fuses gr.up EXL3 GEMV (k=256, n=8192, slices=1) + out_had +
 // GrMix + F32->BF16 into ONE launch across all 80 GR mixes/round for T = 2..6 (eliminates 80
 // WDDM launches/rd + 20.5 MB part_up traffic + 10.2 MB dead ws.gr_up writes).
@@ -407,6 +415,21 @@ struct Exl3MoeWorkspace {
 // round trip) and a peeled strip loop; =2 keeps the deployed 8 / 4 slices and is bit-identical.
 void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& experts,
                         const Exl3MoeWorkspace& ws, hipStream_t stream);
+
+// QWR_C14_MOE_HORIZ=1 (default OFF): Horizontal Shared+Routed MoE co-execution on the same stream.
+// Runs shared_gate || shared_up (+ inline out_had_swiglu) in the empty wave-4 tail of up_oneshot,
+// and shared_down (slices=1) in the empty wave-7 tail of down_oneshot_s1. Eliminates all 3
+// exl3_shared_sup6_pre launches per layer (-120 launches/rd) with zero hipEvent WDDM stalls.
+void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& experts,
+                              const Exl3Weight& sh_gate, const Exl3Weight& sh_up, Bf16* sh_act,
+                              const Exl3SharedT1Workspace& sh_ws, const Exl3MoeWorkspace& ws,
+                              hipStream_t stream);
+
+void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& experts,
+                                        const Exl3Weight& sh_down, const Bf16* sh_act,
+                                        const Exl3SharedT1Workspace& sh_ws, float* y_shared,
+                                        const float* inj, float* X, const Exl3MoeWorkspace& ws,
+                                        hipStream_t stream);
 
 // Decode / verify: H128(act * suh_down) -> down -> H128(y) * svh -> weighted sum + shared expert
 // + 4-stream GR residual write into X (`inj` is FP32 [M][4]).

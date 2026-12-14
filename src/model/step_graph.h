@@ -170,6 +170,9 @@ private:
     float* draft_stats_host_     = nullptr;
     float* draft_stats_mapped_   = nullptr;
     bool stats_mapped_           = false;
+    bool spin_sync_              = false;
+    volatile std::uint32_t* done_seq_host_ = nullptr;
+    std::uint32_t* done_seq_mapped_        = nullptr;
     float draft_confidence_      = 0.0f;
     float draft_entropy_         = 0.0f;
     std::array<std::int32_t, kStepMaxTokens> last_mtp_{};

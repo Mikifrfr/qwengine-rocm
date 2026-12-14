@@ -103,6 +103,11 @@ void gr_split_exl3_rot(const float* part, std::int32_t slices, const __half* svh
 void gr_mix_exl3_up(const float* part, std::int32_t slices, const __half* svh, const float* Xn,
                     std::int32_t tokens, float* gr_up, hip_bfloat16* mix, hipStream_t stream);
 
+// QWR_C14_GR_PREFILL=1 (default OFF): fuses dflash_gr_mix + f32_to_bf16 in prefill (T > 8),
+// skipping the 16 MB ws.mix FP32 round-trip per GR call (80x = 1.28 GB saved per 512-tok chunk).
+void gr_mix_to_bf16(const float* gr_up, const float* Xn, std::int32_t tokens,
+                    hip_bfloat16* mix_out, hipStream_t stream);
+
 // Upper bound on the token width the decode/verify kernels are launched with.
 inline constexpr std::int32_t kGrMaxTokens = 16;
 

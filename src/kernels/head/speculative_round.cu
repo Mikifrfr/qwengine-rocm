@@ -1264,7 +1264,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree6_finalize
     std::int32_t* anchor, std::int32_t* licensed_tokens, std::int32_t* licensed_count,
     std::int32_t* accepted, std::int32_t* branch_mode, const SamplingConfig* config,
     std::int32_t num_tiles, std::int32_t cap, std::uint64_t rng_seed,
-    std::int32_t use_seed, SamplingWorkspace workspace, const DraftDistribution* qpair) {
+    std::int32_t use_seed, SamplingWorkspace workspace, const DraftDistribution* qpair,
+    bool triple_enabled) {
     constexpr int kCols      = 6;
     const int tid            = static_cast<int>(threadIdx.x);
     const int warp           = tid >> 5;
@@ -1359,7 +1360,10 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree6_finalize
     if (q0_valid) {
         const float pa = p_at(0, da);
         const float u0 = spec_uniform(seed, L, kSamplePurposeDecode);
-        if (u0 * qa < pa) {
+        const bool triple = triple_enabled && q0.n == 1 && q0.probs[1] == -1.f &&
+                            q0.probs[2] == -1.f && db == q0.ids[1] && dc == q0.ids[2];
+        const int root = triple ? spec_pick_bonus(sh_idx[0], sh_prob[0], sh_n[0], u0) : -1;
+        if (triple ? root == da : u0 * qa < pa) {
             // Branch A: d0_a accepted -> chain d1_a -> d2_a -> bonus from p3 (up to 4 tokens).
             const DraftDistribution& q1 = qpair[1];
             const int q1n               = q1.n < kDraftSupport ? q1.n : kDraftSupport;
@@ -1403,6 +1407,19 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree6_finalize
                     term = tree4_pick_residual(sh_idx[1], sh_prob[1], qx, n1, ur1,
                                                sh_idx[1][n1 - 1]);
                 }
+            }
+        } else if (triple) {
+            term = root;
+            if (root == db) {
+                a      = 1;
+                branch = 1;
+                term   = spec_pick_bonus(sh_idx[4], sh_prob[4], sh_n[4],
+                                         spec_uniform(seed, L + 1, kSamplePurposeDecode));
+            } else if (root == dc) {
+                a      = 1;
+                branch = 2;
+                term   = spec_pick_bonus(sh_idx[5], sh_prob[5], sh_n[5],
+                                         spec_uniform(seed, L + 1, kSamplePurposeDecode));
             }
         } else {
             // Sibling B test: p0' = norm(max(0, p0 - q0)) vs q0' = q0 \ {da}.
@@ -1552,9 +1569,13 @@ void speculative_accept_tree6(const float* logits, const std::int32_t* drafts,
                                           kSamplerBlock, 0, stream>>>(
         logits, drafts, config, token_domain, num_tiles, target_support, scratch);
     QWR_HIP_CHECK(hipGetLastError());
+    static const bool triple6 = [] {
+        const char* v = std::getenv("QWR_C14_TREE6_TRIPLE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
     speculative_tree6_finalize_kernel<<<1, kSamplerGroupBlock, 0, stream>>>(
         drafts, base_position, length, anchor, licensed_tokens, licensed_count, accepted,
-        branch_mode, config, num_tiles, cap, rng_seed, use_seed, scratch, qpair);
+        branch_mode, config, num_tiles, cap, rng_seed, use_seed, scratch, qpair, triple6);
     QWR_HIP_CHECK(hipGetLastError());
 }
 

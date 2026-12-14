@@ -19,6 +19,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/gdn/layout.h"
 #include "kernels/gdn/recurrent.cuh"
+#include "kernels/common/mma_w32.cuh"
 
 #include "core/device.h"
 
@@ -200,7 +201,7 @@ static __global__ void __launch_bounds__(256)
 // right-hand side is a template parameter rather than a runtime flag: a `c ? a : b` seed makes the
 // compiler branch per row, which turns x[] into an addressable local array (272 B of stack, 800
 // spill slots) and costs most of this kernel's time.
-template <bool kValueSide>
+template <bool kValueSide, int kKStride = kPad>
 __device__ __forceinline__ void wy_solve_column(const float* __restrict__ L,
                                                 const float* __restrict__ scale,
                                                 const float* __restrict__ kcol,
@@ -211,7 +212,7 @@ __device__ __forceinline__ void wy_solve_column(const float* __restrict__ L,
     for (int i = 0; i < kBT; ++i) {
         const float seed =
             kValueSide ? bf16_to_f32(vcol[static_cast<std::int64_t>(i) * kConvChannels])
-                       : kcol[i * kPad];
+                       : kcol[i * kKStride];
         const float* __restrict__ li = L + i * kBT;
         float rhs = scale[i] * seed;
 #pragma unroll
@@ -529,6 +530,323 @@ static_assert(scan_smem_bytes<kScanVTile>() <= 64 * 1024, "prefill stage-2 LDS b
 static_assert(2 * scan_smem_bytes<kScanVTile>() <= 64 * 1024,
               "prefill stage-2 must fit two CTAs per CU");
 
+// QWR_C14_GDN_PREFILL_WMMA=1 (default OFF): RDNA3 16x16x16 BF16 WMMA for GDN prefill recurrence.
+// Replaces scalar FP32 dot4 matmuls in chunk_prepare (K K^T, Q K^T) and chunk_scan (W S^T,
+// (q e^G) S^T, Aqk Vn, Vn^T (k e^{G_63-G_t})) with Wave32 BF16 WMMA while keeping the recurrent
+// state S in FP32 across chunks.
+static __global__ void __launch_bounds__(kPrefThreads)
+    chunk_prepare_wmma_kernel(const hip_bfloat16* __restrict__ v, const float* __restrict__ g,
+                              const float* __restrict__ beta, ChunkBuffers ws) {
+    // Overlay Kb[64][128] + Qb[64][128] (32 KiB) with FP32 Ks[64][128] (32 KiB) used after WMMA.
+    __shared__ __align__(16) union {
+        struct {
+            hip_bfloat16 Kb[kBT][kD];
+            hip_bfloat16 Qb[kBT][kD];
+        } bf;
+        float Ks[kBT][kD];
+    } u;
+    __shared__ __align__(16) float L[kBT * kBT];
+    __shared__ float G[kBT];
+    __shared__ float Bt[kBT];
+    __shared__ float BtEg[kBT];
+
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int warp        = tid >> 5;
+    const int lane        = tid & 31;
+    const int chunk       = static_cast<int>(blockIdx.x);
+    const int h           = static_cast<int>(blockIdx.y);
+    const int qh          = h % kQkHeads;
+    const std::int64_t t0 = static_cast<std::int64_t>(chunk) * kBT;
+
+    // Load K and Q as BF16 into LDS (coalesced float4 loads).
+    for (int i = tid; i < kBT * (kD / 4); i += kPrefThreads) {
+        const int r  = i / (kD / 4);
+        const int c4 = (i % (kD / 4)) * 4;
+        const std::int64_t src = ((t0 + r) * kQkHeads + qh) * kD + c4;
+        const float4 kf        = ld4(ws.kn + src);
+        const float4 qf        = ld4(ws.qn + src);
+        u.bf.Kb[r][c4 + 0]     = to_bf16(kf.x);
+        u.bf.Kb[r][c4 + 1]     = to_bf16(kf.y);
+        u.bf.Kb[r][c4 + 2]     = to_bf16(kf.z);
+        u.bf.Kb[r][c4 + 3]     = to_bf16(kf.w);
+        u.bf.Qb[r][c4 + 0]     = to_bf16(qf.x);
+        u.bf.Qb[r][c4 + 1]     = to_bf16(qf.y);
+        u.bf.Qb[r][c4 + 2]     = to_bf16(qf.z);
+        u.bf.Qb[r][c4 + 3]     = to_bf16(qf.w);
+    }
+    if (tid < kBT) {
+        Bt[tid] = beta[(t0 + tid) * kValueHeads + h];
+        G[tid]  = g[(t0 + tid) * kValueHeads + h];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float running = 0.0f;
+        for (int t = 0; t < kBT; ++t) {
+            running += G[t];
+            G[t] = running;
+        }
+    }
+    __syncthreads();
+    if (tid < kBT) {
+        const float eg = expf(G[tid]);
+        BtEg[tid]      = Bt[tid] * eg;
+        ws.eg[(t0 + tid) * kValueHeads + h]  = eg;
+        ws.ekd[(t0 + tid) * kValueHeads + h] = expf(G[kBT - 1] - G[tid]);
+        if (tid == 0) ws.dlast[chunk * kValueHeads + h] = expf(G[kBT - 1]);
+    }
+
+    // 8 warps cover the 4x4 grid of 16x16 tiles (2 tiles per warp). Skip strictly upper tiles.
+    float* const aqk =
+        ws.aqk + (static_cast<std::int64_t>(chunk) * kValueHeads + h) * kBT * kBT;
+    const int ti = warp >> 1;          // 0..3
+    const int tj0 = (warp & 1) * 2;    // 0 or 2
+    const int i0  = ti * 16;
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        const int tj = tj0 + sub;
+        const int j0 = tj * 16;
+        if (ti < tj) {
+            const int i = i0 + wmma::c_row(lane);
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int j      = j0 + wmma::c_col(l, lane);
+                L[i * kBT + j]   = 0.0f;
+                aqk[i * kBT + j] = 0.0f;
+            }
+            continue;
+        }
+        wmma::FragmentC acc_kk{};
+        wmma::FragmentC acc_qk{};
+#pragma unroll
+        for (int c = 0; c < kD; c += 16) {
+            wmma::FragmentAB<hip_bfloat16> fkj, fki, fqi;
+            wmma::load_ldmatrix(fkj, &u.bf.Kb[j0][c], kD);
+            wmma::load_ldmatrix(fki, &u.bf.Kb[i0][c], kD);
+            wmma::load_ldmatrix(fqi, &u.bf.Qb[i0][c], kD);
+            wmma::mma_f32(acc_kk, fkj, fki);
+            wmma::mma_f32(acc_qk, fkj, fqi);
+        }
+        const int i   = i0 + wmma::c_row(lane);
+        const float gi = G[i];
+        const float bi = Bt[i];
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const int j       = j0 + wmma::c_col(l, lane);
+            const float decay = i >= j ? expf(gi - G[j]) : 0.0f;
+            L[i * kBT + j]    = i > j ? bi * acc_kk.x[l] * decay : 0.0f;
+            aqk[i * kBT + j]  = i >= j ? acc_qk.x[l] * decay : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // Reload FP32 K into u.Ks (L2 hot) for exact FP32 WY forward substitution.
+    for (int i = tid; i < kBT * (kD / 4); i += kPrefThreads) {
+        const int r  = i / (kD / 4);
+        const int c4 = (i % (kD / 4)) * 4;
+        const std::int64_t src = ((t0 + r) * kQkHeads + qh) * kD + c4;
+        st4(&u.Ks[r][c4], ld4(ws.kn + src));
+    }
+    __syncthreads();
+
+    const int col            = tid & (kD - 1);
+    const hip_bfloat16* vcol = v + t0 * kConvChannels + static_cast<std::int64_t>(h) * kD + col;
+    float* const dst         = (tid < kD ? ws.U : ws.W) + (t0 * kValueHeads + h) * kD + col;
+    if (tid < kD) {
+        wy_solve_column<true, kD>(L, Bt, &u.Ks[0][col], vcol, dst);
+    } else {
+        wy_solve_column<false, kD>(L, BtEg, &u.Ks[0][col], vcol, dst);
+    }
+}
+
+// Stage 2 WMMA: 26.5 KiB LDS (fits 2 CTAs/CU on gfx1101), FP32 state S across chunks, BF16 WMMA
+// for W S^T, (q e^G) S^T, Aqk Vn, and Vn^T (k e^{G_63-G_t}).
+static __global__ void __launch_bounds__(kPrefThreads, 2)
+    chunk_scan_wmma_kernel(const float* __restrict__ state_in, float* __restrict__ state_out,
+                           hip_bfloat16* __restrict__ out, ChunkBuffers ws, int chunks) {
+    constexpr int kVT = 16;
+    __shared__ __align__(16) float S[kVT][kD];             // 8 KiB (FP32 state)
+    __shared__ __align__(16) hip_bfloat16 Sb[kVT][kD];     // 4 KiB (BF16 shadow of S)
+    __shared__ __align__(16) hip_bfloat16 VnT[kVT][kBT];   // 2 KiB (transposed BF16 v_new)
+    __shared__ __align__(16) union {
+        hip_bfloat16 m64[kBT][64];     // [64][64] for W, Q*eg, Aqk (8 KiB)
+        hip_bfloat16 kt[kD][32];       // [128][32] for transposed K*ekd (8 KiB)
+    } tile;
+    __shared__ float eg[kBT];
+    __shared__ float ekd[kBT];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h    = static_cast<int>(blockIdx.x);
+    const int qh   = h % kQkHeads;
+    const int v0   = static_cast<int>(blockIdx.y) * kVT;
+    const std::int64_t state_base = (static_cast<std::int64_t>(h) * kD + v0) * kD;
+
+    for (int i = tid; i < kVT * (kD / 4); i += kPrefThreads) {
+        const int r  = i / (kD / 4);
+        const int c4 = (i % (kD / 4)) * 4;
+        st4(&S[r][c4], ld4(state_in + state_base + r * kD + c4));
+    }
+    __syncthreads();
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const std::int64_t t0 = static_cast<std::int64_t>(chunk) * kBT;
+        // Cast FP32 S -> BF16 Sb + load chunk decays.
+        for (int i = tid; i < kVT * (kD / 4); i += kPrefThreads) {
+            const int r    = i / (kD / 4);
+            const int c4   = (i % (kD / 4)) * 4;
+            const float4 s = ld4(&S[r][c4]);
+            Sb[r][c4 + 0]  = to_bf16(s.x);
+            Sb[r][c4 + 1]  = to_bf16(s.y);
+            Sb[r][c4 + 2]  = to_bf16(s.z);
+            Sb[r][c4 + 3]  = to_bf16(s.w);
+        }
+        if (tid < kBT) {
+            eg[tid]  = ws.eg[(t0 + tid) * kValueHeads + h];
+            ekd[tid] = ws.ekd[(t0 + tid) * kValueHeads + h];
+        }
+        __syncthreads();
+
+        // (a) v_new = U - W S^T: warps 0..3 own token tiles [0..15]..[48..63].
+        wmma::FragmentC acc_ws{};
+        for (int k0 = 0; k0 < kD; k0 += 64) {
+            for (int i = tid; i < kBT * 16; i += kPrefThreads) {
+                const int r  = i >> 4;
+                const int c4 = (i & 15) * 4;
+                const std::int64_t row = (t0 + r) * kValueHeads + h;
+                const float4 wv        = ld4(ws.W + row * kD + k0 + c4);
+                tile.m64[r][c4 + 0]    = to_bf16(wv.x);
+                tile.m64[r][c4 + 1]    = to_bf16(wv.y);
+                tile.m64[r][c4 + 2]    = to_bf16(wv.z);
+                tile.m64[r][c4 + 3]    = to_bf16(wv.w);
+            }
+            __syncthreads();
+            if (warp < 4) {
+                const int wt0 = warp * 16;
+#pragma unroll
+                for (int kk = 0; kk < 64; kk += 16) {
+                    wmma::FragmentAB<hip_bfloat16> fs, fw;
+                    wmma::load_ldmatrix(fs, &Sb[0][k0 + kk], kD);
+                    wmma::load_ldmatrix(fw, &tile.m64[wt0][kk], 64);
+                    wmma::mma_f32(acc_ws, fs, fw);
+                }
+            }
+            __syncthreads();
+        }
+        if (warp < 4) {
+            const int t            = warp * 16 + wmma::c_row(lane);
+            const std::int64_t row = (t0 + t) * kValueHeads + h;
+            const float* urow      = ws.U + row * kD + v0;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int vr = wmma::c_col(l, lane);
+                VnT[vr][t]   = to_bf16(urow[vr] - acc_ws.x[l]);
+            }
+        }
+        __syncthreads();
+
+        // (b1) o = (q e^G) S^T: warps 0..3 own token tiles [0..15]..[48..63].
+        wmma::FragmentC acc_o{};
+        for (int k0 = 0; k0 < kD; k0 += 64) {
+            for (int i = tid; i < kBT * 16; i += kPrefThreads) {
+                const int r  = i >> 4;
+                const int c4 = (i & 15) * 4;
+                const float egt = eg[r];
+                const float4 qv = scale4(ld4(ws.qn + ((t0 + r) * kQkHeads + qh) * kD + k0 + c4), egt);
+                tile.m64[r][c4 + 0] = to_bf16(qv.x);
+                tile.m64[r][c4 + 1] = to_bf16(qv.y);
+                tile.m64[r][c4 + 2] = to_bf16(qv.z);
+                tile.m64[r][c4 + 3] = to_bf16(qv.w);
+            }
+            __syncthreads();
+            if (warp < 4) {
+                const int wt0 = warp * 16;
+#pragma unroll
+                for (int kk = 0; kk < 64; kk += 16) {
+                    wmma::FragmentAB<hip_bfloat16> fs, fq;
+                    wmma::load_ldmatrix(fs, &Sb[0][k0 + kk], kD);
+                    wmma::load_ldmatrix(fq, &tile.m64[wt0][kk], 64);
+                    wmma::mma_f32(acc_o, fs, fq);
+                }
+            }
+            __syncthreads();
+        }
+
+        // (b2) o += Aqk * Vn: load Aqk[64][64] BF16 into tile.m64.
+        const float* const aqk =
+            ws.aqk + (static_cast<std::int64_t>(chunk) * kValueHeads + h) * kBT * kBT;
+        for (int i = tid; i < kBT * 16; i += kPrefThreads) {
+            const int r         = i >> 4;
+            const int c4        = (i & 15) * 4;
+            const float4 av     = ld4(aqk + r * kBT + c4);
+            tile.m64[r][c4 + 0] = to_bf16(av.x);
+            tile.m64[r][c4 + 1] = to_bf16(av.y);
+            tile.m64[r][c4 + 2] = to_bf16(av.z);
+            tile.m64[r][c4 + 3] = to_bf16(av.w);
+        }
+        __syncthreads();
+        if (warp < 4) {
+            const int wt0 = warp * 16;
+#pragma unroll
+            for (int ss = 0; ss < kBT; ss += 16) {
+                wmma::FragmentAB<hip_bfloat16> fv, fa;
+                wmma::load_ldmatrix(fv, &VnT[0][ss], kBT);
+                wmma::load_ldmatrix(fa, &tile.m64[wt0][ss], 64);
+                wmma::mma_f32(acc_o, fv, fa);
+            }
+            const int t = wt0 + wmma::c_row(lane);
+            hip_bfloat16* dst =
+                out + (t0 + t) * kValueDim + static_cast<std::int64_t>(h) * kD + v0;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int vr = wmma::c_col(l, lane);
+                dst[vr]      = to_bf16(acc_o.x[l] * kOutputScale);
+            }
+        }
+        __syncthreads();
+
+        // (c) S = S * dl + Vn^T * (K * ekd): all 8 warps own 16 key columns each (kc = warp * 16).
+        const float dl = ws.dlast[chunk * kValueHeads + h];
+        wmma::FragmentC acc_s{};
+        const int kc = warp * 16;
+        for (int tt0 = 0; tt0 < kBT; tt0 += 32) {
+            for (int i = tid; i < 32 * (kD / 4); i += kPrefThreads) {
+                const int tr     = i / (kD / 4);
+                const int c4     = (i % (kD / 4)) * 4;
+                const float ekdt = ekd[tt0 + tr];
+                const float4 kv  = scale4(
+                    ld4(ws.kn + ((t0 + tt0 + tr) * kQkHeads + qh) * kD + c4), ekdt);
+                tile.kt[c4 + 0][tr] = to_bf16(kv.x);
+                tile.kt[c4 + 1][tr] = to_bf16(kv.y);
+                tile.kt[c4 + 2][tr] = to_bf16(kv.z);
+                tile.kt[c4 + 3][tr] = to_bf16(kv.w);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int ss = 0; ss < 32; ss += 16) {
+                wmma::FragmentAB<hip_bfloat16> fk, fv;
+                wmma::load_ldmatrix(fk, &tile.kt[kc][ss], 32);
+                wmma::load_ldmatrix(fv, &VnT[0][tt0 + ss], kBT);
+                wmma::mma_f32(acc_s, fk, fv);
+            }
+            __syncthreads();
+        }
+        const int vr = wmma::c_row(lane);
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const int kcol = kc + wmma::c_col(l, lane);
+            S[vr][kcol]    = fmaf(S[vr][kcol], dl, acc_s.x[l]);
+        }
+        __syncthreads();
+    }
+
+    for (int i = tid; i < kVT * (kD / 4); i += kPrefThreads) {
+        const int r  = i / (kD / 4);
+        const int c4 = (i % (kD / 4)) * 4;
+        st4(state_out + state_base + r * kD + c4, ld4(&S[r][c4]));
+    }
+}
+
 // Dynamic LDS above 48 KiB needs an explicit opt-in; prefill is eager, so this is never inside a
 // graph capture.
 void configure_smem(const void* kernel, int bytes) {
@@ -589,14 +907,28 @@ void gdn_prefill(const hip_bfloat16* conv_out, const float* g, const float* beta
         QWR_HIP_CHECK(hipGetLastError());
         if (split) (void)hipEventRecord(se[1], stream);
 
-        constexpr int prepare_smem = kPrepareSmemFloats * static_cast<int>(sizeof(float));
-        configure_smem((const void*)chunk_prepare_kernel, prepare_smem);
-        chunk_prepare_kernel<<<dim3(chunks, kValueHeads), kPrefThreads, prepare_smem, stream>>>(
-            conv_out + 2 * kKeyDim, g, beta, ws);
-        QWR_HIP_CHECK(hipGetLastError());
-        if (split) (void)hipEventRecord(se[2], stream);
+        static const bool c14_gdn_wmma = [] {
+            const char* v = std::getenv("QWR_C14_GDN_PREFILL_WMMA");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (c14_gdn_wmma) {
+            chunk_prepare_wmma_kernel<<<dim3(chunks, kValueHeads), kPrefThreads, 0, stream>>>(
+                conv_out + 2 * kKeyDim, g, beta, ws);
+            QWR_HIP_CHECK(hipGetLastError());
+            if (split) (void)hipEventRecord(se[2], stream);
+            chunk_scan_wmma_kernel<<<dim3(kValueHeads, kHeadDim / 16), kPrefThreads, 0, stream>>>(
+                state_in, state_out, core, ws, chunks);
+            QWR_HIP_CHECK(hipGetLastError());
+        } else {
+            constexpr int prepare_smem = kPrepareSmemFloats * static_cast<int>(sizeof(float));
+            configure_smem((const void*)chunk_prepare_kernel, prepare_smem);
+            chunk_prepare_kernel<<<dim3(chunks, kValueHeads), kPrefThreads, prepare_smem, stream>>>(
+                conv_out + 2 * kKeyDim, g, beta, ws);
+            QWR_HIP_CHECK(hipGetLastError());
+            if (split) (void)hipEventRecord(se[2], stream);
 
-        launch_scan<kScanVTile>(state_in, state_out, core, ws, chunks, stream);
+            launch_scan<kScanVTile>(state_in, state_out, core, ws, chunks, stream);
+        }
         if (split) {
             (void)hipEventRecord(se[3], stream);
             (void)hipStreamSynchronize(stream);

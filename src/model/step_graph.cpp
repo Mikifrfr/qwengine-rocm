@@ -7,7 +7,13 @@
 #include "kernels/ple/ple.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -165,8 +171,13 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
         const char* v = std::getenv("QWR_W12_SUP1_STEPMAPPED");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
-    host_         = MappedHostBuffer(align_up(sizeof(StepInDev)) + sizeof(StepOutDev) +
-                                     (stats_mapped_ ? std::size_t(16) : std::size_t(0)));
+    spin_sync_ = [] {
+        const char* v = std::getenv("QWR_C14_SPIN_SYNC");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const std::size_t host_base = align_up(sizeof(StepInDev)) + sizeof(StepOutDev);
+    const std::size_t extra_stats = (stats_mapped_ || spin_sync_) ? std::size_t(32) : std::size_t(0);
+    host_         = MappedHostBuffer(host_base + extra_stats);
     in_host_      = static_cast<StepInDev*>(host_.data());
     out_host_     = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.data()) +
                                               align_up(sizeof(StepInDev)));
@@ -174,11 +185,18 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     out_mapped_   = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.device_ptr()) +
                                                 align_up(sizeof(StepInDev)));
     if (stats_mapped_) {
-        const std::size_t stats_off = align_up(sizeof(StepInDev)) + sizeof(StepOutDev);
         draft_stats_host_ =
-            reinterpret_cast<float*>(static_cast<unsigned char*>(host_.data()) + stats_off);
+            reinterpret_cast<float*>(static_cast<unsigned char*>(host_.data()) + host_base);
         draft_stats_mapped_ =
-            reinterpret_cast<float*>(static_cast<unsigned char*>(host_.device_ptr()) + stats_off);
+            reinterpret_cast<float*>(static_cast<unsigned char*>(host_.device_ptr()) + host_base);
+    }
+    if (spin_sync_) {
+        const std::size_t done_off = host_base + 16;
+        done_seq_host_ = reinterpret_cast<volatile std::uint32_t*>(
+            static_cast<unsigned char*>(host_.data()) + done_off);
+        done_seq_mapped_ = reinterpret_cast<std::uint32_t*>(
+            static_cast<unsigned char*>(host_.device_ptr()) + done_off);
+        *done_seq_host_ = 0u;
     }
     // DFlash keeps the QWR_SPEC_SAMPLED gate; MTP is already opt-in via QWR_MTP and must verify
     // its drafts exactly at temperature > 0 so the emitted marginal stays the target p.
@@ -502,10 +520,16 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
         const char* v = std::getenv("QWR_ASTRA_PAIR");
         return v && std::atoi(v) == 1;
     }();
+    static const bool triple6 = [] {
+        const char* v = std::getenv("QWR_C14_TREE6_TRIPLE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const bool use_det_root =
+        slot == 0 && sampled_dflash_ &&
+        ((pair && tree4_ && mtp_k_ == 3) || (triple6 && tree6_ && mtp_k_ == 5));
     step_greedy_draft_advance(ws.logits, dv, nullptr, src_hidden, dst_hidden, out_dev_,
                               scratch_, dist, slot, s, dcfg, position,
-                              /*force_sampled=*/true,
-                              pair && slot == 0 && tree4_ && sampled_dflash_ && mtp_k_ == 3);
+                              /*force_sampled=*/true, use_det_root);
 }
 
 void StepRunner::enqueue_sampled_accept(std::int32_t T, hipStream_t s) {
@@ -723,6 +747,9 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     if (draft && sampled_dflash_ && draft_stats_mapped_ != nullptr) {
         step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
     }
+    if (spin_sync_ && done_seq_mapped_ != nullptr) {
+        step_signal_done(done_seq_mapped_, in_dev_, s);
+    }
 }
 
 StepResult StepRunner::finish(double seconds, bool draft) {
@@ -909,14 +936,57 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
         }();
         if (!ple_mapped_step) rt_.sync_ple_rows(T, s);
     }
+    const auto t_ple = std::chrono::steady_clock::now();
     if (dflash_) {
         rt_.note_dflash_tokens(std::span<const std::int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
     }
     if (graph) graph_slot->launch(s);
     else enqueue_step(T, s, draft);
-    QWR_HIP_CHECK(hipStreamSynchronize(s));
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const auto t_launch = std::chrono::steady_clock::now();
+    if (spin_sync_ && done_seq_host_ != nullptr) {
+        // Flush the WDDM command queue immediately, then spin-poll mapped host completion flag.
+        (void)hipStreamQuery(s);
+        std::uint64_t spins = 0;
+        while (true) {
+            const std::uint32_t cur = *done_seq_host_;
+            if (cur == seq) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                break;
+            }
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(__i386__)
+            _mm_pause();
+#endif
+            if ((++spins & 0xFFFFu) == 0u) {
+                if (hipStreamQuery(s) == hipSuccess) break;
+                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_launch)
+                        .count() > 5.0) {
+                    QWR_HIP_CHECK(hipStreamSynchronize(s));
+                    break;
+                }
+            }
+        }
+    } else {
+        QWR_HIP_CHECK(hipStreamSynchronize(s));
+    }
+    const auto t_end = std::chrono::steady_clock::now();
+    const double secs = std::chrono::duration<double>(t_end - t0).count();
+    static const bool host_prof = [] {
+        const char* v = std::getenv("QWR_C14_HOST_PROF");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (host_prof) {
+        static double sum_ple = 0, sum_launch = 0, sum_wait = 0;
+        static int cnt = 0;
+        sum_ple    += std::chrono::duration<double, std::micro>(t_ple - t0).count();
+        sum_launch += std::chrono::duration<double, std::micro>(t_launch - t_ple).count();
+        sum_wait   += std::chrono::duration<double, std::micro>(t_end - t_launch).count();
+        if (++cnt % 128 == 0) {
+            std::fprintf(stderr, "[c14.host n=%d] ple=%.1f us launch=%.1f us wait=%.1f us\n",
+                         cnt, sum_ple / 128.0, sum_launch / 128.0, sum_wait / 128.0);
+            sum_ple = sum_launch = sum_wait = 0;
+        }
+    }
     StepResult r      = finish(secs, draft);
     audit_dump(T, draft);
     if (ticks_.p && T >= 2 && mtp_ && sampled_dflash_ && draft) {
