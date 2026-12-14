@@ -637,6 +637,37 @@ static __global__ void __launch_bounds__(128)
     }
 }
 
+// Keep each lane's original stride-32 FMA chain, but distribute four
+// different tokens across the waves and share each activation across the
+// four projections in registers. No shared-memory staging or CTA barrier.
+static __global__ void __launch_bounds__(128)
+    gr_inject_ordered_kernel(const hip_bfloat16* __restrict__ inject,
+                             const hip_bfloat16* __restrict__ xn, int tokens,
+                             float* __restrict__ y) {
+    static_assert(kInjectRows == 4 && kStreams == 4);
+    const int lane = int(threadIdx.x) & 31;
+    const int t = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    if (t >= tokens) return;
+    const auto* x = xn + std::size_t(t) * kWidth;
+    float acc[4] = {};
+#pragma unroll 8
+    for (int i = lane; i < kWidth; i += 32) {
+        const float a = bf16_to_float_d(x[i]);
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            acc[r] = fmaf(a, bf16_to_float_d(inject[r * kWidth + i]), acc[r]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) acc[r] += __shfl_xor(acc[r], o);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) y[t * kStreams + r] = acc[r];
+    }
+}
+
 // QWR_C14_GR_PREFILL=1 (default OFF): 8-token-per-CTA uint4 vectorized gr_inject_bf16 for prefill.
 static __global__ void __launch_bounds__(128)
     gr_inject_bf16_prefill_kernel(const hip_bfloat16* __restrict__ inject,
@@ -1078,6 +1109,15 @@ void gr_inject_bf16(const hip_bfloat16* inject, const hip_bfloat16* xn, std::int
         const char* v = std::getenv("QWR_C14_GR_PREFILL");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
+    static const bool ordered = [] {
+        const char* v = std::getenv("QWR_ASTRA_GR_ORDER");
+        return v && std::atoi(v) == 1;
+    }();
+    if (ordered && tokens >= 16) {
+        gr_inject_ordered_kernel<<<(tokens + 3) / 4, 128, 0, stream>>>(inject, xn, tokens, y);
+        QWR_HIP_CHECK(hipGetLastError());
+        return;
+    }
     if (c14_gr_prefill && tokens >= 16 && aligned(inject, 16) && aligned(xn, 16)) {
         const unsigned grid = static_cast<unsigned>((tokens + 7) / 8);
         gr_inject_bf16_prefill_kernel<<<grid, 128, 0, stream>>>(inject, xn, tokens, y);
