@@ -843,7 +843,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree4_finalize
     std::int32_t* accepted, std::int32_t* branch_mode, const SamplingConfig* config,
     std::int32_t cols, std::int32_t num_tiles, std::int32_t cap, std::uint64_t rng_seed,
     std::int32_t use_seed, SamplingWorkspace workspace, const DraftDistribution* qpair,
-    bool pair_enabled) {
+    bool pair_enabled, bool wildcard) {
     const int tid            = static_cast<int>(threadIdx.x);
     const int warp           = tid >> 5;
     const int lane           = tid & 31;
@@ -974,8 +974,10 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree4_finalize
                                        spec_uniform(seed, L + 1, kSamplePurposeDecode));
             }
         } else {
-            // Branch B: conditional first-token target p0' = norm(max(0, p0 - q0)) against the
-            // sibling proposal q0'(x) = q0(x)/(1 - q0(d0_a)) over x != d0_a.
+            // Branch B: conditional first-token target p0' = norm(max(0, p0 - q0)). The default
+            // sibling proposal is q0'(x) = q0(x)/(1 - q0(d0_a)) over x != d0_a; QWR_W18_WILDCARD
+            // consumes the exported q_s = qpair[2] (the exact flattened-tail distribution d0_b was
+            // drawn from) and applies the same exact residual correction against p0'.
             const int n0    = sh_n[0];
             const float qb  = q_at(q0, q0n, db);
             const float inv = 1.0f - qa;
@@ -990,19 +992,32 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree4_finalize
             if (z > 0.0f) {
                 for (int j = 0; j < n0; ++j) p0p[j] /= z;
             }
-            for (int j = 0; j < n0; ++j) {
-                q0p[j] = (inv > 0.0f && sh_idx[0][j] != da) ? q_at(q0, q0n, sh_idx[0][j]) / inv
-                                                            : 0.0f;
-            }
             float pb = 0.0f;
             if (z > 0.0f) {
                 for (int j = 0; j < n0; ++j) {
                     if (sh_idx[0][j] == db) pb = p0p[j];
                 }
             }
-            const float qb_excl = (inv > 0.0f && db != da) ? qb / inv : 0.0f;
-            const float u2      = spec_uniform(seed, L, kSamplePurposeSpeculativeAccept);
-            if (z > 0.0f && qb_excl > 0.0f && u2 * qb_excl < pb) {
+            float qb_prop = 0.0f;
+            if (wildcard) {
+                const DraftDistribution& qs = qpair[2];
+                const int qsn               = qs.n < kDraftSupport ? qs.n : kDraftSupport;
+                if (q_ok(qs, qsn)) {
+                    for (int j = 0; j < n0; ++j) q0p[j] = q_at(qs, qsn, sh_idx[0][j]);
+                    qb_prop = q_at(qs, qsn, db);
+                } else {
+                    for (int j = 0; j < n0; ++j) q0p[j] = 0.0f;
+                }
+            } else {
+                for (int j = 0; j < n0; ++j) {
+                    q0p[j] = (inv > 0.0f && sh_idx[0][j] != da)
+                                 ? q_at(q0, q0n, sh_idx[0][j]) / inv
+                                 : 0.0f;
+                }
+                qb_prop = (inv > 0.0f && db != da) ? qb / inv : 0.0f;
+            }
+            const float u2 = spec_uniform(seed, L, kSamplePurposeSpeculativeAccept);
+            if (z > 0.0f && qb_prop > 0.0f && u2 * qb_prop < pb) {
                 a      = 1;
                 branch = 1;
                 term   = spec_pick_bonus(sh_idx[3], sh_prob[3], sh_n[3],
@@ -1109,15 +1124,16 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree4_partial_f4_ke
     }
 }
 
-void speculative_accept_tree4(const float* logits, const std::int32_t* drafts,
-                              const std::int32_t* base_position, std::int32_t token_domain,
-                              const SamplingConfig* config, std::int32_t* length,
-                              std::int32_t* anchor, std::int32_t* licensed_tokens,
-                              std::int32_t* licensed_count, std::int32_t* accepted,
-                              std::int32_t* branch_mode, void* workspace,
-                              std::size_t workspace_bytes, hipStream_t stream,
-                              const DraftDistribution* qpair,
-                              const SpeculativeSamplingOptions* options) {
+namespace {
+void speculative_accept_tree4_impl(const float* logits, const std::int32_t* drafts,
+                                   const std::int32_t* base_position, std::int32_t token_domain,
+                                   const SamplingConfig* config, std::int32_t* length,
+                                   std::int32_t* anchor, std::int32_t* licensed_tokens,
+                                   std::int32_t* licensed_count, std::int32_t* accepted,
+                                   std::int32_t* branch_mode, void* workspace,
+                                   std::size_t workspace_bytes, hipStream_t stream,
+                                   const DraftDistribution* qpair,
+                                   const SpeculativeSamplingOptions* options, bool wildcard) {
     if (drafts == nullptr || qpair == nullptr || workspace == nullptr) {
         throw std::invalid_argument("speculative_accept_tree4: null argument");
     }
@@ -1186,8 +1202,38 @@ void speculative_accept_tree4(const float* logits, const std::int32_t* drafts,
     }
     speculative_tree4_finalize_kernel<<<1, kSamplerGroupBlock, 0, stream>>>(
         drafts, base_position, length, anchor, licensed_tokens, licensed_count, accepted,
-        branch_mode, config, kCols, num_tiles, cap, rng_seed, use_seed, scratch, qpair, pair_enabled);
+        branch_mode, config, kCols, num_tiles, cap, rng_seed, use_seed, scratch, qpair, pair_enabled,
+        wildcard);
     QWR_HIP_CHECK(hipGetLastError());
+}
+}  // namespace
+
+void speculative_accept_tree4(const float* logits, const std::int32_t* drafts,
+                              const std::int32_t* base_position, std::int32_t token_domain,
+                              const SamplingConfig* config, std::int32_t* length,
+                              std::int32_t* anchor, std::int32_t* licensed_tokens,
+                              std::int32_t* licensed_count, std::int32_t* accepted,
+                              std::int32_t* branch_mode, void* workspace,
+                              std::size_t workspace_bytes, hipStream_t stream,
+                              const DraftDistribution* qpair,
+                              const SpeculativeSamplingOptions* options) {
+    speculative_accept_tree4_impl(logits, drafts, base_position, token_domain, config, length,
+                                  anchor, licensed_tokens, licensed_count, accepted, branch_mode,
+                                  workspace, workspace_bytes, stream, qpair, options, false);
+}
+
+void speculative_accept_tree4_w18(const float* logits, const std::int32_t* drafts,
+                                  const std::int32_t* base_position, std::int32_t token_domain,
+                                  const SamplingConfig* config, std::int32_t* length,
+                                  std::int32_t* anchor, std::int32_t* licensed_tokens,
+                                  std::int32_t* licensed_count, std::int32_t* accepted,
+                                  std::int32_t* branch_mode, void* workspace,
+                                  std::size_t workspace_bytes, hipStream_t stream,
+                                  const DraftDistribution* qpair,
+                                  const SpeculativeSamplingOptions* options) {
+    speculative_accept_tree4_impl(logits, drafts, base_position, token_domain, config, length,
+                                  anchor, licensed_tokens, licensed_count, accepted, branch_mode,
+                                  workspace, workspace_bytes, stream, qpair, options, true);
 }
 
 // ---------------------------------------------------------------------------------------------

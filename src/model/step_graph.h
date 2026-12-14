@@ -117,6 +117,9 @@ private:
     // QWR_MTP_TREE6=1 (default OFF): exact T=6 depth-3 + 3-root-sibling native MTP tree.
     // Slots [0=anchor, 1=d0_a, 2=d1_a, 3=d2_a, 4=d0_b, 5=d0_c]. mtp_k_ becomes 5.
     bool tree6_ = false;
+    // QWR_W18_WILDCARD=1 (default OFF): exact leftover-tail sibling proposal for tree4. The sibling
+    // is drawn from the flattened tail of q0 excluding d0_a and its q_s snapshot replaces qpair[2].
+    bool wildcard_ = false;
     std::int32_t dflash_slots_ = kernels::kDflashDraftSlots;
     // QWR_W12_MOON_SHORTHEAD=1 keeps the target verify on the full dims::kVocab head but runs the
     // draft-only lm_head over the first `draft_vocab_` rows (QWR_DRAFT_VOCAB, default 32768, rounded

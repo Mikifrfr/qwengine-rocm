@@ -538,6 +538,16 @@ void step_tree4_sibling_sample(const kernels::DraftDistribution* q0, const std::
                                const kernels::SamplingConfig* config, std::int32_t* out_id,
                                hipStream_t s);
 
+// QWR_W18_WILDCARD=1 (default OFF): leftover-tail sibling proposal. The sibling is drawn from a
+// normalized, tail-flattened view of q0 conditioned on excluding d0_a (q_s ~ q0(x)^0.5, x != d0_a)
+// instead of the sharp q0 \ {d0_a}. The exact same q_s is exported to `out_dist` for the verifier,
+// so rejection against the conditional target residual is corrected exactly and costs no extra pass.
+void step_w18_leftover_sibling_sample(const kernels::DraftDistribution* q0,
+                                      const std::int32_t* exclude_id,
+                                      const std::int32_t* position,
+                                      const kernels::SamplingConfig* config, std::int32_t* out_id,
+                                      kernels::DraftDistribution* out_dist, hipStream_t s);
+
 // Two additional root-level siblings from q0 without extra MTP passes:
 // d0_b ~ q0 \ {d0_a}, d0_c ~ q0 \ {d0_a, d0_b}.
 void step_tree6_siblings_sample(const kernels::DraftDistribution* q0,
@@ -662,4 +672,18 @@ void step_log_softmax_gather(const float* logits, std::int32_t rows, std::int32_
 void step_signal_done(std::uint32_t* done_mapped, const StepInDev* in_dev, hipStream_t s);
 
 }  // namespace qwr::model
+
+namespace qwr::kernels {
+// QWR_W18_WILDCARD=1: exact tree4 verifier variant consuming qpair[2] as the sibling proposal q_s
+// exported by step_w18_leftover_sibling_sample. Same tree/KV state and RNG contract as tree4.
+void speculative_accept_tree4_w18(const float* logits, const std::int32_t* drafts,
+                                  const std::int32_t* base_position, std::int32_t token_domain,
+                                  const SamplingConfig* config, std::int32_t* length,
+                                  std::int32_t* anchor, std::int32_t* licensed_tokens,
+                                  std::int32_t* licensed_count, std::int32_t* accepted,
+                                  std::int32_t* branch_mode, void* workspace,
+                                  std::size_t workspace_bytes, hipStream_t stream,
+                                  const DraftDistribution* qpair,
+                                  const SpeculativeSamplingOptions* options);
+}  // namespace qwr::kernels
 

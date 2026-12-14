@@ -270,6 +270,63 @@ __global__ void tree4_sibling_sample_kernel(const kernels::DraftDistribution* q0
     *out_id = pick;
 }
 
+// QWR_W18_WILDCARD=1: leftover-tail sibling proposal. Build q_s(x) proportional to sqrt(q0(x))
+// over the leftover support x != d0_a, export q_s for the verifier, and draw d0_b from that exact
+// q_s. Flattening moves mass from q0's sharp head toward the tail where max(0, p0 - q0) lives on a
+// root rejection; q_s is normalized and descending, so the verifier's residual correction is exact.
+__global__ void w18_leftover_sibling_kernel(const kernels::DraftDistribution* q0,
+                                            const std::int32_t* exclude_id,
+                                            const std::int32_t* position,
+                                            const kernels::SamplingConfig* config,
+                                            std::int32_t* out_id,
+                                            kernels::DraftDistribution* out_dist) {
+    if (threadIdx.x != 0) return;
+    const kernels::DraftDistribution& d = *q0;
+    const int n  = d.n < kernels::kDraftSupport ? d.n : kernels::kDraftSupport;
+    const int ex = *exclude_id;
+    int32_t ids[kernels::kDraftSupport];
+    float weights[kernels::kDraftSupport];
+    int m       = 0;
+    float total = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        if (d.ids[j] == ex || !(d.probs[j] > 0.0f)) continue;
+        ids[m]     = d.ids[j];
+        weights[m] = sqrtf(d.probs[j]);
+        total += weights[m];
+        ++m;
+    }
+    if (m <= 0) {
+        const int32_t fb = n > 0 ? d.ids[0] : ex;
+        if (out_dist != nullptr) {
+            out_dist->n        = 1;
+            out_dist->ids[0]   = fb;
+            out_dist->probs[0] = 1.0f;
+        }
+        *out_id = fb;
+        return;
+    }
+    const float inv = 1.0f / total;
+    for (int j = 0; j < m; ++j) weights[j] *= inv;
+    if (out_dist != nullptr) {
+        out_dist->n = m;
+        for (int j = 0; j < m; ++j) {
+            out_dist->ids[j]   = ids[j];
+            out_dist->probs[j] = weights[j];
+        }
+    }
+    const float u    = kernels::spec_uniform(config->seed, *position,
+                                             kernels::kSamplePurposeSpeculativeBonus);
+    const float goal = u;
+    float acc        = 0.0f;
+    int32_t pick     = ids[m - 1];
+    for (int j = 0; j < m; ++j) {
+        acc += weights[j];
+        pick = ids[j];
+        if (goal < acc) break;
+    }
+    *out_id = pick;
+}
+
 __global__ void tree6_siblings_sample_kernel(const kernels::DraftDistribution* q0,
                                              const std::int32_t* exclude_a,
                                              const std::int32_t* position,
@@ -1465,6 +1522,16 @@ void step_tree4_sibling_sample(const kernels::DraftDistribution* q0,
         return v && std::atoi(v) == 1;
     }();
     tree4_sibling_sample_kernel<<<1, 32, 0, s>>>(q0, exclude_id, position, config, out_id, pair);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void step_w18_leftover_sibling_sample(const kernels::DraftDistribution* q0,
+                                      const std::int32_t* exclude_id,
+                                      const std::int32_t* position,
+                                      const kernels::SamplingConfig* config, std::int32_t* out_id,
+                                      kernels::DraftDistribution* out_dist, hipStream_t s) {
+    w18_leftover_sibling_kernel<<<1, 32, 0, s>>>(q0, exclude_id, position, config, out_id,
+                                                 out_dist);
     QWR_HIP_CHECK(hipGetLastError());
 }
 

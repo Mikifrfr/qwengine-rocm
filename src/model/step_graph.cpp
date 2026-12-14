@@ -67,6 +67,8 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     if (mtp_ && !rt_.has_mtp()) {
         throw std::invalid_argument("StepRunner: MTP requires runtime MTP weights");
     }
+    // QWR_W18_WILDCARD=1 (default OFF): opt-in exact leftover-tail sibling proposal for tree4.
+    wildcard_ = env_flag("QWR_W18_WILDCARD");
     if (mtp_ && !env_flag("QWR_MTP")) {
         throw std::invalid_argument("StepRunner: MTP drafting requires QWR_MTP=1");
     }
@@ -422,13 +424,22 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[4], &dists_->next[0],
                                      sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
     } else if (tree4_prod && offered >= 3) {
-        step_tree4_sibling_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
-                                  &scratch_->bridge_pos, config_dev_, &out_dev_->mtp_drafts[2], s);
-        // Slot 2's draft was drawn from the slot-0 distribution (its sibling exclusion is folded in
-        // by the verifier), so the exported q snapshot carries q0 there too. Keeps the bridge
-        // self-consistent for the telemetry and for any narrower chain fallback.
-        QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[2], &dists_->next[0],
-                                     sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
+        if (wildcard_) {
+            // QWR_W18_WILDCARD: draw the sibling from the flattened leftover tail q_s and export
+            // that exact proposal in dists_->next[2] so the bridge carries q_s to the verifier.
+            step_w18_leftover_sibling_sample(
+                &dists_->next[0], &out_dev_->mtp_drafts[0], &scratch_->bridge_pos, config_dev_,
+                &out_dev_->mtp_drafts[2], &dists_->next[2], s);
+        } else {
+            step_tree4_sibling_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
+                                      &scratch_->bridge_pos, config_dev_,
+                                      &out_dev_->mtp_drafts[2], s);
+            // Slot 2's draft was drawn from the slot-0 distribution (its sibling exclusion is
+            // folded in by the verifier), so the exported q snapshot carries q0 there too. Keeps
+            // the bridge self-consistent for the telemetry and for any narrower chain fallback.
+            QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[2], &dists_->next[0],
+                                         sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
+        }
     }
     if (sampled_dflash_) {
         // The verifier consumes this q snapshot on the next call: draft_kind couples the drafts
@@ -704,12 +715,22 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
                 // QWR_MTP_TREE4: drafts = [d0_a, d1_a, d0_b]; qpair[0] = q0 (d0_a and the sibling
                 // d0_b were drawn from it), qpair[1] = the slot-1 continuation distribution.
                 const k::SpeculativeSamplingOptions tree_opts{1, k::kSpecTargetSupport};
-                k::speculative_accept_tree4(ws.logits, in_dev_->drafts, &in_dev_->positions[0],
-                                            dims::kVocab, config_dev_, &out_dev_->length,
-                                            &out_dev_->anchor, out_dev_->licensed,
-                                            &out_dev_->licensed_count, &out_dev_->accepted,
-                                            &scratch_->branch_mode, ws.accept_ws,
-                                            ws.accept_ws_bytes, s, dists_->bridge, &tree_opts);
+                if (wildcard_) {
+                    // QWR_W18_WILDCARD: qpair[2] carries the flattened leftover-tail sibling
+                    // proposal q_s drawn by step_w18_leftover_sibling_sample.
+                    k::speculative_accept_tree4_w18(
+                        ws.logits, in_dev_->drafts, &in_dev_->positions[0], dims::kVocab,
+                        config_dev_, &out_dev_->length, &out_dev_->anchor, out_dev_->licensed,
+                        &out_dev_->licensed_count, &out_dev_->accepted, &scratch_->branch_mode,
+                        ws.accept_ws, ws.accept_ws_bytes, s, dists_->bridge, &tree_opts);
+                } else {
+                    k::speculative_accept_tree4(ws.logits, in_dev_->drafts, &in_dev_->positions[0],
+                                                dims::kVocab, config_dev_, &out_dev_->length,
+                                                &out_dev_->anchor, out_dev_->licensed,
+                                                &out_dev_->licensed_count, &out_dev_->accepted,
+                                                &scratch_->branch_mode, ws.accept_ws,
+                                                ws.accept_ws_bytes, s, dists_->bridge, &tree_opts);
+                }
                 step_set_gdn_commit(out_dev_, st.gdn_control(), s);
             } else {
                 enqueue_sampled_accept(T, s);
