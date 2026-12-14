@@ -122,6 +122,11 @@ private:
     // draft-only lm_head over the first `draft_vocab_` rows (QWR_DRAFT_VOCAB, default 32768, rounded
     // down to 128). 0 means the master full-vocabulary draft path.
     std::int32_t draft_vocab_ = 0;
+    // The alternate graph changes only the next proposal, never the incoming q.
+    int bands_ = 0;
+    bool wide_head_ = false;
+    float tail_mass_ = 0.0f;
+    std::int32_t band_columns(int slot) const;
     // QWR_MTP_DRAFT_TEMP (default 1.0): temperature *multiplier* applied to the proposal q only.
     // The draft is drawn from that q and the verifier consumes that same q snapshot, so any draft
     // temperature is exact (the emitted marginal stays the target p); it only changes how often p
@@ -177,7 +182,7 @@ private:
     float draft_entropy_         = 0.0f;
     std::array<std::int32_t, kStepMaxTokens> last_mtp_{};
     std::int32_t last_mtp_count_ = 0;
-    std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 3> graphs_{};
+    std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 4> graphs_{};
 };
 
 }  // namespace qwr::model

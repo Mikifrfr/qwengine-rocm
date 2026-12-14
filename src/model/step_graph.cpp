@@ -124,6 +124,10 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
             // uses (prev1, anchor, d0_b) for its n-gram hash and logical t=1 for its dilated PLE
             // conv history taps, and step_ple_fold_tree4 commits [c_record[0], c_record[3]] on B.
             tree4_ = true;
+            if (const char* v = std::getenv("QWR_ASTRA_BANDS")) {
+                const int mode = std::atoi(v);
+                if (draft_vocab_ && (mode == 1 || mode == 2)) bands_ = mode;
+            }
             mtp_k_ = 3;
         }
     }
@@ -239,6 +243,8 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
 }
 
 void StepRunner::set_sampling(const k::SamplingConfig& config) {
+    tail_mass_ = 0.0f;
+    wide_head_ = false;
     sampled_        = config.temperature > 0.0f;
     temperature_    = config.temperature;
     sampled_dflash_ = sampled_spec_gate_ && sampled_;
@@ -270,6 +276,7 @@ void StepRunner::reset_graphs() {
 void StepRunner::warmup_graphs() {
     if (!use_graphs_) return;
     hipStream_t s = rt_.stream();
+    const bool saved_wide    = wide_head_;
     const bool saved_raw     = raw_greedy_;
     const bool saved_sd      = sampled_dflash_;
     const float saved_tmp    = temperature_;
@@ -290,15 +297,18 @@ void StepRunner::warmup_graphs() {
         // Mode 0 is the sampled no-draft graph (non-DFlash/non-MTP builds only: a DFlash/MTP
         // sampled step with drafts is mode 2 and never reuses it). Mode 1 is raw-greedy; mode 2 is
         // sampled with the exact verifier and the draft block.
-        for (int m = 0; m < 3; ++m) {
+        // Bank 3 is the same exact Tree4 verifier with a wider *next* MTP head.
+        for (int m = 0; m < (bands_ ? 4 : 3); ++m) {
+            wide_head_ = m == 3;
             if (m == 0 && (dflash_ || mtp_)) continue;
-            if (m == 2 && !sampled_spec_gate_) continue;
+            if (m >= 2 && !sampled_spec_gate_) continue;
             raw_greedy_     = (m == 1);
             temperature_    = (m == 1) ? 0.0f : 1.0f;
-            sampled_dflash_ = (m == 2);
+            sampled_dflash_ = (m >= 2);
             sampled_        = (m != 1);
             auto& bank      = graphs_[std::size_t(m)];
             for (const std::int32_t T : widths) {
+                if (wide_head_ && T != 4) continue;
                 if (T > dims::kMaxGraphWidth || bank[std::size_t(T)]) continue;
                 DecodeGraphDefinition def;
                 def.capture(s, [&] { enqueue_step(T, s, draft_en); });
@@ -310,12 +320,14 @@ void StepRunner::warmup_graphs() {
         }
         QWR_HIP_CHECK(hipStreamSynchronize(s));
     } catch (...) {
+        wide_head_      = saved_wide;
         raw_greedy_     = saved_raw;
         sampled_dflash_ = saved_sd;
         temperature_    = saved_tmp;
         sampled_        = saved_sampled;
         throw;
     }
+    wide_head_      = saved_wide;
     raw_greedy_     = saved_raw;
     sampled_dflash_ = saved_sd;
     temperature_    = saved_tmp;
@@ -439,6 +451,10 @@ void StepRunner::audit_copy(const float* logits, int row, int n, hipStream_t s) 
 
 void StepRunner::audit_dump(int T, bool draft) {
     if (!audit_.p || !sampled_dflash_ || T > 4) return;
+    if (bands_ && draft) {
+        audit_cols_[0] = band_columns(0);
+        audit_cols_[1] = band_columns(1);
+    }
     std::vector<float> v(6 * dims::kVocab);
     QWR_HIP_CHECK(hipMemcpy(v.data(), audit_.p, v.size() * sizeof(float), hipMemcpyDeviceToHost));
     // Audit mode 2 ranks the logits the samplers see, including the actual
@@ -496,6 +512,14 @@ void StepRunner::audit_dump(int T, bool draft) {
     std::fputc('\n', stderr);
 }
 
+std::int32_t StepRunner::band_columns(int slot) const {
+    // All lengths are whole 128-column trellis tiles. Include the high-ID
+    // vocabulary when the accepted output has recently used it.
+    if (wide_head_) return slot == 0 ? dims::kVocab - 128 : 196608;
+    if (bands_ == 2) return slot == 0 ? 131072 : 65536;
+    return slot == 0 ? 98304 : 49152;
+}
+
 void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t slot,
                                    k::DraftDistribution* dist, hipStream_t s,
                                    const float* src_hidden, float* dst_hidden) {
@@ -517,7 +541,8 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
     }();
     const bool widen_root = slot == 0 && (tree4_ || tree6_) && sampled_dflash_ &&
                             draft_vocab_ > 0 && root_cols > draft_vocab_;
-    const std::int32_t dv = widen_root ? root_cols : (draft_vocab_ > 0 ? draft_vocab_ : dims::kVocab);
+    const std::int32_t dv = bands_ && sampled_dflash_ ? band_columns(slot)
+                            : widen_root ? root_cols : (draft_vocab_ > 0 ? draft_vocab_ : dims::kVocab);
     if (draft_vocab_ > 0) {
         lm_head_shortlist(rt_.exl3_weights().lm_head(), ws.mix_bf16, 1, dv, ws.logits,
                           ws.linear_ws, ws.linear_ws_bytes, s);
@@ -807,6 +832,13 @@ StepResult StepRunner::finish(double seconds, bool draft) {
         r.draft_confidence = draft_confidence_;
         r.draft_entropy    = draft_entropy_;
     }
+    // Estimate high-ID frequency from already licensed tokens only. The next
+    // graph can change shortlist width because the previous graph exported
+    // its actual q alongside its drafts for exact residual verification.
+    if (bands_ && sampled_dflash_) {
+        for (int i = 0; i < r.count; ++i)
+            tail_mass_ = 0.94f * tail_mass_ + (r.licensed[i] >= 131072 ? 0.06f : 0.0f);
+    }
     r.seconds       = seconds;
     last_mtp_count_ = r.mtp_count;
     last_mtp_.fill(0);
@@ -921,8 +953,9 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     in_host_->ple_history[0] = rt_.ngram_history().prev1;
     in_host_->ple_history[1] = rt_.ngram_history().prev2;
 
-    auto& graph_slot =
-        graphs_[std::size_t(step_graph_mode(raw_greedy_, sampled_dflash_))][std::size_t(T)];
+    wide_head_ = bands_ && tree4_round && tail_mass_ >= 0.045f;
+    const int bank = wide_head_ ? 3 : static_cast<int>(step_graph_mode(raw_greedy_, sampled_dflash_));
+    auto& graph_slot = graphs_[std::size_t(bank)][std::size_t(T)];
     if (graph && !graph_slot) {
         DecodeGraphDefinition def;
         def.capture(s, [&] { enqueue_step(T, s, draft); });
