@@ -341,6 +341,7 @@ void exl3_gdn_qkvz_sup8(const Bf16* x, std::int32_t tokens, const Exl3Weight& wq
                         const Exl3Weight& wz, Bf16* out_qkvz, std::int32_t out_ld,
                         void* workspace, std::size_t workspace_bytes, hipStream_t stream);
 
+// QWR_W20_ATTN_T=1 extends the T = 4 path to T = 6 verify (same rot(qkv,z)+ab and qkv||z GEMM).
 // QWR_C14_GDN_PRE_FUSE=1|2 (default OFF): fuses 30x GDN rot_rows(qkv) + rot_rows(z) + linear(ab)
 // into ONE 32-CTA launch for T = 4 (single ws.mix_bf16 read, -60 launches/rd); mode 2 also fuses
 // qkv || z into one raw-pointer horizontal launch (-90 launches/rd total).

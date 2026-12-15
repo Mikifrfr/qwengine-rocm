@@ -35,6 +35,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace qwr::kernels {
@@ -2402,22 +2403,26 @@ __global__ __launch_bounds__(256) void gemv_rows_had_pair_kernel(
 }
 
 // QWR_C14_GDN_PRE_FUSE=1|2 (default OFF): fuses rot_rows(qkv) + rot_rows(z) + linear(ab) into
-// ONE 32-CTA launch for T = 4 (CTAs 0..15 rotate both qkv & z reading ws.mix_bf16 once; CTAs
-// 16..31 compute F32 w_ab [64, 2048] with coalesced uint4 + LDS staging, exact warp_sum order).
+// ONE launch (T = 4: 32 CTAs; T = 6: 48 CTAs). Rotation CTAs read ws.mix_bf16 once and write both
+// rotated planes; for T = 6 two row-groups cover rows 0..3 and 4..5. The ab CTAs compute F32
+// w_ab [64, 2048] with coalesced uint4 + LDS staging, exact warp_sum order.
 template <int Tokens>
 __global__ __launch_bounds__(128) void gdn_rot_ab_c14_kernel(
     const Bf16* __restrict__ x, const __half* __restrict__ suh_a, const __half* __restrict__ suh_b,
     std::uint16_t* __restrict__ xr_a, std::uint16_t* __restrict__ xr_b,
     const float* __restrict__ w_ab, float* __restrict__ out_ab, std::int32_t k) {
-    static_assert(Tokens == 4, "gdn_rot_ab_c14: T == 4");
+    static_assert(Tokens == 4 || Tokens == 6, "gdn_rot_ab_c14: T in {4, 6}");
+    constexpr int kRotRowGroups = (Tokens + 3) / 4;
+    constexpr int kRotCtas      = 16 * kRotRowGroups;
     const int tid  = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int bx   = static_cast<int>(blockIdx.x);
 
-    if (bx < 16) {
-        const int chunk = bx * 128;
-        const int row   = warp;
+    if (bx < kRotCtas) {
+        const int chunk = (bx % 16) * 128;
+        const int row   = (bx / 16) * 4 + warp;
+        if (row >= Tokens) return;
         const Bf16* src = x + static_cast<std::size_t>(row) * k + chunk;
         float xf[4];
 #pragma unroll
@@ -2445,7 +2450,7 @@ __global__ __launch_bounds__(128) void gdn_rot_ab_c14_kernel(
         return;
     }
 
-    // CTAs 16..31: F32 ab projection (64 rows, 4 warps/CTA -> 16 CTAs).
+    // CTAs kRotCtas..kRotCtas+15: F32 ab projection (64 rows, 4 warps/CTA -> 16 CTAs).
     constexpr int kWarps   = 4;
     constexpr int kPerLane = 4;
     constexpr int kGroup   = 128;
@@ -2473,7 +2478,7 @@ __global__ __launch_bounds__(128) void gdn_rot_ab_c14_kernel(
     }
     __syncthreads();
 
-    const int row      = (bx - 16) * kWarps + warp;
+    const int row      = (bx - kRotCtas) * kWarps + warp;
     const float* row_f = w_ab + static_cast<std::int64_t>(row) * k;
     float* slot        = sw + warp * kRound;
     float partial[Tokens];
@@ -6449,12 +6454,99 @@ void exl3_gdn_qkvz_sup8(const Bf16* x, std::int32_t tokens, const Exl3Weight& wq
     }
 }
 
+namespace {
+
+template <int bits, int Tokens>
+void launch_c14_gdn_pair(const std::uint16_t* xr_a, const std::uint16_t* xr_b,
+                         const Exl3Weight& wqkv, const Exl3Weight& wz, Bf16* out_qkvz,
+                         std::int32_t out_ld, hipStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>((wqkv.n + wz.n) / 128);
+    if constexpr (bits == 6 || bits == 8) {
+        if (w18_head_mode() == 1) {
+            gemv_rows_had_pair_raw_kernel<bits, Tokens, true><<<blocks, 256, 0, stream>>>(
+                xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
+                out_qkvz, out_ld);
+        } else {
+            gemv_rows_had_pair_raw_kernel<bits, Tokens, false><<<blocks, 256, 0, stream>>>(
+                xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
+                out_qkvz, out_ld);
+        }
+    } else {
+        gemv_rows_had_pair_raw_kernel<bits, Tokens><<<blocks, 256, 0, stream>>>(
+            xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
+            out_qkvz, out_ld);
+    }
+}
+
+template <int bits, int Tokens>
+void launch_c14_gdn_separate(const std::uint16_t* xr_a, const std::uint16_t* xr_b,
+                             const Exl3Weight& wqkv, const Exl3Weight& wz, Bf16* out_qkvz,
+                             std::int32_t out_ld, hipStream_t stream) {
+    auto ep_a   = linear_store_bf16(out_qkvz);
+    ep_a.out_ld = out_ld;
+    auto ep_b   = linear_store_bf16(out_qkvz + wqkv.n);
+    ep_b.out_ld = out_ld;
+    const unsigned ba = static_cast<unsigned>(wqkv.n / 128);
+    const unsigned bb = static_cast<unsigned>(wz.n / 128);
+    gemv_rows_had_kernel<bits, Tokens><<<ba, 256, 0, stream>>>(xr_a, wqkv.trellis, wqkv.svh,
+                                                              wqkv.k, wqkv.n, ep_a);
+    gemv_rows_had_kernel<bits, Tokens><<<bb, 256, 0, stream>>>(xr_b, wz.trellis, wz.svh, wz.k,
+                                                              wz.n, ep_b);
+}
+
+template <int Tokens>
+void dispatch_gdn_pre_c14(const Bf16* x, const Exl3Weight& wqkv, const Exl3Weight& wz,
+                          const float* w_ab, Bf16* out_qkvz, std::int32_t out_ld, float* out_ab,
+                          std::uint16_t* xr_a, std::uint16_t* xr_b, bool fuse_qkvz,
+                          hipStream_t stream) {
+    constexpr int kRotCtas = 16 * ((Tokens + 3) / 4);
+    gdn_rot_ab_c14_kernel<Tokens><<<static_cast<unsigned>(kRotCtas + 16), 128, 0, stream>>>(
+        x, wqkv.suh, wz.suh, xr_a, xr_b, w_ab, out_ab, wqkv.k);
+    if (hipGetLastError() != hipSuccess) {
+        throw std::runtime_error("exl3_gdn_pre_c14: rot_ab failed");
+    }
+    const auto launch = [&](auto fuse_tag) {
+        constexpr bool kFuse = decltype(fuse_tag)::value;
+        switch (wqkv.k_bits) {
+        case 5:
+            if constexpr (kFuse)
+                launch_c14_gdn_pair<5, Tokens>(xr_a, xr_b, wqkv, wz, out_qkvz, out_ld, stream);
+            else
+                launch_c14_gdn_separate<5, Tokens>(xr_a, xr_b, wqkv, wz, out_qkvz, out_ld, stream);
+            break;
+        case 6:
+            if constexpr (kFuse)
+                launch_c14_gdn_pair<6, Tokens>(xr_a, xr_b, wqkv, wz, out_qkvz, out_ld, stream);
+            else
+                launch_c14_gdn_separate<6, Tokens>(xr_a, xr_b, wqkv, wz, out_qkvz, out_ld, stream);
+            break;
+        case 7:
+            if constexpr (kFuse)
+                launch_c14_gdn_pair<7, Tokens>(xr_a, xr_b, wqkv, wz, out_qkvz, out_ld, stream);
+            else
+                launch_c14_gdn_separate<7, Tokens>(xr_a, xr_b, wqkv, wz, out_qkvz, out_ld, stream);
+            break;
+        default:
+            if constexpr (kFuse)
+                launch_c14_gdn_pair<8, Tokens>(xr_a, xr_b, wqkv, wz, out_qkvz, out_ld, stream);
+            else
+                launch_c14_gdn_separate<8, Tokens>(xr_a, xr_b, wqkv, wz, out_qkvz, out_ld, stream);
+            break;
+        }
+    };
+    if (fuse_qkvz) launch(std::true_type{});
+    else launch(std::false_type{});
+}
+
+}  // namespace
+
 void exl3_gdn_pre_c14(const Bf16* x, std::int32_t tokens, const Exl3Weight& wqkv,
                       const Exl3Weight& wz, const float* w_ab, Bf16* out_qkvz, std::int32_t out_ld,
                       float* out_ab, void* workspace, std::size_t workspace_bytes,
                       bool fuse_qkvz, hipStream_t stream) {
-    if (tokens != 4 || wqkv.k != 2048 || wz.k != 2048 || wqkv.k_bits != wz.k_bits ||
-        wqkv.k_bits < 5 || (wqkv.n % 128) != 0 || (wz.n % 128) != 0) {
+    if ((tokens != 4 && tokens != 6) || wqkv.k != 2048 || wz.k != 2048 ||
+        wqkv.k_bits != wz.k_bits || wqkv.k_bits < 5 || (wqkv.n % 128) != 0 ||
+        (wz.n % 128) != 0) {
         throw std::invalid_argument("exl3_gdn_pre_c14: unsupported shape/bits");
     }
     const std::size_t xr_bytes  = static_cast<std::size_t>(tokens) * wqkv.k * sizeof(std::uint16_t);
@@ -6465,72 +6557,12 @@ void exl3_gdn_pre_c14(const Bf16* x, std::int32_t tokens, const Exl3Weight& wqkv
     auto* base = static_cast<std::uint8_t*>(workspace);
     auto* xr_a = reinterpret_cast<std::uint16_t*>(base);
     auto* xr_b = reinterpret_cast<std::uint16_t*>(base + xr_stride);
-    gdn_rot_ab_c14_kernel<4><<<32u, 128, 0, stream>>>(x, wqkv.suh, wz.suh, xr_a, xr_b, w_ab, out_ab,
-                                                      wqkv.k);
-    if (hipGetLastError() != hipSuccess) {
-        throw std::runtime_error("exl3_gdn_pre_c14: rot_ab failed");
-    }
-    if (fuse_qkvz) {
-        const unsigned blocks = static_cast<unsigned>((wqkv.n + wz.n) / 128);
-        switch (wqkv.k_bits) {
-        case 5:
-            gemv_rows_had_pair_raw_kernel<5, 4><<<blocks, 256, 0, stream>>>(
-                xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
-                out_qkvz, out_ld);
-            break;
-        case 6:
-            if (w18_head_mode() == 1) {
-                gemv_rows_had_pair_raw_kernel<6, 4, true><<<blocks, 256, 0, stream>>>(
-                    xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
-                    out_qkvz, out_ld);
-            } else {
-                gemv_rows_had_pair_raw_kernel<6, 4, false><<<blocks, 256, 0, stream>>>(
-                    xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
-                    out_qkvz, out_ld);
-            }
-            break;
-        case 7:
-            gemv_rows_had_pair_raw_kernel<7, 4><<<blocks, 256, 0, stream>>>(
-                xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
-                out_qkvz, out_ld);
-            break;
-        default:
-            if (w18_head_mode() == 1) {
-                gemv_rows_had_pair_raw_kernel<8, 4, true><<<blocks, 256, 0, stream>>>(
-                    xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
-                    out_qkvz, out_ld);
-            } else {
-                gemv_rows_had_pair_raw_kernel<8, 4, false><<<blocks, 256, 0, stream>>>(
-                    xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
-                    out_qkvz, out_ld);
-            }
-            break;
-        }
+    if (tokens == 4) {
+        dispatch_gdn_pre_c14<4>(x, wqkv, wz, w_ab, out_qkvz, out_ld, out_ab, xr_a, xr_b,
+                                fuse_qkvz, stream);
     } else {
-        auto ep_a   = linear_store_bf16(out_qkvz);
-        ep_a.out_ld = out_ld;
-        auto ep_b   = linear_store_bf16(out_qkvz + wqkv.n);
-        ep_b.out_ld = out_ld;
-        const unsigned ba = static_cast<unsigned>(wqkv.n / 128);
-        const unsigned bb = static_cast<unsigned>(wz.n / 128);
-        switch (wqkv.k_bits) {
-        case 5:
-            gemv_rows_had_kernel<5, 4><<<ba, 256, 0, stream>>>(xr_a, wqkv.trellis, wqkv.svh, wqkv.k, wqkv.n, ep_a);
-            gemv_rows_had_kernel<5, 4><<<bb, 256, 0, stream>>>(xr_b, wz.trellis, wz.svh, wz.k, wz.n, ep_b);
-            break;
-        case 6:
-            gemv_rows_had_kernel<6, 4><<<ba, 256, 0, stream>>>(xr_a, wqkv.trellis, wqkv.svh, wqkv.k, wqkv.n, ep_a);
-            gemv_rows_had_kernel<6, 4><<<bb, 256, 0, stream>>>(xr_b, wz.trellis, wz.svh, wz.k, wz.n, ep_b);
-            break;
-        case 7:
-            gemv_rows_had_kernel<7, 4><<<ba, 256, 0, stream>>>(xr_a, wqkv.trellis, wqkv.svh, wqkv.k, wqkv.n, ep_a);
-            gemv_rows_had_kernel<7, 4><<<bb, 256, 0, stream>>>(xr_b, wz.trellis, wz.svh, wz.k, wz.n, ep_b);
-            break;
-        default:
-            gemv_rows_had_kernel<8, 4><<<ba, 256, 0, stream>>>(xr_a, wqkv.trellis, wqkv.svh, wqkv.k, wqkv.n, ep_a);
-            gemv_rows_had_kernel<8, 4><<<bb, 256, 0, stream>>>(xr_b, wz.trellis, wz.svh, wz.k, wz.n, ep_b);
-            break;
-        }
+        dispatch_gdn_pre_c14<6>(x, wqkv, wz, w_ab, out_qkvz, out_ld, out_ab, xr_a, xr_b,
+                                fuse_qkvz, stream);
     }
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("exl3_gdn_pre_c14: gemv failed");
