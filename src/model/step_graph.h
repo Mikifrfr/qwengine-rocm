@@ -149,6 +149,13 @@ private:
     // tree-style MTP row transition/select, linear T=6 verify kernels and the generic exact chain
     // verifier with all five bridge q snapshots; mtp_k_ becomes 5.
     bool chain6_ = false;
+    // QWR_W20_CHAIN6_SHALLOW=1 / QWR_W20_CHAIN6_TAIL=<n> (default OFF, chain6 only): number of real
+    // chained MTP draft layers (slots 0..chain6_tail_-1). SHALLOW=1 sets 3 (real layers for slots
+    // 0..2, like tree6), TAIL overrides with [1,5]. Remaining tail slots are drawn i.i.d. from the
+    // last real draft distribution q[chain6_tail_-1], and the bridge qpair for those slots is
+    // copied to that same distribution, so the exact chain6 verifier stays exact. Default 5 keeps
+    // the full 5-layer chain byte-identical.
+    std::int32_t chain6_tail_ = 5;
     // QWR_W18_WILDCARD=1 (default OFF): exact leftover-tail sibling proposal for tree4. The sibling
     // is drawn from the flattened tail of q0 excluding d0_a and its q_s snapshot replaces qpair[2].
     bool wildcard_ = false;

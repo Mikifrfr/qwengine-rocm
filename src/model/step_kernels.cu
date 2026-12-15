@@ -391,6 +391,49 @@ __global__ void tree6_siblings_sample_kernel(const kernels::DraftDistribution* q
     *out_c = pick_c;
 }
 
+// QWR_W20_CHAIN6_SHALLOW=1 / QWR_W20_CHAIN6_TAIL=<n>: independent inverse-CDF draws from the
+// snapshot tail proposal q (already normalized top-20 support). Each draw uses the regular draft
+// sampler's RNG key at that slot's ar position with kSamplePurposeDraft, and the same q is exported
+// for the tail bridge slots so qpair matches the proposal exactly. Independent draws (no exclusion)
+// leave the proposal q unchanged; any q is exact for speculative decoding as long as verifier qpair
+// equals the q the draft was drawn from.
+__global__ void chain6_tail_sample_kernel(const kernels::DraftDistribution* q,
+                                          const std::int32_t* positions, int32_t count,
+                                          const kernels::SamplingConfig* config,
+                                          std::int32_t* out_drafts, std::int32_t* out_tokens,
+                                          kernels::DraftDistribution* out_dists) {
+    if (threadIdx.x != 0) return;
+    const kernels::DraftDistribution d = *q;
+    const int n = d.n < kernels::kDraftSupport ? d.n : kernels::kDraftSupport;
+    float mass = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        if (d.probs[j] > 0.0f) mass += d.probs[j];
+    }
+    for (int s = 0; s < count; ++s) {
+        int32_t pick = n > 0 ? d.ids[0] : 0;
+        if (n > 1 && mass > 0.0f) {
+            const float u    = kernels::spec_uniform(config->seed, positions[s],
+                                                     kernels::kSamplePurposeDraft);
+            const float goal = u * mass;
+            float acc        = 0.0f;
+            int32_t chosen   = -1;
+            int32_t last     = -1;
+            for (int j = 0; j < n; ++j) {
+                if (!(d.probs[j] > 0.0f)) continue;
+                last = d.ids[j];
+                acc += d.probs[j];
+                chosen = d.ids[j];
+                if (goal < acc) break;
+            }
+            if (chosen >= 0) pick = chosen;
+            else if (last >= 0) pick = last;
+        }
+        out_drafts[s] = pick;
+        out_tokens[s] = pick;
+        if (out_dists != nullptr) out_dists[s] = d;
+    }
+}
+
 // PLE conv fold for a tree round. The deployed fold commits c_record rows [0, n) (a prefix); branch B
 // commits rows [0, 3] instead, so the last kPleConvState rows of (state || committed rows) have to be
 // selected by an explicit row map. One workgroup-chunk per (i, 8-channel) unit, exactly the deployed
@@ -1545,6 +1588,15 @@ void step_tree6_siblings_sample(const kernels::DraftDistribution* q0,
     }();
     tree6_siblings_sample_kernel<<<1, 32, 0, s>>>(q0, exclude_a, position, config, out_b, out_c,
                                                   triple);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void step_chain6_tail_sample(const kernels::DraftDistribution* q, const std::int32_t* positions,
+                             std::int32_t count, const kernels::SamplingConfig* config,
+                             std::int32_t* out_drafts, std::int32_t* out_tokens,
+                             kernels::DraftDistribution* out_dists, hipStream_t s) {
+    chain6_tail_sample_kernel<<<1, 32, 0, s>>>(q, positions, count, config, out_drafts,
+                                               out_tokens, out_dists);
     QWR_HIP_CHECK(hipGetLastError());
 }
 

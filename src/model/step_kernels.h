@@ -555,6 +555,16 @@ void step_tree6_siblings_sample(const kernels::DraftDistribution* q0,
                                 const kernels::SamplingConfig* config, std::int32_t* out_b,
                                 std::int32_t* out_c, hipStream_t s);
 
+// QWR_W20_CHAIN6_SHALLOW=1 / QWR_W20_CHAIN6_TAIL=<n>: draw `count` chain tail drafts
+// independently from the snapshot distribution `q` (the last real chain distribution). Uses the
+// draft-sampler RNG key (seed, positions[j], kSamplePurposeDraft), writes out_drafts[j] and
+// out_tokens[j], and exports `q` into out_dists[j] so the exact verifier sees qpair == proposal q
+// for every tail slot. Draws are independent (no exclusion of earlier drafts), keeping q intact.
+void step_chain6_tail_sample(const kernels::DraftDistribution* q, const std::int32_t* positions,
+                             std::int32_t count, const kernels::SamplingConfig* config,
+                             std::int32_t* out_drafts, std::int32_t* out_tokens,
+                             kernels::DraftDistribution* out_dists, hipStream_t s);
+
 // PLE conv-state fold for a tree round: n = clamp(*n_commit, 0, max_commit) rows of c_record are
 // committed. branch_mode == 0 folds rows [0, n) exactly like ple_fold; branch_mode == 1 folds
 // record rows [0, 3] (slot 0 at p0, slot 3 = d0_b at p0+1) — the non-contiguous committed path of
