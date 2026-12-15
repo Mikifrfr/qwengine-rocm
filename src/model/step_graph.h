@@ -217,6 +217,30 @@ private:
     std::uint32_t* done_seq_mapped_        = nullptr;
     float draft_confidence_      = 0.0f;
     float draft_entropy_         = 0.0f;
+    // QWR_W20_ADAPT=1 (default OFF): adaptive MTP verification-width policy for sampled exact
+    // speculation (CLI bench and server share it because the policy lives here). The next-round
+    // draft count is chosen in finish() from the smoothed draft q top-1 confidence/entropy and the
+    // realised accepted/capacity of the round just finished, capped by the construction-time
+    // context threshold. QWR_W20_ADAPT_HI/LO/CTX tune the thresholds; QWR_W20_ADAPT_LOG=1 prints
+    // one [w20.adapt] stderr line per drafted round. Knobs and the ladder are documented in
+    // step_graph.cpp. Default OFF leaves every existing path untouched.
+    bool adapt_ = false;
+    bool adapt_log_ = false;
+    float adapt_hi_ = 0.60f;
+    float adapt_lo_ = 0.35f;
+    std::int32_t adapt_ctx_ = 196608;
+    std::int32_t adapt_wide_cap_ = 1;       // widest adaptive drafts allowed by context
+    std::int32_t adapt_k_ = 1;              // drafts to verify in the next adaptive round
+    std::int32_t adapt_rounds_ = 0;         // rounds contributing to the confidence/entropy EMA
+    std::int32_t adapt_acc_rounds_ = 0;     // rounds contributing to the acceptance EMA
+    std::int32_t adapt_last_verified_ = 0;  // drafts actually verified in the round being finished
+    std::int32_t adapt_last_cap_ = 0;       // max acceptable drafts of that round's shape
+    std::int32_t adapt_last_T_ = 1;         // verify width of the round being finished
+    float adapt_conf_ema_ = 0.0f;
+    float adapt_ent_ema_ = 0.0f;
+    float adapt_acc_ema_ = 0.0f;
+    void reset_adapt_state() noexcept;
+    void update_adapt_policy(const StepResult& r) noexcept;
     std::array<std::int32_t, kStepMaxTokens> last_mtp_{};
     std::int32_t last_mtp_count_ = 0;
     using StepGraphBanks =

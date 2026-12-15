@@ -149,6 +149,34 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
             mtp_k_ = 3;
         }
     }
+    // QWR_W20_ADAPT=1 (default OFF): adaptive MTP verification width for sampled exact speculation.
+    // Knobs:
+    //   QWR_W20_ADAPT_HI  (default 0.60): effective confidence at/above which the widest allowed
+    //                      draft count is selected.
+    //   QWR_W20_ADAPT_LO  (default 0.35): effective confidence at/above which the middle rung
+    //                      (3 drafts, T=4) is selected; below it narrows to 1 draft (T=2).
+    //   QWR_W20_ADAPT_CTX (default 196608): max_context threshold at/above which the widest rung is
+    //                      capped to 3 drafts (T=4) instead of mtp_k_ (TREE6 T=6), because the
+    //                      per-row verify cost grows with context.
+    //   QWR_W20_ADAPT_LOG=1: per-round stderr telemetry line (default OFF).
+    adapt_ = env_flag("QWR_W20_ADAPT");
+    if (const char* v = std::getenv("QWR_W20_ADAPT_HI")) {
+        const float f = std::strtof(v, nullptr);
+        if (std::isfinite(f)) adapt_hi_ = std::clamp(f, 0.0f, 1.0f);
+    }
+    if (const char* v = std::getenv("QWR_W20_ADAPT_LO")) {
+        const float f = std::strtof(v, nullptr);
+        if (std::isfinite(f)) adapt_lo_ = std::clamp(f, 0.0f, 1.0f);
+    }
+    if (const char* v = std::getenv("QWR_W20_ADAPT_CTX")) {
+        const int n = std::atoi(v);
+        if (n > 0) adapt_ctx_ = n;
+    }
+    adapt_log_ = env_flag("QWR_W20_ADAPT_LOG");
+    if (adapt_hi_ <= adapt_lo_) adapt_hi_ = std::min(1.0f, adapt_lo_ + 0.05f);
+    adapt_wide_cap_ = mtp_k_;
+    if (adapt_ && mtp_ && rt_.options().max_context >= adapt_ctx_)
+        adapt_wide_cap_ = std::min<std::int32_t>(mtp_k_, 3);
     if (dflash_ && env_flag("QWR_SUP10_DFLASH_TURBO")) {
         if (const char* s_env = std::getenv("QWR_DF_SLOTS")) {
             dflash_slots_ = std::clamp<std::int32_t>(std::atoi(s_env), 2, k::kDflashDraftSlots);
@@ -268,6 +296,70 @@ void StepRunner::apply_loop_mode_fields(std::size_t slot) noexcept {
     pair_root_   = m.pair_root;
 }
 
+void StepRunner::reset_adapt_state() noexcept {
+    adapt_rounds_        = 0;
+    adapt_acc_rounds_    = 0;
+    adapt_last_verified_ = 0;
+    adapt_last_cap_      = 0;
+    adapt_last_T_        = 1;
+    adapt_conf_ema_      = 0.0f;
+    adapt_ent_ema_       = 0.0f;
+    adapt_acc_ema_       = 0.0f;
+    adapt_k_             = adapt_ ? std::max<std::int32_t>(1, std::min(adapt_wide_cap_, mtp_k_))
+                                  : mtp_k_;
+}
+
+void StepRunner::update_adapt_policy(const StepResult& r) noexcept {
+    const float conf = (r.draft_confidence > 0.0f && std::isfinite(r.draft_confidence))
+                           ? std::min(r.draft_confidence, 1.0f)
+                           : 0.0f;
+    const float ent  = (r.draft_entropy >= 0.0f && std::isfinite(r.draft_entropy))
+                           ? r.draft_entropy
+                           : 0.0f;
+    if (adapt_rounds_ == 0) {
+        adapt_conf_ema_ = conf;
+        adapt_ent_ema_  = ent;
+    } else {
+        adapt_conf_ema_ = 0.5f * adapt_conf_ema_ + 0.5f * conf;
+        adapt_ent_ema_  = 0.5f * adapt_ent_ema_ + 0.5f * ent;
+    }
+    ++adapt_rounds_;
+    if (adapt_last_verified_ > 0 && adapt_last_cap_ > 0) {
+        const float acc = std::clamp(static_cast<float>(r.accepted) /
+                                         static_cast<float>(adapt_last_cap_),
+                                     0.0f, 1.0f);
+        adapt_acc_ema_ = adapt_acc_rounds_ == 0 ? acc : 0.7f * adapt_acc_ema_ + 0.3f * acc;
+        ++adapt_acc_rounds_;
+    }
+    // Entropy is the Shannon entropy (nats) of the root draft q over the top-20 support, at most
+    // ln(20) ~= 3.0. Penalise it by 0.10 per nat (capped at 2 nats) so a sharp q with a long tail
+    // needs more top-1 mass to justify the wider verify.
+    const float entropy_pen = 0.10f * std::min(std::max(adapt_ent_ema_, 0.0f), 2.0f);
+    const float eff_conf    = adapt_conf_ema_ - entropy_pen;
+    const bool have_acc     = adapt_acc_rounds_ > 0;
+    const std::int32_t wide = std::max<std::int32_t>(1, std::min(adapt_wide_cap_, mtp_k_));
+    const std::int32_t mid  = std::min<std::int32_t>(wide, 3);
+    std::int32_t next       = 1;
+    if (have_acc && adapt_acc_ema_ < 0.15f) {
+        // Realised acceptance contradicts the drafter q: repeated near-total rejections fall to
+        // the cheapest one-draft verify regardless of confidence.
+        next = 1;
+    } else if (have_acc && adapt_acc_ema_ < 0.30f) {
+        // Poor acceptance: never widen beyond the T=4 rung.
+        next = mid;
+    } else if (eff_conf >= adapt_hi_) {
+        next = wide;
+    } else if (eff_conf >= adapt_lo_) {
+        next = mid;
+    } else if (have_acc && adapt_acc_ema_ >= 0.80f) {
+        // Strong target agreement lets a moderately uncertain q keep the wide rung.
+        next = wide;
+    } else {
+        next = 1;
+    }
+    adapt_k_ = std::clamp(next, 1, wide);
+}
+
 void StepRunner::reset_loop_runtime_state() noexcept {
     tail_mass_        = 0.0f;
     wide_head_        = false;
@@ -279,6 +371,7 @@ void StepRunner::reset_loop_runtime_state() noexcept {
     draft_entropy_    = 0.0f;
     last_mtp_count_   = 0;
     last_mtp_.fill(0);
+    reset_adapt_state();
 }
 
 void StepRunner::configure_loop_modes(std::span<const StepLoopMode> modes) {
@@ -338,6 +431,7 @@ void StepRunner::set_sampling(const k::SamplingConfig& config) {
     sampled_dflash_ = sampled_spec_gate_ && sampled_;
     raw_greedy_ =
         !sampled_ && config.presence_penalty == 0.0f && config.frequency_penalty == 0.0f;
+    reset_adapt_state();
     k::SamplingConfig c = config;
     c.token_counts      = token_counts_;
     // Proposal-side config: identical to the target config except the temperature is scaled by
@@ -955,10 +1049,17 @@ StepResult StepRunner::finish(double seconds, bool draft) {
         for (int i = 0; i < r.count; ++i)
             tail_mass_ = 0.94f * tail_mass_ + (r.licensed[i] >= 131072 ? 0.06f : 0.0f);
     }
+    if (draft && adapt_ && mtp_ && sampled_dflash_) update_adapt_policy(r);
     r.seconds       = seconds;
     last_mtp_count_ = r.mtp_count;
     last_mtp_.fill(0);
     if (r.mtp_count > 0) std::copy_n(r.mtp_drafts, r.mtp_count, last_mtp_.begin());
+    if (adapt_log_ && draft && mtp_ && sampled_dflash_) {
+        std::fprintf(stderr,
+                     "[w20.adapt] T=%d k=%d next_k=%d conf=%.4f entropy=%.4f accepted=%d count=%d\n",
+                     adapt_last_T_, adapt_last_verified_, adapt_k_, r.draft_confidence,
+                     r.draft_entropy, r.accepted, r.count);
+    }
     return r;
 }
 
@@ -1011,6 +1112,11 @@ StepResult StepRunner::first_token(std::int32_t length) {
     QWR_HIP_CHECK(hipStreamSynchronize(s));
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     audit_dump(1, draft_mtp);
+    if (adapt_ || adapt_log_) {
+        adapt_last_T_        = 1;
+        adapt_last_verified_ = 0;
+        adapt_last_cap_      = 0;
+    }
     return finish(secs, draft);
 }
 
@@ -1018,22 +1124,60 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
                             bool mtp_drafts) {
     const std::int32_t k_in = std::int32_t(drafts.size());
     const std::int32_t p0   = rt_.position();
+    // QWR_W20_ADAPT=1 (default OFF): width switching applies only to sampled MTP exact speculation
+    // (the only path with both draft_q confidence/entropy and the exact sampled verifier). Greedy,
+    // DFlash and plain paths keep their existing width policy unchanged.
+    const bool adapt_round = adapt_ && mtp_ && sampled_dflash_ && mtp_drafts && k_in > 0;
     // QWR_MTP_TREE4: whenever the engine re-offers the tree it produced, verify the full 4-wide tree
     // regardless of how many drafts the controller chose to send (the producer only emits the tree
     // shape in this mode, and a narrower window would verify a chain over tree-shaped columns).
-    const bool tree4_round = tree4_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 3 &&
-                             k_in >= 2 && rt_.options().max_context - p0 - 4 >= mtp_k_;
-    const bool tree6_round = tree6_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 5 &&
-                             k_in >= 3 && rt_.options().max_context - p0 - 6 >= mtp_k_;
+    bool tree4_round = tree4_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 3 &&
+                       k_in >= 2 && rt_.options().max_context - p0 - 4 >= mtp_k_;
+    bool tree6_round = tree6_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 5 &&
+                       k_in >= 3 && rt_.options().max_context - p0 - 6 >= mtp_k_;
     // QWR_W20_CHAIN4: re-offered chain verifies all three linear drafts at T=4. Unlike TREE4/6 the
     // columns stay a plain linear chain (positions p0..p0+3, linear PLE/GDN/QSA/fold, no fork).
-    const bool chain4_round = chain4_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 3 &&
-                              k_in >= 2 && rt_.options().max_context - p0 - 4 >= mtp_k_;
-    const bool chain6_round = chain6_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 5 &&
-                              k_in >= 3 && rt_.options().max_context - p0 - 6 >= mtp_k_;
-    const bool tree_round  = tree4_round || tree6_round || chain4_round || chain6_round;
-    const std::int32_t k =
-        (tree6_round || chain6_round) ? 5 : ((tree4_round || chain4_round) ? 3 : k_in);
+    bool chain4_round = chain4_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 3 &&
+                        k_in >= 2 && rt_.options().max_context - p0 - 4 >= mtp_k_;
+    bool chain6_round = chain6_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 5 &&
+                        k_in >= 3 && rt_.options().max_context - p0 - 6 >= mtp_k_;
+    bool tree_round  = false;
+    std::int32_t k   = 0;
+    if (adapt_round) {
+        // Execute the policy chosen in finish(): adapt_k_ is 1, the T=4 rung (3), or the context
+        // capped wide rung (5 for TREE6, 3 for TREE4/CHAIN4). Never widen past the offered drafts.
+        std::int32_t want = std::clamp(adapt_k_, 1, std::min(k_in, mtp_k_));
+        // TREE6 slots [d0_a,d1_a,d2_a,d0_b,d0_c] and TREE4 slots [d0_a,d1_a,d0_b]: slots 0..2
+        // (TREE6) / 0..1 (TREE4) are the causal chain with matching bridge q snapshots, while the
+        // root-sibling slots are not chain-conditioned. Snap a non-full width to the chain prefix;
+        // the full tree width uses the tree verifier only when the exact tree shape and context
+        // budget are available (otherwise fall back to the exact chain prefix).
+        if (tree6_ && want > 3 && want < 5) want = 3;
+        if (tree6_ && want == 5) {
+            const bool full_ok = k_in >= 5 && last_mtp_count_ == 5 &&
+                                 rt_.options().max_context - p0 - 6 >= mtp_k_;
+            if (!full_ok) want = std::min<std::int32_t>(3, k_in);
+        } else if (tree4_ && want == 3) {
+            const bool full_ok = k_in >= 3 && last_mtp_count_ == 3 &&
+                                 rt_.options().max_context - p0 - 4 >= mtp_k_;
+            if (!full_ok) want = std::min<std::int32_t>(2, k_in);
+        }
+        while (want > 1 && want + 1 > rt_.options().max_context - p0) {
+            want = want >= 5 ? 3 : 1;
+        }
+        k = want;
+        tree4_round = tree4_ && k == 3 && k_in >= 3 && last_mtp_count_ == 3 &&
+                      rt_.options().max_context - p0 - 4 >= mtp_k_;
+        tree6_round = tree6_ && k == 5 && k_in >= 5 && last_mtp_count_ == 5 &&
+                      rt_.options().max_context - p0 - 6 >= mtp_k_;
+        // Chain modes verify linearly at the selected width; no tree layout is involved.
+        chain4_round = false;
+        chain6_round = false;
+        tree_round  = tree4_round || tree6_round;
+    } else {
+        tree_round = tree4_round || tree6_round || chain4_round || chain6_round;
+        k = (tree6_round || chain6_round) ? 5 : ((tree4_round || chain4_round) ? 3 : k_in);
+    }
     const std::int32_t T   = k + 1;
     if (T > dims::kMaxGraphWidth) throw std::invalid_argument("step: too many drafts");
     if (T > rt_.options().max_context - p0) {
@@ -1043,6 +1187,13 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     const bool draft =
         (mtp_ && spec_ok && rt_.options().max_context - p0 - T >= mtp_k_) ||
         (dflash_ && rt_.options().max_context - p0 - T >= 1 && spec_ok);
+    if (adapt_ || adapt_log_) {
+        adapt_last_T_        = T;
+        adapt_last_verified_ = draft ? k : 0;
+        adapt_last_cap_      = draft && adapt_round
+                                   ? (tree6_round ? 3 : (tree4_round ? 2 : k))
+                                   : 0;
+    }
     // Non-MTP modes keep their existing policy (DFlash drafts only with a verify block). MTP
     // captures both the greedy and the sampled chain now that every producer signal is device-only;
     // a non-draft MTP step (near the context edge) still forces eager so it cannot append MTP KV
