@@ -713,6 +713,7 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     // positions, because step() only forces the tree when the budget allows it).
     const bool tree4_step = tree4_ && T == 4 && sampled_dflash_ && draft;
     const bool tree6_step = tree6_ && T == 6 && sampled_dflash_ && draft;
+    const bool chain4_step = chain4_ && T == 4 && sampled_dflash_ && draft;
     const bool tree       = tree4_step || tree6_step;
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     static const bool ple_mapped = [] {
@@ -815,6 +816,17 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
                                                 &scratch_->branch_mode, ws.accept_ws,
                                                 ws.accept_ws_bytes, s, dists_->bridge, &tree_opts);
                 }
+                step_set_gdn_commit(out_dev_, st.gdn_control(), s);
+            } else if (chain4_step) {
+                // QWR_W20_CHAIN4: exact TREE6 branch-A chain verifier over columns 0..3, no
+                // sibling tests; linear chain forward stays active (step_tree4_verify false).
+                const k::SpeculativeSamplingOptions chain_opts{1, k::kSpecTargetSupport};
+                k::speculative_accept_chain4(ws.logits, in_dev_->drafts, &in_dev_->positions[0],
+                                             dims::kVocab, config_dev_, &out_dev_->length,
+                                             &out_dev_->anchor, out_dev_->licensed,
+                                             &out_dev_->licensed_count, &out_dev_->accepted,
+                                             &scratch_->branch_mode, ws.accept_ws,
+                                             ws.accept_ws_bytes, s, dists_->bridge, &chain_opts);
                 step_set_gdn_commit(out_dev_, st.gdn_control(), s);
             } else {
                 // Plain linear exact chain (incl. QWR_W20_CHAIN4 k=3 at T=4): consumes drafts[0..k)
