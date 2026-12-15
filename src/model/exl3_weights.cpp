@@ -1632,21 +1632,13 @@ Exl3Weights Exl3Weights::load(const std::filesystem::path& model_dir, hipStream_
         uploads                 = binder.upload_count();
     }
     if (meta.codebook == "mul1") {
-        std::printf("[exl3 v2] QWR_EXL3_V2=1 codebook=mul1 (cb=2, 0x83DCD12D): binding validated: "
-                    "arena %.3f GiB (dense %.3f + cold %.3f), %u uploads; GPU mul1/2.5-bit decode "
-                    "is NOT implemented in this build\n",
+        std::printf("[exl3 v2] QWR_EXL3_V2=1 codebook=mul1 (cb=2, 0x83DCD12D): arena %.3f GiB "
+                    "(dense %.3f + cold %.3f), %u uploads\n",
                     double(plan.stats_.arena_bytes) / double(1ull << 30),
                     double(dense_bytes) / double(1ull << 30),
                     double(cold_bytes) / double(1ull << 30), uploads);
         std::fflush(stdout);
-        if (!v2_load_only_requested()) {
-            fail("QWR_EXL3_V2: checkpoint format and binding are supported, but the EXL3 GPU "
-                 "kernels in this build only implement the `mcg` codebook and integer bitrates; "
-                 "mul1 decode and half-integer (2.5-bit) trellis extraction are missing. Use "
-                 "`qwengine-rocm-bench --exl3 <dir> --exl3-plan` for host preflight, or set "
-                 "QWR_EXL3_V2_LOAD_ONLY=1 to test arena allocation/upload only (generation will "
-                 "stop at the kernel guard)");
-        }
+        (void)v2_load_only_requested;
     }
 
     Exl3Weights w;

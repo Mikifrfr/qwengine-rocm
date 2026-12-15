@@ -98,6 +98,70 @@ __device__ __forceinline__ u32 tile_state_at(const u32* __restrict__ tile, std::
     return u32(z >> (48 - o)) & 0xffffu;
 }
 
+// ------------------------------------------------------------------------ mul1 (cb = 2) codebook
+// exllamav3 codebook.cuh: decode_mul1_product_2 / decode_3inst<2>, bit-exact with
+//   x = state * 0x83DCD12D; sum = dp4a(x, 0x01010101, 0x6400);
+//   h = __hfma(__ushort_as_half((uint16_t)sum), __ushort_as_half(0x1eee),
+//              __ushort_as_half(0xc931));
+// 0x6400 + byte_sum is the fp16 bit pattern of the integer (1024 + byte_sum); the fma rescales it
+// to the mul1 value set (1025 distinct half values). The `.mul1` marker tensor holds 0x83DCD12D.
+constexpr u32 kMul1Multiplier = 0x83DCD12Du;
+constexpr u32 kMul1InvBits    = 0x1eee1eeeu;  // half2 {1/147.7, 1/147.7}
+constexpr u32 kMul1BiasBits   = 0xc931c931u;  // half2 {-10.39, -10.39}
+
+__device__ __forceinline__ u32 mul1_sum_bits(u32 state) {
+    const u32 x = state * kMul1Multiplier;
+    return 0x6400u + (x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) +
+           ((x >> 24) & 0xffu);
+}
+
+__device__ __forceinline__ __half mul1_1(u32 state) {
+    const std::uint16_t bits = static_cast<std::uint16_t>(mul1_sum_bits(state));
+    __half h = h_from_bits(bits);
+    __half hi = h_from_bits(static_cast<std::uint16_t>(kMul1InvBits & 0xffffu));
+    __half hb = h_from_bits(static_cast<std::uint16_t>(kMul1BiasBits & 0xffffu));
+    return __hfma(h, hi, hb);
+}
+
+__device__ __forceinline__ __half2 mul1_2(u32 s0, u32 s1) {
+    const u32 packed = static_cast<u32>(static_cast<std::uint16_t>(mul1_sum_bits(s0))) |
+                       (static_cast<u32>(static_cast<std::uint16_t>(mul1_sum_bits(s1))) << 16);
+    const __half2 h = h2_from_bits(packed);
+    return __hfma2(h, h2_from_bits(kMul1InvBits), h2_from_bits(kMul1BiasBits));
+}
+
+// Generic codebook selector: CB 1 = mcg (cb=1), CB 2 = mul1 (cb=2). Kept as a template so the
+// default mcg instantiations compile to the existing instructions unchanged.
+template <int CB>
+__device__ __forceinline__ __half exl3_cb_h(u32 state) {
+    if constexpr (CB == 2) {
+        return mul1_1(state);
+    } else {
+        const u32 x = (state * 0xCBAC1FEDu & 0x8fff8fffu) ^ 0x3b603b60u;
+        const __half2 h = h2_from_bits(x);
+        return __hadd(__low2half(h), __high2half(h));
+    }
+}
+
+template <int CB>
+__device__ __forceinline__ __half2 exl3_cb_2(u32 s0, u32 s1) {
+    if constexpr (CB == 2) {
+        return mul1_2(s0, s1);
+    } else {
+        return mcg_2(s0, s1);
+    }
+}
+
+// 2.5 bpw half-rate tile (KA = integer part, tile = 16*KA + 8 uint16 = 4*(2*KA+1) uint32). Window
+// p ends at bit (p+1)*KA + ((p+1) >> 1): positions alternate KA (even p) and KA+1 (odd p) bits,
+// matching exllamav3 exl3_dq.cuh dq8_half<KA, cb>. p is 0..255 in the 16x16 tile.
+template <int KA>
+__device__ __forceinline__ u32 half_tile_state(const u32* __restrict__ tile, std::int32_t p) {
+    constexpr std::int32_t kWords = 4 * (2 * KA + 1);
+    const std::int32_t e = (p + 1) * KA + ((p + 1) >> 1);
+    return tile_state_at(tile, e, kWords);
+}
+
 // The four uint32 words a lane's eight states read out of a tile. Split out of lane_states so a
 // caller can issue the next tile's loads early (the words are the only global traffic of a decode
 // step; the state extraction itself is register ALU).

@@ -6356,9 +6356,222 @@ Exl3MoeWorkspace make_exl3_moe_workspace(void* base, std::int32_t max_tokens) {
     return ws;
 }
 
+// --------------------------------------------------------------------------- QWR_EXL3_V2 MoE
+// Self-contained 2.5 bpw half-rate `mul1` codebook path (experts: k_bits=2, half_k=1, tile = 40
+// u16 / 20 u32, state p window ends at bit (p+1)*2 + ((p+1)>>1)). One 256-thread CTA per
+// (slot, 16-col tile); thread p=0..255 holds state p and the LDS tile is shared by all threads.
+// Designed for correctness first; it reuses the existing rot_up/rot_down/combine kernels, which
+// are codebook-agnostic (they only touch suh/svh/activations).
+namespace v2m {
+
+__global__ __launch_bounds__(256) void up_kernel(
+    const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
+    const std::int32_t* __restrict__ idx, float* __restrict__ scratch, std::int32_t nslots) {
+    constexpr int kWords = 20;  // 2.5 bpw: 16*2+8 u16 = 40 u16 = 20 u32
+    __shared__ __align__(16) u32 sg[kWords];
+    __shared__ __align__(16) u32 su[kWords];
+    __shared__ float s_red[2][256];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nt  = static_cast<int>(blockIdx.x);  // 0..31 (512/16)
+    const int slot = static_cast<int>(blockIdx.y);
+    if (slot >= nslots) return;
+    const std::int32_t e = idx[slot];
+    if (e < 0) return;
+    const int p    = tid;
+    const int lane = p >> 3;
+    const int j    = p & 7;
+    const int r    = exl3::tile_row(lane, j);
+    const int c    = exl3::tile_col(lane, j);
+    const int k    = ex.gate.k;   // 2048
+    const int n    = ex.gate.n;   // 512
+    const int kb   = k >> 4;      // 128
+    const int nb   = n >> 4;      // 32
+    const u32* tg0 = reinterpret_cast<const u32*>(ex.gate.trellis +
+                                                  static_cast<std::size_t>(e) * ex.gate_trellis_stride);
+    const u32* tu0 = reinterpret_cast<const u32*>(ex.up.trellis +
+                                                  static_cast<std::size_t>(e) * ex.up_trellis_stride);
+    const int xr_G = slot * k;
+    const int xr_U = (nslots + 1 + slot) * k;
+    float ag = 0.0f, au = 0.0f;
+    for (int kt = 0; kt < kb; ++kt) {
+        const u32* tg = tg0 + (static_cast<std::size_t>(kt) * nb + nt) * kWords;
+        const u32* tu = tu0 + (static_cast<std::size_t>(kt) * nb + nt) * kWords;
+        if (tid < kWords) {
+            sg[tid] = tg[tid];
+            su[tid] = tu[tid];
+        }
+        __syncthreads();
+        const u32 s_g = exl3::half_tile_state<2>(sg, p);
+        const u32 s_u = exl3::half_tile_state<2>(su, p);
+        const float wg = __half2float(exl3::mul1_1(s_g));
+        const float wu = __half2float(exl3::mul1_1(s_u));
+        const int krow = kt * 16 + r;
+        const float xg = __half2float(exl3::h_from_bits(xr[xr_G + krow]));
+        const float xu = __half2float(exl3::h_from_bits(xr[xr_U + krow]));
+        ag = fmaf(xg, wg, ag);
+        au = fmaf(xu, wu, au);
+        __syncthreads();
+    }
+    s_red[0][c * 16 + r] = ag;
+    s_red[1][c * 16 + r] = au;
+    __syncthreads();
+    if (tid < 16) {
+        float gs = 0.0f, us = 0.0f;
+#pragma unroll
+        for (int rr = 0; rr < 16; ++rr) {
+            gs += s_red[0][tid * 16 + rr];
+            us += s_red[1][tid * 16 + rr];
+        }
+        const int col = nt * 16 + tid;
+        scratch[static_cast<std::size_t>(slot) * 2048 + col]       = gs;
+        scratch[static_cast<std::size_t>(slot) * 2048 + 512 + col] = us;
+    }
+}
+
+__global__ __launch_bounds__(32) void up_finalize_kernel(
+    const float* __restrict__ scratch, const Exl3Experts ex, const std::int32_t* __restrict__ idx,
+    std::uint16_t* __restrict__ act, std::int32_t nslots) {
+    const int lane  = static_cast<int>(threadIdx.x);
+    const int chunk = static_cast<int>(blockIdx.x) * 128;
+    const int slot  = static_cast<int>(blockIdx.y);
+    if (slot >= nslots) return;
+    const std::int32_t e = idx[slot];
+    if (e < 0) return;
+    const float* pg = scratch + static_cast<std::size_t>(slot) * 2048 + chunk + lane * 4;
+    const float* pu = scratch + static_cast<std::size_t>(slot) * 2048 + 512 + chunk + lane * 4;
+    float vg[4] = {pg[0], pg[1], pg[2], pg[3]};
+    float vu[4] = {pu[0], pu[1], pu[2], pu[3]};
+    exl3::had128_wave_scaled(vg, lane);
+    exl3::had128_wave_scaled(vu, lane);
+    const __half* svg = ex.gate.svh + static_cast<std::size_t>(e) * ex.gate_svh_stride + chunk;
+    const __half* svu = ex.up.svh + static_cast<std::size_t>(e) * ex.up_svh_stride + chunk;
+    std::uint16_t* row = act + static_cast<std::size_t>(slot) * 512 + chunk;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int cc = lane * 4 + i;
+        const float gv = vg[i] * __half2float(svg[cc]);
+        const float uv = vu[i] * __half2float(svu[cc]);
+        row[cc] = bf16_bits_of(silu(gv) * uv);
+    }
+}
+
+__global__ __launch_bounds__(256) void down_kernel(
+    const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
+    const std::int32_t* __restrict__ idx, float* __restrict__ yrot, std::int32_t nslots) {
+    constexpr int kWords = 20;
+    __shared__ __align__(16) u32 sd[kWords];
+    __shared__ float s_red[256];
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int nt   = static_cast<int>(blockIdx.x);  // 0..127 (2048/16)
+    const int slot = static_cast<int>(blockIdx.y);
+    if (slot >= nslots) return;
+    const std::int32_t e = idx[slot];
+    if (e < 0) return;
+    const int p    = tid;
+    const int lane = p >> 3;
+    const int j    = p & 7;
+    const int r    = exl3::tile_row(lane, j);
+    const int c    = exl3::tile_col(lane, j);
+    const int k    = ex.down.k;   // 512
+    const int n    = ex.down.n;   // 2048
+    const int kb   = k >> 4;      // 32
+    const int nb   = n >> 4;      // 128
+    const u32* t0  = reinterpret_cast<const u32*>(ex.down.trellis +
+                                                  static_cast<std::size_t>(e) * ex.down_trellis_stride);
+    const int xr_base = slot * k;
+    float acc = 0.0f;
+    for (int kt = 0; kt < kb; ++kt) {
+        const u32* td = t0 + (static_cast<std::size_t>(kt) * nb + nt) * kWords;
+        if (tid < kWords) sd[tid] = td[tid];
+        __syncthreads();
+        const u32 st = exl3::half_tile_state<2>(sd, p);
+        const float w = __half2float(exl3::mul1_1(st));
+        const int krow = kt * 16 + r;
+        const float xv = __half2float(exl3::h_from_bits(xr[xr_base + krow]));
+        acc = fmaf(xv, w, acc);
+        __syncthreads();
+    }
+    s_red[c * 16 + r] = acc;
+    __syncthreads();
+    if (tid < 16) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int rr = 0; rr < 16; ++rr) sum += s_red[tid * 16 + rr];
+        yrot[static_cast<std::size_t>(slot) * 2048 + nt * 16 + tid] = sum;
+    }
+}
+
+__global__ __launch_bounds__(32) void down_out_had_kernel(
+    float* __restrict__ yrot, const Exl3Experts ex, const std::int32_t* __restrict__ idx,
+    std::int32_t nslots) {
+    const int lane  = static_cast<int>(threadIdx.x);
+    const int chunk = static_cast<int>(blockIdx.x) * 128;
+    const int slot  = static_cast<int>(blockIdx.y);
+    if (slot >= nslots) return;
+    const std::int32_t e = idx[slot];
+    if (e < 0) return;
+    float* p = yrot + static_cast<std::size_t>(slot) * 2048 + chunk + lane * 4;
+    float v[4] = {p[0], p[1], p[2], p[3]};
+    exl3::had128_wave_scaled(v, lane);
+    const __half* sv = ex.down.svh + static_cast<std::size_t>(e) * ex.down_svh_stride + chunk;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) p[i] = v[i] * __half2float(sv[lane * 4 + i]);
+}
+
+void up_impl(const Bf16* x, std::int32_t M, const Exl3Experts& ex, const Exl3MoeWorkspace& ws,
+             hipStream_t stream) {
+    require(ex.gate.half_k && ex.gate.k_bits == 2 && ex.up.half_k && ex.down.half_k,
+            "v2 moe: expects 2.5 bpw half-rate experts");
+    const std::int32_t nslots = M * kTopK;
+    rot_up_kernel<<<dim3(static_cast<unsigned>(kHid / 128),
+                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps)),
+                    kThreads, 0, stream>>>(x, ex, ws.idx, ws.xr, nslots);
+    up_kernel<<<dim3(static_cast<unsigned>(kInt / 16), static_cast<unsigned>(nslots)), 256, 0,
+                stream>>>(ws.xr, ex, ws.idx, ws.yrot, nslots);
+    up_finalize_kernel<<<dim3(static_cast<unsigned>(kInt / 128), static_cast<unsigned>(nslots)),
+                         32, 0, stream>>>(ws.yrot, ex, ws.idx, ws.act, nslots);
+    if (hipGetLastError() != hipSuccess) throw std::runtime_error("v2 moe up: launch failed");
+}
+
+void down_impl(std::int32_t M, const Exl3Experts& ex, float* y_shared, const float* inj, float* X,
+               const Exl3MoeWorkspace& ws, hipStream_t stream, const float* dn_part,
+               std::int32_t dn_slices, const __half* dn_svh) {
+    const std::int32_t nslots = M * kTopK;
+    rot_down_kernel<<<dim3(static_cast<unsigned>(kInt / 128),
+                           static_cast<unsigned>((nslots + kWarps - 1) / kWarps)),
+                      kThreads, 0, stream>>>(ws.act, ex, ws.idx, ws.xr, nslots);
+    down_kernel<<<dim3(static_cast<unsigned>(kHid / 16), static_cast<unsigned>(nslots)), 256, 0,
+                 stream>>>(ws.xr, ex, ws.idx, ws.yrot, nslots);
+    down_out_had_kernel<<<dim3(static_cast<unsigned>(kHid / 128), static_cast<unsigned>(nslots)),
+                          32, 0, stream>>>(ws.yrot, ex, ws.idx, nslots);
+    const dim3 cgrid(kHid / 128, static_cast<unsigned>((M + kWarps - 1) / kWarps));
+    if (dn_part != nullptr) {
+        combine_shared_kernel<<<cgrid, kThreads, 0, stream>>>(
+            ws.yrot, ws.wts, dn_part, dn_slices, dn_svh != nullptr ? dn_svh : ex.down.svh,
+            y_shared, ws.sh_gate, inj, X, kHid, M);
+    } else {
+        combine_kernel<<<cgrid, kThreads, 0, stream>>>(ws.yrot, ws.wts, y_shared, ws.sh_gate, inj,
+                                                       X, kHid, M);
+    }
+    if (hipGetLastError() != hipSuccess) throw std::runtime_error("v2 moe down: launch failed");
+}
+
+}  // namespace v2m
+
 // ----------------------------------------------------------------------------------------- decode
 void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
                         const Exl3MoeWorkspace& ws, hipStream_t stream) {
+    if (ex.gate.mul1 || ex.up.mul1 || ex.down.mul1 || ex.gate.half_k) {
+        require(M >= 1 && M <= kMoeMaxTokens, "moe_up_decode: M must be 1..16");
+        require(ws.max_tokens >= M, "moe_up_decode: workspace too small for M");
+        require(x != nullptr && ws.idx != nullptr && ws.act != nullptr && ws.xr != nullptr &&
+                    ws.yrot != nullptr,
+                "moe_up_decode: null buffer");
+        g_fuse_up_ran   = false;
+        g_t1_bw_up_ran  = false;
+        v2m::up_impl(x, M, ex, ws, stream);
+        return;
+    }
     require(M >= 1 && M <= kMoeMaxTokens, "moe_up_decode: M must be 1..16");
     require(ws.max_tokens >= M, "moe_up_decode: workspace too small for M");
     check_experts(ex, "moe_up_decode");
@@ -6564,6 +6777,17 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, float* 
                                   const float* inj, float* X, const Exl3MoeWorkspace& ws,
                                   hipStream_t stream, const float* dn_part,
                                   std::int32_t dn_slices, const __half* dn_svh) {
+    if (ex.gate.mul1 || ex.up.mul1 || ex.down.mul1 || ex.gate.half_k) {
+        require(M >= 1 && M <= kMoeMaxTokens, "moe_down_combine_decode: M must be 1..16");
+        require(ws.max_tokens >= M, "moe_down_combine_decode: workspace too small for M");
+        require(ws.act != nullptr && ws.xr != nullptr && ws.yrot != nullptr && ws.idx != nullptr &&
+                    ws.wts != nullptr && inj != nullptr && X != nullptr,
+                "moe_down_combine_decode: null buffer");
+        g_fuse_up_ran  = false;
+        g_t1_bw_up_ran = false;
+        v2m::down_impl(M, ex, y_shared, inj, X, ws, stream, dn_part, dn_slices, dn_svh);
+        return;
+    }
     require(M >= 1 && M <= kMoeMaxTokens, "moe_down_combine_decode: M must be 1..16");
     require(ws.max_tokens >= M, "moe_down_combine_decode: workspace too small for M");
     check_experts(ex, "moe_down_combine_decode");
@@ -6942,6 +7166,19 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
 
 void exl3_moe_prefill(const Bf16* x, std::int32_t T, const Exl3Experts& ex, const float* y_shared,
                       const float* inj, float* X, const Exl3MoeWorkspace& ws, hipStream_t stream) {
+    if (ex.gate.mul1 || ex.up.mul1 || ex.down.mul1 || ex.gate.half_k) {
+        require(T >= 1 && T <= kMaxPrefillTokens, "moe_prefill: token count out of range");
+        require(ws.max_tokens >= T, "moe_prefill: workspace too small for T");
+        require(x != nullptr && ws.idx != nullptr && ws.wts != nullptr && ws.act != nullptr &&
+                    ws.xr != nullptr && ws.yrot != nullptr && inj != nullptr && X != nullptr,
+                "moe_prefill: null buffer");
+        g_fuse_up_ran  = false;
+        g_t1_bw_up_ran = false;
+        v2m::up_impl(x, T, ex, ws, stream);
+        v2m::down_impl(T, ex, const_cast<float*>(y_shared), inj, X, ws, stream, nullptr, 0,
+                       nullptr);
+        return;
+    }
     static const int limit = [] {
         const char* v = std::getenv("QWR_ASTRA_LONG_CHUNK");
         return v && std::atoi(v) == 1 ? 2048 : kMaxPrefillTokens;

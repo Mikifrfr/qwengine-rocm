@@ -5796,21 +5796,21 @@ Exl3Weight Exl3Experts::gate_of(std::int32_t e) const {
     return Exl3Weight{gate.trellis + static_cast<std::size_t>(e) * gate_trellis_stride,
                       gate.suh + static_cast<std::size_t>(e) * gate_suh_stride,
                       gate.svh + static_cast<std::size_t>(e) * gate_svh_stride, gate.k_bits,
-                      gate.n, gate.k};
+                      gate.n, gate.k, gate.mul1, gate.half_k};
 }
 
 Exl3Weight Exl3Experts::up_of(std::int32_t e) const {
     return Exl3Weight{up.trellis + static_cast<std::size_t>(e) * up_trellis_stride,
                       up.suh + static_cast<std::size_t>(e) * up_suh_stride,
                       up.svh + static_cast<std::size_t>(e) * up_svh_stride, up.k_bits, up.n,
-                      up.k};
+                      up.k, up.mul1, up.half_k};
 }
 
 Exl3Weight Exl3Experts::down_of(std::int32_t e) const {
     return Exl3Weight{down.trellis + static_cast<std::size_t>(e) * down_trellis_stride,
                       down.suh + static_cast<std::size_t>(e) * down_suh_stride,
                       down.svh + static_cast<std::size_t>(e) * down_svh_stride, down.k_bits,
-                      down.n, down.k};
+                      down.n, down.k, down.mul1, down.half_k};
 }
 
 namespace {
@@ -5882,6 +5882,13 @@ void exl3_had128(const Bf16* x, std::int32_t rows, std::int32_t k, const __half*
 
 std::size_t exl3_linear_workspace_bytes(const Exl3Weight& w, std::int32_t max_tokens) {
     if (max_tokens <= 0 || w.k <= 0 || w.n <= 0) return 0;
+    if (w.mul1 && !w.half_k) {
+        const std::size_t xr =
+            static_cast<std::size_t>(max_tokens) * static_cast<std::size_t>(w.k) * 2;
+        const std::size_t xr_aligned = (xr + 255) & ~static_cast<std::size_t>(255);
+        return xr_aligned +
+               static_cast<std::size_t>(max_tokens) * static_cast<std::size_t>(w.n) * 4;
+    }
     // The weight-stationary prefill path rounds tokens to 128; always reserve that much.
     const std::int32_t rows_pad = static_cast<std::int32_t>(round_up(max_tokens, 128));
     std::size_t bytes = static_cast<std::size_t>(rows_pad) * w.k * sizeof(std::uint16_t);
@@ -5917,6 +5924,13 @@ void exl3_linear(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
                  const LinearEpilogueParams& ep, void* workspace, std::size_t workspace_bytes,
                  hipStream_t stream) {
     if (tokens <= 0) return;
+    if (w.mul1 || w.half_k) {
+        if (w.half_k) {
+            throw std::runtime_error("exl3_linear: half-integer dense trellis is not supported");
+        }
+        exl3_v2_linear(x, tokens, w, ep, workspace, workspace_bytes, stream);
+        return;
+    }
     check_weight(w, "exl3_linear");
     check_epilogue(ep.kind, "exl3_linear");
     if (x == nullptr || ep.out == nullptr) throw std::invalid_argument("exl3_linear: null buffer");
@@ -5949,6 +5963,16 @@ void exl3_linear_cols(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
                       std::int32_t n_cols, const LinearEpilogueParams& ep, void* workspace,
                       std::size_t workspace_bytes, hipStream_t stream) {
     if (tokens <= 0) return;
+    if (w.mul1 || w.half_k) {
+        if (w.half_k) {
+            throw std::runtime_error("exl3_linear_cols: half-integer dense trellis unsupported");
+        }
+        if (tokens > 8 || n_cols <= 0 || (n_cols % 128) != 0 || n_cols > w.n) {
+            throw std::invalid_argument("exl3_linear_cols: bad geometry");
+        }
+        exl3_v2_linear(x, tokens, w, ep, workspace, workspace_bytes, stream, n_cols);
+        return;
+    }
     check_weight(w, "exl3_linear_cols");
     check_epilogue(ep.kind, "exl3_linear_cols");
     if (x == nullptr || ep.out == nullptr) {

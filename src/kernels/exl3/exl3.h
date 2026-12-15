@@ -244,6 +244,13 @@ void exl3_linear(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
                  const LinearEpilogueParams& epilogue, void* workspace, std::size_t workspace_bytes,
                  hipStream_t stream);
 
+// QWR_EXL3_V2 (`mul1` cb=2, integer-bitrate dense weights): self-contained dense path.
+[[nodiscard]] std::size_t exl3_v2_linear_workspace_bytes(const Exl3Weight& w,
+                                                         std::int32_t tokens);
+void exl3_v2_linear(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
+                    const LinearEpilogueParams& epilogue, void* workspace,
+                    std::size_t workspace_bytes, hipStream_t stream, std::int32_t n_out = 0);
+
 // ----------------------------------------------------------------------------- staged decode (T<=8)
 // The T <= 8 dense path is rot_rows -> gemv -> out_had. These helpers expose the two stages that
 // remain once the caller fuses the input rotate (writing `xr` itself) and the output transform
