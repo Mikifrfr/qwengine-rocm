@@ -230,6 +230,45 @@ __global__ void tree4_mirror_idx_row_kernel(hip_bfloat16* q_idx, int32_t src_row
 // Second root-level sibling from the same MTP distribution: d0_b ~ q0 \ {d0_a}, renormalized over
 // the retained support. One thread; the support is already sorted and normalized, so the inverse-CDF
 // walk is the plain sampler's comparison over the renormalized mass.
+// QWR_W20_TREEOPT (default OFF): deterministic root sibling assignment. The slot-0 selector stored
+// the raw top-2/top-3 draft tokens in scratch->treeopt_sibs. For tree6 the second sibling uses the
+// most recent context bigram continuation of the incoming anchor when it is distinct; otherwise it
+// falls back to the raw third token. Proposal-only: the exact verifier tests every sibling against
+// the target residual as a point-mass proposal.
+__global__ void treeopt_siblings_kernel(const StepScratch* __restrict__ scratch,
+                                        StepOutDev* __restrict__ out,
+                                        const TreeoptLookup* __restrict__ lookup,
+                                        int32_t tree6) {
+    if (threadIdx.x != 0) return;
+    const std::int32_t x1   = out->mtp_drafts[0];
+    const std::int32_t top2 = scratch->treeopt_sibs[0];
+    const std::int32_t top3 = scratch->treeopt_sibs[1];
+    std::int32_t sib1 = top2;
+    if (sib1 < 0 || sib1 == x1) sib1 = top3;
+    if (sib1 < 0) sib1 = x1;
+    if (!tree6) {
+        out->mtp_drafts[2] = sib1;
+        return;
+    }
+    std::int32_t sib2 = top3;
+    if (sib2 < 0 || sib2 == x1 || sib2 == sib1) sib2 = top2;
+    if (lookup != nullptr && lookup->n > 0) {
+        const std::int32_t anchor = out->anchor;
+        int32_t lu = -1;
+        const int n = lookup->n < 128 ? lookup->n : 128;
+        for (int i = n - 1; i >= 0; --i) {
+            if (lookup->keys[i] == anchor) {
+                lu = lookup->vals[i];
+                break;
+            }
+        }
+        if (lu >= 0 && lu != x1 && lu != sib1) sib2 = lu;
+    }
+    if (sib2 < 0 || sib2 == x1) sib2 = sib1;
+    out->mtp_drafts[3] = sib1;
+    out->mtp_drafts[4] = sib2;
+}
+
 __global__ void tree4_sibling_sample_kernel(const kernels::DraftDistribution* q0,
                                             const std::int32_t* exclude_id,
                                             const std::int32_t* position,
@@ -637,7 +676,7 @@ __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
     StepOutDev* __restrict__ out, StepScratch* __restrict__ scratch,
     const kernels::SamplingConfig* __restrict__ cfg,
     const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
-    int32_t slot, int32_t fast_topk, int32_t overlay_len) {
+    int32_t slot, int32_t fast_topk, int32_t overlay_len, int32_t treeopt_mode) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     logits = kernels::pdl_coherent(logits);
@@ -797,14 +836,24 @@ __global__ __launch_bounds__(kThreads) void sampled_draft_advance_kernel(
     }
     float sum = 0.0f;
     for (int k = 0; k < n; ++k) sum += probs[k];
-    const float u = uniform01(c.seed, *position, kernels::kSamplePurposeDraft);
-    float cdf = 0.0f;
-    int pick  = n - 1;
-    for (int k = 0; k < n; ++k) {
-        cdf += probs[k] / sum;
-        if (u < cdf) { pick = k; break; }
+    int32_t row = ids[0];
+    if (treeopt_mode != 0) {
+        // Deterministic top-1 proposal; slot 0 also saves the raw top-2/3 runner-ups.
+        if (slot == 0) {
+            scratch->treeopt_sibs[0] = ids[1];
+            scratch->treeopt_sibs[1] = ids[2];
+            scratch->treeopt_sibs[2] = ids[3];
+        }
+    } else {
+        const float u = uniform01(c.seed, *position, kernels::kSamplePurposeDraft);
+        float cdf = 0.0f;
+        int pick  = n - 1;
+        for (int k = 0; k < n; ++k) {
+            cdf += probs[k] / sum;
+            if (u < cdf) { pick = k; break; }
+        }
+        row = ids[pick];
     }
-    const int32_t row    = ids[pick];
     const int32_t picked = id_map ? id_map[row] : row;
     out->mtp_drafts[slot]   = picked;
     scratch->ar_token[slot] = picked;
@@ -907,7 +956,7 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     const kernels::SamplingConfig* __restrict__ cfg,
     const std::int32_t* __restrict__ position, kernels::DraftDistribution* __restrict__ dist,
     int32_t slot, int32_t num_tiles, int32_t tile_len, int32_t mode, bool pair_root,
-    bool overlay_b, int32_t overlay_len) {
+    bool overlay_b, int32_t overlay_len, int32_t treeopt_mode) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     logits = kernels::pdl_coherent(logits);
@@ -1068,7 +1117,7 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     __syncthreads();
     if (tid != 0) { return; }
 
-    if (pair_root && dist && *position < 2044 &&
+    if (treeopt_mode == 0 && pair_root && dist && *position < 2044 &&
         (overlay_b || (c.presence_penalty == 0.f && c.frequency_penalty == 0.f)) &&
         sidx[1] >= 0 && sidx[1] < vocab) {
         out->mtp_drafts[slot] = scratch->ar_token[slot] = sidx[0];
@@ -1118,14 +1167,24 @@ __global__ __launch_bounds__(cm1::kThreads) void sampled_draft_scan_kernel(
     }
     float sum = 0.0f;
     for (int k = 0; k < n; ++k) sum += probs[k];
-    const float u = uniform01(c.seed, *position, kernels::kSamplePurposeDraft);
-    float cdf     = 0.0f;
-    int pick      = n - 1;
-    for (int k = 0; k < n; ++k) {
-        cdf += probs[k] / sum;
-        if (u < cdf) { pick = k; break; }
+    int32_t picked;
+    if (treeopt_mode != 0) {
+        if (slot == 0) {
+            scratch->treeopt_sibs[0] = sidx[1];
+            scratch->treeopt_sibs[1] = sidx[2];
+            scratch->treeopt_sibs[2] = sidx[3];
+        }
+        picked = sidx[0];
+    } else {
+        const float u = uniform01(c.seed, *position, kernels::kSamplePurposeDraft);
+        float cdf     = 0.0f;
+        int pick      = n - 1;
+        for (int k = 0; k < n; ++k) {
+            cdf += probs[k] / sum;
+            if (u < cdf) { pick = k; break; }
+        }
+        picked = sidx[pick];
     }
-    const int32_t picked    = sidx[pick];
     out->mtp_drafts[slot]   = picked;
     scratch->ar_token[slot] = picked;
     if (dist) {
@@ -1556,6 +1615,12 @@ void step_tree4_mirror_idx_row(hip_bfloat16* q_idx, int32_t src_row, int32_t dst
     QWR_HIP_CHECK(hipGetLastError());
 }
 
+void step_treeopt_siblings(const StepScratch* scratch, StepOutDev* out,
+                           const TreeoptLookup* lookup, bool tree6, hipStream_t s) {
+    treeopt_siblings_kernel<<<1, 32, 0, s>>>(scratch, out, lookup, tree6 ? 1 : 0);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
 void step_tree4_sibling_sample(const kernels::DraftDistribution* q0,
                                const std::int32_t* exclude_id, const std::int32_t* position,
                                const kernels::SamplingConfig* config, std::int32_t* out_id,
@@ -1644,7 +1709,8 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
                                const float* src_hidden, float* dst_hidden, StepOutDev* out,
                                StepScratch* scratch, kernels::DraftDistribution* dist, int32_t slot,
                                hipStream_t s, const kernels::SamplingConfig* config,
-                               const std::int32_t* position, bool force_sampled, bool pair_root) {
+                               const std::int32_t* position, bool force_sampled, bool pair_root,
+                               std::int32_t treeopt_mode) {
     // `config` is DEVICE memory (the kernel copies it), so the host must not inspect its fields;
     // the kernel's own temperature check handles the greedy case defensively.
     // QWR_W12_MOON_TREE16=1 replaces the draft sampler's 20 serial full-vocab top-20 scans with one
@@ -1661,8 +1727,12 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
         const char* v = std::getenv("QWR_W18_DRAFT");
         return (v != nullptr && std::atoi(v) != 0) ? std::int32_t{1} : std::int32_t{0};
     }();
-    const int32_t overlay_len =
+    int32_t overlay_len =
         (w18_overlay != 0 && slot > 0) ? (slot < kMtpDrafts ? slot : kMtpDrafts) : 0;
+    // Deterministic chain predictions honour the same round-local penalty overlay the target
+    // chain columns use, so the selected continuation token is ranked under the target history.
+    if (treeopt_mode != 0 && slot > 0)
+        overlay_len = slot < kMtpDrafts ? slot : kMtpDrafts;
     if (config != nullptr && position != nullptr &&
         (force_sampled || step_spec_sampled_enabled())) {
         // QWR_W12_CM1_POLSKI_MALL: tiled scan (up to 64 CTAs) instead of one 1024-thread CTA. Requires
@@ -1688,7 +1758,8 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
             if (ntiles > cm1::kTilesMax) ntiles = cm1::kTilesMax;
             sampled_draft_scan_kernel<<<unsigned(ntiles), cm1::kThreads, 0, s>>>(
                 logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
-                dist, slot, ntiles, tile_len, /*mode=*/1, false, false, overlay_len);
+                dist, slot, ntiles, tile_len, /*mode=*/1, false, false, overlay_len,
+                treeopt_mode);
             QWR_HIP_CHECK(hipGetLastError());
             static const bool overlay_b = [] {
                 const char* v = std::getenv("QWR_ASTRA_OVERLAY");
@@ -1696,13 +1767,14 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
             }();
             sampled_draft_scan_kernel<<<1u, cm1::kThreads, 0, s>>>(
                 logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position,
-                dist, slot, ntiles, tile_len, /*mode=*/2, pair_root, overlay_b, overlay_len);
+                dist, slot, ntiles, tile_len, /*mode=*/2, pair_root, overlay_b, overlay_len,
+                treeopt_mode);
             QWR_HIP_CHECK(hipGetLastError());
             return;
         }
         sampled_draft_advance_kernel<<<1, kThreads, 0, s>>>(
             logits, vocab, id_map, src_hidden, dst_hidden, out, scratch, config, position, dist,
-            slot, moon_tree16, overlay_len);
+            slot, moon_tree16, overlay_len, treeopt_mode);
         QWR_HIP_CHECK(hipGetLastError());
         return;
     }

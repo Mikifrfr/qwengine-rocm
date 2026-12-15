@@ -260,10 +260,30 @@ void ModelRuntime::sync_ple_rows(std::int32_t T, hipStream_t s) {
     QWR_HIP_CHECK(hipMemcpyAsync(ple_dev_.p, ple_staging_host(), bytes, hipMemcpyHostToDevice, s));
 }
 
+void ModelRuntime::note_recent_tokens(std::span<const std::int32_t> tokens) {
+    // Keep up to 512 tokens: enough for a recent bigram table; older context is proposal-only.
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWR_W20_TREEOPT");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (!enabled) return;
+    constexpr std::size_t kMaxRecent = 512;
+    for (const std::int32_t tok : tokens) {
+        if (tok < 0 || tok >= dims::kVocab) continue;
+        recent_tokens_.push_back(tok);
+    }
+    if (recent_tokens_.size() > kMaxRecent) {
+        recent_tokens_.erase(recent_tokens_.begin(),
+                             recent_tokens_.begin() +
+                                 std::ptrdiff_t(recent_tokens_.size() - kMaxRecent));
+    }
+}
+
 void ModelRuntime::reset_sequence() {
     QWR_HIP_CHECK(hipStreamSynchronize(stream_));
     state_->reset(stream_);
     history_   = io::NgramHistory::start(dims::kEosToken);
+    recent_tokens_.clear();
     position_  = 0;
     last_rows_ = 0;
     reset_dflash_supplement();
@@ -326,6 +346,7 @@ std::uint32_t ModelRuntime::next_seq() {
 
 void ModelRuntime::commit(std::span<const std::int32_t> tokens) {
     history_ = history_.advanced(tokens.data(), int(tokens.size()), dims::kEosToken);
+    note_recent_tokens(tokens);
     position_ += std::int32_t(tokens.size());
     note_dflash_tokens(tokens);
 }
@@ -482,6 +503,7 @@ void ModelRuntime::prefill_chunk(const std::int32_t* tokens, std::int32_t T, boo
         wms("total", wt0, wt6);
     }
     history_ = history_.advanced(tokens, T, dims::kEosToken);
+    note_recent_tokens(std::span<const std::int32_t>(tokens, std::size_t(T)));
     position_ += T;
     last_rows_ = T;
     if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
@@ -516,6 +538,7 @@ void ModelRuntime::restore_from(const void* host, std::int32_t position,
     QWR_HIP_CHECK(hipStreamSynchronize(stream_));
     position_  = position;
     history_   = history;
+    recent_tokens_.clear();
     last_rows_ = 0;
 }
 

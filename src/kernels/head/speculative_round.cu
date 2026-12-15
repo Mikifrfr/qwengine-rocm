@@ -2418,4 +2418,443 @@ void speculative_accept_chain8(const float* logits, const std::int32_t* drafts,
     QWR_HIP_CHECK(hipGetLastError());
 }
 
+// ---------------------------------------------------------------------------------------------
+// QWR_W20_TREEOPT (default OFF): exact deterministic point-mass tree verifiers.
+// Proposal contract for every column is q = delta_draft. Acceptance of candidate x against the
+// current target residual r is u < r(x) (q(x)=1); rejection replaces r by r conditioned on != x.
+// Because the proposal is a point mass, the emitted token marginal is exactly the target p:
+//   P(X=x) = P(accept x) + P(reject x) * P(residual draw = x) = r(x) + (1-r(x))*0 = r(x).
+// Sibling/chain columns are independent delta proposals in sequence, so no qpair is consumed.
+namespace {
+
+__device__ __forceinline__ float det_prob_excluding(const int* idx, const float* prob, int n,
+                                                     int ex1, int ex2, int ex3, int token) {
+    if (token == ex1 || token == ex2 || token == ex3) return 0.0f;
+    float denom = 0.0f;
+    float num   = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        const int id = idx[j];
+        if (id == ex1 || id == ex2 || id == ex3) continue;
+        const float p = prob[j];
+        if (!(p > 0.0f)) continue;
+        denom += p;
+        if (id == token) num = p;
+    }
+    return denom > 0.0f ? num / denom : 0.0f;
+}
+
+__device__ __forceinline__ int det_pick_residual(const int* idx, const float* prob, int n,
+                                                 int ex1, int ex2, int ex3, float u,
+                                                 int fallback) {
+    float mass = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        const int id = idx[j];
+        if (id == ex1 || id == ex2 || id == ex3) continue;
+        const float p = prob[j];
+        if (p > 0.0f) mass += p;
+    }
+    if (!(mass > 0.0f)) return fallback;
+    const float goal = u * mass;
+    float acc        = 0.0f;
+    int pick         = fallback;
+    for (int j = 0; j < n; ++j) {
+        const int id = idx[j];
+        if (id == ex1 || id == ex2 || id == ex3) continue;
+        const float p = prob[j];
+        if (!(p > 0.0f)) continue;
+        acc += p;
+        pick = id;
+        if (goal < acc) return pick;
+    }
+    return pick;
+}
+
+__launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree4_det_finalize_kernel(
+    const std::int32_t* drafts, const std::int32_t* base_position, std::int32_t* length,
+    std::int32_t* anchor, std::int32_t* licensed_tokens, std::int32_t* licensed_count,
+    std::int32_t* accepted, std::int32_t* branch_mode, const SamplingConfig* config,
+    std::int32_t num_tiles, std::int32_t cap, std::uint64_t rng_seed, std::int32_t use_seed,
+    SamplingWorkspace workspace) {
+    constexpr int kCols      = 4;
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int warp           = tid >> 5;
+    const int lane           = tid & 31;
+    const SamplingConfig cfg = *config;
+    __shared__ float cand_val[kSamplerCandidateCap];
+    __shared__ int cand_idx[kSamplerCandidateCap];
+    __shared__ float prob[kSamplerCandidateCap];
+    __shared__ int n_support;
+    __shared__ unsigned long long smem[kSamplerGroupBlock / 32][kSamplerCandidateCap];
+    __shared__ float sh_prob[kCols][kSamplerCandidateCap];
+    __shared__ int sh_idx[kCols][kSamplerCandidateCap];
+    __shared__ int sh_n[kCols];
+
+    for (int col = 0; col < kCols; ++col) {
+        __syncthreads();
+        unsigned long long top20 = 0ull;
+        for (int t = warp; t < num_tiles; t += kSamplerGroupBlock / 32) {
+            const unsigned long long cand =
+                (lane < cap) ? workspace.partial_keys[sampling_partial_offset(workspace, col, t,
+                                                                            lane)]
+                             : 0ull;
+            top20 = sampling_warp_merge_top20(top20, cand, lane);
+        }
+        if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
+        __syncthreads();
+        if (warp == 0) {
+            unsigned long long merged = (lane < kSamplerCandidateCap) ? smem[0][lane] : 0ull;
+#pragma unroll
+            for (int w = 1; w < kSamplerGroupBlock / 32; ++w) {
+                const unsigned long long cand = (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
+                merged                        = sampling_warp_merge_top20(merged, cand, lane);
+            }
+            if (lane < cap) {
+                cand_val[lane] = sampling_key_float(merged);
+                cand_idx[lane] = sampling_key_index(merged);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            spec_normalize_support_matched(cfg, cand_val, prob, &n_support, cap);
+            const int n = n_support < kSamplerCandidateCap ? n_support : kSamplerCandidateCap;
+            sh_n[col]   = n;
+            for (int j = 0; j < n; ++j) {
+                sh_idx[col][j]  = cand_idx[j];
+                sh_prob[col][j] = prob[j];
+            }
+        }
+    }
+    __syncthreads();
+    if (tid != 0) return;
+
+    const int L                   = *base_position;
+    const unsigned long long seed = use_seed != 0 ? rng_seed : cfg.seed;
+    const int da                  = drafts[0];  // slot 1: d0_a @ p0+1
+    const int d1                  = drafts[1];  // slot 2: d1_a @ p0+2
+    const int db                  = drafts[2];  // slot 3: d0_b @ p0+1
+    auto p_at = [&](int col, int id) {
+        const int n = sh_n[col];
+        for (int j = 0; j < n; ++j) {
+            if (sh_idx[col][j] == id) return sh_prob[col][j];
+        }
+        return 0.0f;
+    };
+
+    int a      = 0;
+    int branch = 0;
+    int term   = 0;
+    const float pa = p_at(0, da);
+    const float u0 = spec_uniform(seed, L, kSamplePurposeDecode);
+    if (u0 < pa) {
+        // Accept d0_a; test the chain continuation d1_a against p1 as a point-mass proposal.
+        a          = 1;
+        const float p1d = p_at(1, d1);
+        const float u1  = spec_uniform(seed, L + 1, kSamplePurposeDecode);
+        if (u1 < p1d) {
+            a    = 2;
+            term = spec_pick_bonus(sh_idx[2], sh_prob[2], sh_n[2],
+                                   spec_uniform(seed, L + 2, kSamplePurposeDecode));
+        } else {
+            term = det_pick_residual(sh_idx[1], sh_prob[1], sh_n[1], d1, -1, -1,
+                                     spec_uniform(seed, L + 1, kSamplePurposeSpeculativeCorrection),
+                                     sh_idx[1][sh_n[1] - 1]);
+        }
+    } else {
+        // Root residual p0 conditioned != d0_a; test sibling d0_b against it.
+        const float pb = det_prob_excluding(sh_idx[0], sh_prob[0], sh_n[0], da, -1, -1, db);
+        const float ub = spec_uniform(seed, L, kSamplePurposeSpeculativeAccept);
+        if (ub < pb) {
+            a      = 1;
+            branch = 1;
+            term   = spec_pick_bonus(sh_idx[3], sh_prob[3], sh_n[3],
+                                     spec_uniform(seed, L + 1, kSamplePurposeDecode));
+        } else {
+            a    = 0;
+            term = det_pick_residual(sh_idx[0], sh_prob[0], sh_n[0], da, db, -1,
+                                     spec_uniform(seed, L, kSamplePurposeSpeculativeCorrection),
+                                     sh_idx[0][sh_n[0] - 1]);
+        }
+    }
+
+    for (int i = 0; i < 4; ++i) licensed_tokens[i] = 0;
+    if (branch != 0) {
+        licensed_tokens[0] = db;
+        licensed_tokens[1] = term;
+    } else {
+        for (int i = 0; i < a; ++i) licensed_tokens[i] = drafts[i];
+        licensed_tokens[a] = term;
+    }
+    const int produced = a + 1;
+    *licensed_count    = produced;
+    *accepted          = a;
+    *anchor            = term;
+    *length += produced;
+    *branch_mode = branch;
+    if (cfg.token_counts != nullptr) {
+        for (int i = 0; i < produced; ++i) {
+            atomicAdd(&cfg.token_counts[licensed_tokens[i]], 1);
+        }
+    }
+}
+
+__launch_bounds__(kSamplerGroupBlock) __global__ void speculative_tree6_det_finalize_kernel(
+    const std::int32_t* drafts, const std::int32_t* base_position, std::int32_t* length,
+    std::int32_t* anchor, std::int32_t* licensed_tokens, std::int32_t* licensed_count,
+    std::int32_t* accepted, std::int32_t* branch_mode, const SamplingConfig* config,
+    std::int32_t num_tiles, std::int32_t cap, std::uint64_t rng_seed, std::int32_t use_seed,
+    SamplingWorkspace workspace) {
+    constexpr int kCols      = 6;
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int warp           = tid >> 5;
+    const int lane           = tid & 31;
+    const SamplingConfig cfg = *config;
+    __shared__ float cand_val[kSamplerCandidateCap];
+    __shared__ int cand_idx[kSamplerCandidateCap];
+    __shared__ float prob[kSamplerCandidateCap];
+    __shared__ int n_support;
+    __shared__ unsigned long long smem[kSamplerGroupBlock / 32][kSamplerCandidateCap];
+    __shared__ float sh_prob[kCols][kSamplerCandidateCap];
+    __shared__ int sh_idx[kCols][kSamplerCandidateCap];
+    __shared__ int sh_n[kCols];
+
+    for (int col = 0; col < kCols; ++col) {
+        __syncthreads();
+        unsigned long long top20 = 0ull;
+        for (int t = warp; t < num_tiles; t += kSamplerGroupBlock / 32) {
+            const unsigned long long cand =
+                (lane < cap) ? workspace.partial_keys[sampling_partial_offset(workspace, col, t,
+                                                                            lane)]
+                             : 0ull;
+            top20 = sampling_warp_merge_top20(top20, cand, lane);
+        }
+        if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
+        __syncthreads();
+        if (warp == 0) {
+            unsigned long long merged = (lane < kSamplerCandidateCap) ? smem[0][lane] : 0ull;
+#pragma unroll
+            for (int w = 1; w < kSamplerGroupBlock / 32; ++w) {
+                const unsigned long long cand = (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
+                merged                        = sampling_warp_merge_top20(merged, cand, lane);
+            }
+            if (lane < cap) {
+                cand_val[lane] = sampling_key_float(merged);
+                cand_idx[lane] = sampling_key_index(merged);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            spec_normalize_support_matched(cfg, cand_val, prob, &n_support, cap);
+            const int n = n_support < kSamplerCandidateCap ? n_support : kSamplerCandidateCap;
+            sh_n[col]   = n;
+            for (int j = 0; j < n; ++j) {
+                sh_idx[col][j]  = cand_idx[j];
+                sh_prob[col][j] = prob[j];
+            }
+        }
+    }
+    __syncthreads();
+    if (tid != 0) return;
+
+    const int L                   = *base_position;
+    const unsigned long long seed = use_seed != 0 ? rng_seed : cfg.seed;
+    const int da                  = drafts[0];  // slot 1: d0_a @ p0+1
+    const int d1                  = drafts[1];  // slot 2: d1_a @ p0+2
+    const int d2                  = drafts[2];  // slot 3: d2_a @ p0+3
+    const int db                  = drafts[3];  // slot 4: d0_b @ p0+1
+    const int dc                  = drafts[4];  // slot 5: d0_c @ p0+1
+    auto p_at = [&](int col, int id) {
+        const int n = sh_n[col];
+        for (int j = 0; j < n; ++j) {
+            if (sh_idx[col][j] == id) return sh_prob[col][j];
+        }
+        return 0.0f;
+    };
+
+    int a      = 0;
+    int branch = 0;
+    int term   = 0;
+    const float pa = p_at(0, da);
+    const float u0 = spec_uniform(seed, L, kSamplePurposeDecode);
+    if (u0 < pa) {
+        // Accept d0_a; run the deterministic chain d1_a -> d2_a with residual conditioning.
+        a          = 1;
+        const float u1 = spec_uniform(seed, L + 1, kSamplePurposeDecode);
+        if (u1 < p_at(1, d1)) {
+            a          = 2;
+            const float u2 = spec_uniform(seed, L + 2, kSamplePurposeDecode);
+            if (u2 < p_at(2, d2)) {
+                a    = 3;
+                term = spec_pick_bonus(sh_idx[3], sh_prob[3], sh_n[3],
+                                       spec_uniform(seed, L + 3, kSamplePurposeDecode));
+            } else {
+                term = det_pick_residual(sh_idx[2], sh_prob[2], sh_n[2], d2, -1, -1,
+                                         spec_uniform(seed, L + 2,
+                                                      kSamplePurposeSpeculativeCorrection),
+                                         sh_idx[2][sh_n[2] - 1]);
+            }
+        } else {
+            term = det_pick_residual(sh_idx[1], sh_prob[1], sh_n[1], d1, -1, -1,
+                                     spec_uniform(seed, L + 1, kSamplePurposeSpeculativeCorrection),
+                                     sh_idx[1][sh_n[1] - 1]);
+        }
+    } else {
+        // Root residual p0 conditioned != d0_a; deterministic sibling cascade d0_b then d0_c.
+        const float pb = det_prob_excluding(sh_idx[0], sh_prob[0], sh_n[0], da, -1, -1, db);
+        const float ub = spec_uniform(seed, L, kSamplePurposeSpeculativeAccept);
+        if (ub < pb) {
+            a      = 1;
+            branch = 1;
+            term   = spec_pick_bonus(sh_idx[4], sh_prob[4], sh_n[4],
+                                     spec_uniform(seed, L + 1, kSamplePurposeDecode));
+        } else {
+            const float pc =
+                det_prob_excluding(sh_idx[0], sh_prob[0], sh_n[0], da, db, -1, dc);
+            const float uc = spec_uniform(seed ^ 0x517cc1b727220a95ull, L,
+                                          kSamplePurposeSpeculativeAccept);
+            if (uc < pc) {
+                a      = 1;
+                branch = 2;
+                term   = spec_pick_bonus(sh_idx[5], sh_prob[5], sh_n[5],
+                                         spec_uniform(seed, L + 1, kSamplePurposeDecode));
+            } else {
+                a    = 0;
+                term = det_pick_residual(sh_idx[0], sh_prob[0], sh_n[0], da, db, dc,
+                                         spec_uniform(seed, L, kSamplePurposeSpeculativeCorrection),
+                                         sh_idx[0][sh_n[0] - 1]);
+            }
+        }
+    }
+
+    for (int i = 0; i < 6; ++i) licensed_tokens[i] = 0;
+    if (branch == 1) {
+        licensed_tokens[0] = db;
+        licensed_tokens[1] = term;
+    } else if (branch == 2) {
+        licensed_tokens[0] = dc;
+        licensed_tokens[1] = term;
+    } else {
+        for (int i = 0; i < a; ++i) licensed_tokens[i] = drafts[i];
+        licensed_tokens[a] = term;
+    }
+    const int produced = a + 1;
+    *licensed_count    = produced;
+    *accepted          = a;
+    *anchor            = term;
+    *length += produced;
+    *branch_mode = branch;
+    if (cfg.token_counts != nullptr) {
+        for (int i = 0; i < produced; ++i) {
+            atomicAdd(&cfg.token_counts[licensed_tokens[i]], 1);
+        }
+    }
+}
+
+}  // namespace
+
+void speculative_accept_tree4_det(const float* logits, const std::int32_t* drafts,
+                                  const std::int32_t* base_position, std::int32_t token_domain,
+                                  const SamplingConfig* config, std::int32_t* length,
+                                  std::int32_t* anchor, std::int32_t* licensed_tokens,
+                                  std::int32_t* licensed_count, std::int32_t* accepted,
+                                  std::int32_t* branch_mode, void* workspace,
+                                  std::size_t workspace_bytes, hipStream_t stream,
+                                  const SpeculativeSamplingOptions* options) {
+    if (drafts == nullptr || workspace == nullptr) {
+        throw std::invalid_argument("speculative_accept_tree4_det: null argument");
+    }
+    constexpr std::int32_t kCols = 4;
+    if (!sampler_route_ok(token_domain, kCols)) {
+        throw std::invalid_argument("speculative_accept_tree4_det: token domain out of range");
+    }
+    const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, kCols);
+    if (workspace_bytes < layout.bytes) {
+        throw std::invalid_argument("speculative_accept_tree4_det: workspace too small");
+    }
+    std::int32_t target_support = kSpecTargetSupport;
+    std::uint64_t rng_seed      = 0;
+    std::int32_t use_seed       = 0;
+    if (options != nullptr) {
+        if (options->target_support < 1 || options->target_support > kSpecTargetSupport) {
+            throw std::invalid_argument(
+                "speculative_accept_tree4_det: target_support must be in [1, kSpecTargetSupport]");
+        }
+        target_support = options->target_support;
+        use_seed       = options->use_seed != 0 ? 1 : 0;
+        rng_seed       = options->seed;
+    }
+    const std::int32_t partial_blocks = sampler_partial_blocks(token_domain);
+    const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
+    const SamplingWorkspace scratch   = layout.bind(workspace);
+    const std::int32_t cap            = target_support < token_domain ? target_support : token_domain;
+    if ((token_domain % 4) == 0 && (reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u) {
+        speculative_tree4_partial_f4_kernel<<<dim3(static_cast<unsigned int>(num_tiles), 4u),
+                                              kSamplerBlock, 0, stream>>>(
+            logits, drafts, config, token_domain, num_tiles, target_support, scratch, true);
+        QWR_HIP_CHECK(hipGetLastError());
+    } else {
+        const dim3 grid3(static_cast<unsigned int>(num_tiles), 3u);
+        speculative_sampling_partial_topk_kernel<<<grid3, kSamplerBlock, 0, stream>>>(
+            logits, drafts, nullptr, config, token_domain, token_domain, 3, num_tiles, 1,
+            target_support, scratch, false);
+        QWR_HIP_CHECK(hipGetLastError());
+        SamplingWorkspace scratch3 = scratch;
+        scratch3.partial_keys +=
+            std::size_t(3) * kSamplerCandidateCap * static_cast<std::size_t>(scratch.partial_stride);
+        speculative_sampling_partial_topk_kernel<<<dim3(static_cast<unsigned int>(num_tiles), 1u),
+                                                   kSamplerBlock, 0, stream>>>(
+            logits + std::size_t(3) * std::size_t(token_domain), drafts + 2, nullptr, config,
+            token_domain, token_domain, 3, num_tiles, 1, target_support, scratch3, true);
+        QWR_HIP_CHECK(hipGetLastError());
+    }
+    speculative_tree4_det_finalize_kernel<<<1, kSamplerGroupBlock, 0, stream>>>(
+        drafts, base_position, length, anchor, licensed_tokens, licensed_count, accepted,
+        branch_mode, config, num_tiles, cap, rng_seed, use_seed, scratch);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void speculative_accept_tree6_det(const float* logits, const std::int32_t* drafts,
+                                  const std::int32_t* base_position, std::int32_t token_domain,
+                                  const SamplingConfig* config, std::int32_t* length,
+                                  std::int32_t* anchor, std::int32_t* licensed_tokens,
+                                  std::int32_t* licensed_count, std::int32_t* accepted,
+                                  std::int32_t* branch_mode, void* workspace,
+                                  std::size_t workspace_bytes, hipStream_t stream,
+                                  const SpeculativeSamplingOptions* options) {
+    if (drafts == nullptr || workspace == nullptr) {
+        throw std::invalid_argument("speculative_accept_tree6_det: null argument");
+    }
+    constexpr std::int32_t kCols = 6;
+    if (!sampler_route_ok(token_domain, kCols)) {
+        throw std::invalid_argument("speculative_accept_tree6_det: token domain out of range");
+    }
+    const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, kCols);
+    if (workspace_bytes < layout.bytes) {
+        throw std::invalid_argument("speculative_accept_tree6_det: workspace too small");
+    }
+    std::int32_t target_support = kSpecTargetSupport;
+    std::uint64_t rng_seed      = 0;
+    std::int32_t use_seed       = 0;
+    if (options != nullptr) {
+        if (options->target_support < 1 || options->target_support > kSpecTargetSupport) {
+            throw std::invalid_argument(
+                "speculative_accept_tree6_det: target_support must be in [1, kSpecTargetSupport]");
+        }
+        target_support = options->target_support;
+        use_seed       = options->use_seed != 0 ? 1 : 0;
+        rng_seed       = options->seed;
+    }
+    const std::int32_t partial_blocks = sampler_partial_blocks(token_domain);
+    const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
+    const SamplingWorkspace scratch   = layout.bind(workspace);
+    const std::int32_t cap            = target_support < token_domain ? target_support : token_domain;
+    speculative_tree6_partial_f4_kernel<<<dim3(static_cast<unsigned int>(num_tiles), 6u),
+                                          kSamplerBlock, 0, stream>>>(
+        logits, drafts, config, token_domain, num_tiles, target_support, scratch);
+    QWR_HIP_CHECK(hipGetLastError());
+    speculative_tree6_det_finalize_kernel<<<1, kSamplerGroupBlock, 0, stream>>>(
+        drafts, base_position, length, anchor, licensed_tokens, licensed_count, accepted,
+        branch_mode, config, num_tiles, cap, rng_seed, use_seed, scratch);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
 }  // namespace qwr::kernels

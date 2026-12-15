@@ -71,6 +71,15 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     }
     // QWR_W18_WILDCARD=1 (default OFF): opt-in exact leftover-tail sibling proposal for tree4.
     wildcard_ = env_flag("QWR_W18_WILDCARD");
+    // QWR_W20_TREEOPT=1 (default OFF): deterministic point-mass tree proposal/verification for the
+    // sampled MTP tree4/tree6 banks. QWR_W20_TREEOPT_LOOKUP=0 disables the context bigram candidate.
+    treeopt_ = env_flag("QWR_W20_TREEOPT");
+    if (const char* v = std::getenv("QWR_W20_TREEOPT_LOOKUP")) {
+        treeopt_lookup_ = std::atoi(v) != 0;
+    } else {
+        treeopt_lookup_ = true;
+    }
+    if (treeopt_) treeopt_lookup_dev_ = DeviceBuffer(sizeof(TreeoptLookup));
     if (mtp_ && !env_flag("QWR_MTP")) {
         throw std::invalid_argument("StepRunner: MTP drafting requires QWR_MTP=1");
     }
@@ -223,6 +232,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     }
     dev_ = DeviceBuffer(l.total);
     dev_.fill(0);
+    if (treeopt_lookup_dev_.p != nullptr) treeopt_lookup_dev_.fill(0);
     auto* b       = static_cast<unsigned char*>(dev_.p);
     in_dev_       = reinterpret_cast<StepInDev*>(b + l.in);
     out_dev_      = reinterpret_cast<StepOutDev*>(b + l.out);
@@ -648,7 +658,14 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
                                 &out_dev_->mtp_drafts[chained], &scratch_->ar_token[chained],
                                 &dists_->next[chained], s);
     }
-    if (tree6_prod && offered >= 5) {
+    const bool treeopt_active = treeopt_ && tree_prod;
+    if (treeopt_active) {
+        const TreeoptLookup* lookup =
+            (treeopt_lookup_ && treeopt_lookup_dev_.p != nullptr)
+                ? static_cast<const TreeoptLookup*>(treeopt_lookup_dev_.p)
+                : nullptr;
+        step_treeopt_siblings(scratch_, out_dev_, lookup, tree6_prod, s);
+    } else if (tree6_prod && offered >= 5) {
         step_tree6_siblings_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
                                    &scratch_->bridge_pos, config_dev_, &out_dev_->mtp_drafts[3],
                                    &out_dev_->mtp_drafts[4], s);
@@ -687,6 +704,33 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
 
 // Diagnostic sampled runs only. Snapshot before the next projection reuses ws.logits.
 // Four target rows plus the root and continuation proposals share this buffer.
+void StepRunner::update_treeopt_lookup(std::int32_t extra_anchor, hipStream_t s) {
+    if (!treeopt_ || !treeopt_lookup_ || treeopt_lookup_dev_.p == nullptr) return;
+    TreeoptLookup table{};
+    const auto& hist = rt_.recent_tokens();
+    int32_t ctx[513];
+    std::size_t n = hist.size();
+    if (n > 512) n = 512;
+    if (n > 0)
+        std::memcpy(ctx, hist.data() + (hist.size() - n), n * sizeof(int32_t));
+    if (extra_anchor >= 0 && (n == 0 || ctx[n - 1] != extra_anchor)) ctx[n++] = extra_anchor;
+    int count = 0;
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+        if (count == 128) {
+            std::memmove(table.keys, table.keys + 1, 127 * sizeof(int32_t));
+            std::memmove(table.vals, table.vals + 1, 127 * sizeof(int32_t));
+            count = 127;
+        }
+        table.keys[count] = ctx[i];
+        table.vals[count] = ctx[i + 1];
+        ++count;
+    }
+    table.n = count;
+    (void)s;
+    QWR_HIP_CHECK(hipMemcpy(treeopt_lookup_dev_.p, &table, sizeof(TreeoptLookup),
+                            hipMemcpyHostToDevice));
+}
+
 void StepRunner::audit_copy(const float* logits, int row, int n, hipStream_t s) {
     if (audit_.p)
         QWR_HIP_CHECK(hipMemcpyAsync(static_cast<float*>(audit_.p) + row * dims::kVocab,
@@ -820,9 +864,11 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
     const bool use_det_root =
         slot == 0 && sampled_dflash_ &&
         ((pair_root_ && tree4_ && mtp_k_ == 3) || (triple6 && tree6_ && mtp_k_ == 5));
+    const std::int32_t treeopt_mode =
+        (treeopt_ && sampled_dflash_ && (tree4_ || tree6_)) ? (tree6_ ? 6 : 4) : 0;
     step_greedy_draft_advance(ws.logits, dv, nullptr, src_hidden, dst_hidden, out_dev_,
                               scratch_, dist, slot, s, dcfg, position,
-                              /*force_sampled=*/true, use_det_root);
+                              /*force_sampled=*/true, use_det_root, treeopt_mode);
 }
 
 void StepRunner::enqueue_sampled_accept(std::int32_t T, hipStream_t s) {
@@ -937,18 +983,33 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
             // the only non-greedy verify that licenses draft tokens.
             if (tree6_step) {
                 const k::SpeculativeSamplingOptions tree_opts{1, k::kSpecTargetSupport};
-                k::speculative_accept_tree6(ws.logits, in_dev_->drafts, &in_dev_->positions[0],
-                                            dims::kVocab, config_dev_, &out_dev_->length,
-                                            &out_dev_->anchor, out_dev_->licensed,
-                                            &out_dev_->licensed_count, &out_dev_->accepted,
-                                            &scratch_->branch_mode, ws.accept_ws,
-                                            ws.accept_ws_bytes, s, dists_->bridge, &tree_opts);
+                if (treeopt_) {
+                    k::speculative_accept_tree6_det(
+                        ws.logits, in_dev_->drafts, &in_dev_->positions[0], dims::kVocab,
+                        config_dev_, &out_dev_->length, &out_dev_->anchor, out_dev_->licensed,
+                        &out_dev_->licensed_count, &out_dev_->accepted, &scratch_->branch_mode,
+                        ws.accept_ws, ws.accept_ws_bytes, s, &tree_opts);
+                } else {
+                    k::speculative_accept_tree6(ws.logits, in_dev_->drafts,
+                                                &in_dev_->positions[0], dims::kVocab, config_dev_,
+                                                &out_dev_->length, &out_dev_->anchor,
+                                                out_dev_->licensed, &out_dev_->licensed_count,
+                                                &out_dev_->accepted, &scratch_->branch_mode,
+                                                ws.accept_ws, ws.accept_ws_bytes, s, dists_->bridge,
+                                                &tree_opts);
+                }
                 step_set_gdn_commit(out_dev_, st.gdn_control(), s);
             } else if (tree4_step) {
                 // QWR_MTP_TREE4: drafts = [d0_a, d1_a, d0_b]; qpair[0] = q0 (d0_a and the sibling
                 // d0_b were drawn from it), qpair[1] = the slot-1 continuation distribution.
                 const k::SpeculativeSamplingOptions tree_opts{1, k::kSpecTargetSupport};
-                if (wildcard_) {
+                if (treeopt_) {
+                    k::speculative_accept_tree4_det(
+                        ws.logits, in_dev_->drafts, &in_dev_->positions[0], dims::kVocab,
+                        config_dev_, &out_dev_->length, &out_dev_->anchor, out_dev_->licensed,
+                        &out_dev_->licensed_count, &out_dev_->accepted, &scratch_->branch_mode,
+                        ws.accept_ws, ws.accept_ws_bytes, s, &tree_opts);
+                } else if (wildcard_) {
                     // QWR_W18_WILDCARD: qpair[2] carries the flattened leftover-tail sibling
                     // proposal q_s drawn by step_w18_leftover_sibling_sample.
                     k::speculative_accept_tree4_w18(
@@ -1168,6 +1229,7 @@ StepResult StepRunner::first_token(std::int32_t length) {
     const bool draft_dflash = dflash_ && rt_.options().max_context - rt_.position() >= 1;
     const bool draft        = draft_mtp || draft_dflash;
     if (draft_mtp) {
+        update_treeopt_lookup(-1, s);
         QWR_HIP_CHECK(hipMemcpyAsync(x_ar_, x_last, sizeof(float) * dims::kStreamHidden,
                                      hipMemcpyDeviceToDevice, s));
         enqueue_mtp(1, x_ar_, s, /*transition_done=*/false);
@@ -1363,6 +1425,7 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
         rt_.note_dflash_tokens(std::span<const std::int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
     }
+    if (treeopt_ && mtp_ && draft) update_treeopt_lookup(anchor, s);
     if (graph) graph_slot->launch(s);
     else enqueue_step(T, s, draft);
     const auto t_launch = std::chrono::steady_clock::now();

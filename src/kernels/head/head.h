@@ -265,6 +265,29 @@ void speculative_accept_tree6(const float* logits, const std::int32_t* drafts,
                               const DraftDistribution* qpair,
                               const SpeculativeSamplingOptions* options = nullptr);
 
+// QWR_W20_TREEOPT (default OFF): exact deterministic point-mass sequential verifiers.
+// Every draft column is verified as a point-mass proposal q = delta_draft: accept with probability
+// p_res(draft), reject updates p_res = p_res conditioned on token != draft. The emitted token
+// marginal is exactly p and sibling/continuation columns need no exported qpair.
+// tree4 slots: [0=anchor, 1=d0_a(p0+1), 2=d1_a(p0+2), 3=d0_b(p0+1)]; drafts=[d0_a,d1_a,d0_b].
+// tree6 slots: [0=anchor, 1=d0_a, 2=d1_a, 3=d2_a, 4=d0_b, 5=d0_c]; drafts=[d0_a,d1_a,d2_a,d0_b,d0_c].
+void speculative_accept_tree4_det(const float* logits, const std::int32_t* drafts,
+                                  const std::int32_t* base_position, std::int32_t token_domain,
+                                  const SamplingConfig* config, std::int32_t* length,
+                                  std::int32_t* anchor, std::int32_t* licensed_tokens,
+                                  std::int32_t* licensed_count, std::int32_t* accepted,
+                                  std::int32_t* branch_mode, void* workspace,
+                                  std::size_t workspace_bytes, hipStream_t stream,
+                                  const SpeculativeSamplingOptions* options = nullptr);
+void speculative_accept_tree6_det(const float* logits, const std::int32_t* drafts,
+                                  const std::int32_t* base_position, std::int32_t token_domain,
+                                  const SamplingConfig* config, std::int32_t* length,
+                                  std::int32_t* anchor, std::int32_t* licensed_tokens,
+                                  std::int32_t* licensed_count, std::int32_t* accepted,
+                                  std::int32_t* branch_mode, void* workspace,
+                                  std::size_t workspace_bytes, hipStream_t stream,
+                                  const SpeculativeSamplingOptions* options = nullptr);
+
 // QWR_W20_CHAIN4 (default OFF): exact linear T=4 chain verifier. Slots: [0=anchor(p0),
 // 1=d0(p0+1), 2=d1(p0+2), 3=d2(p0+3)]; drafts = [d0, d1, d2], qpair = [q0, q1, q2].
 // The accept/residual walk is exactly TREE6's branch-A chain logic with no sibling tests.

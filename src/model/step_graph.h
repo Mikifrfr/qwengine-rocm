@@ -168,6 +168,12 @@ private:
     // QWR_W18_WILDCARD=1 (default OFF): exact leftover-tail sibling proposal for tree4. The sibling
     // is drawn from the flattened tail of q0 excluding d0_a and its q_s snapshot replaces qpair[2].
     bool wildcard_ = false;
+    // QWR_W20_TREEOPT=1 (default OFF): deterministic point-mass tree verifier. Root candidates are
+    // the raw MTP draft top-1/top-2/top-3 (optionally a context bigram lookup candidate replaces the
+    // third root sibling) and chain continuations are raw top-1 of the next MTP draft layers.
+    bool treeopt_ = false;
+    bool treeopt_lookup_ = true;
+    DeviceBuffer treeopt_lookup_dev_;  // device copy of the proposal-only bigram table
     std::int32_t dflash_slots_ = kernels::kDflashDraftSlots;
     // QWR_W12_MOON_SHORTHEAD=1 keeps the target verify on the full dims::kVocab head but runs the
     // draft-only lm_head over the first `draft_vocab_` rows (QWR_DRAFT_VOCAB, default 32768, rounded
@@ -205,6 +211,7 @@ private:
     MappedHostBuffer trace_;
     DeviceBuffer audit_;
     int audit_cols_[2] = {};
+    void update_treeopt_lookup(std::int32_t extra_anchor, hipStream_t s);
     void audit_copy(const float* logits, int row, int n, hipStream_t s);
     void audit_dump(int T, bool draft);
     int ticks_per_ms_ = 0;

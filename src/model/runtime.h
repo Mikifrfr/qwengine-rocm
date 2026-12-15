@@ -114,6 +114,11 @@ public:
     void sync_ple_rows(std::int32_t T, hipStream_t s);
     [[nodiscard]] std::int32_t position() const noexcept { return position_; }
     [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
+    // QWR_W20_TREEOPT: bounded recent token history (prompt + committed tokens) for proposal-only
+    // context bigram lookup. Never part of the sampling/verification contract.
+    [[nodiscard]] const std::vector<std::int32_t>& recent_tokens() const noexcept {
+        return recent_tokens_;
+    }
 
     void prefill(std::span<const std::int32_t> tokens, const PrefillHooks* hooks = nullptr,
                  std::optional<std::int32_t> next_token = std::nullopt);
@@ -155,6 +160,8 @@ private:
     std::unique_ptr<PinnedHostBuffer> input_staging_;
     std::unique_ptr<Forward> forward_;
     io::NgramHistory history_{};
+    std::vector<std::int32_t> recent_tokens_{};
+    void note_recent_tokens(std::span<const std::int32_t> tokens);
     std::int32_t position_  = 0;
     std::int32_t last_rows_ = 0;
     std::uint32_t seq_      = 0;

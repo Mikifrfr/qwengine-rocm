@@ -62,11 +62,22 @@ struct alignas(16) StepScratch {
     // accepted-row index is 3 (not `accepted`) on branch B.
     std::int32_t branch_mode;
     std::int32_t tree_pad;
+    // QWR_W20_TREEOPT (default OFF): raw draft-top-20 runner-up token ids saved by the slot-0
+    // draft selector for the deterministic root sibling columns.
+    std::int32_t treeopt_sibs[4];
     // Contiguous drafter positions (p0 + t) for a tree round. The target's tree layout duplicates
     // position p0+1 for slot 3, which the MTP layer's own KV append and indexer cannot express
     // (both assume positions[t] = positions[0] + t), so the drafter batch is laid out
     // consecutively; only the draft proposal (never the emitted stream) sees that layout.
     std::int32_t mtp_positions[kStepMaxTokens];
+};
+
+// QWR_W20_TREEOPT proposal-only context bigram table (device resident, updated before each step).
+struct alignas(16) TreeoptLookup {
+    std::int32_t n;
+    std::int32_t pad[3];
+    std::int32_t keys[128];
+    std::int32_t vals[128];
 };
 
 struct alignas(16) StepDraftDists {
@@ -609,7 +620,14 @@ void step_greedy_draft_advance(const float* logits, std::int32_t vocab, const st
                                std::int32_t slot, hipStream_t s,
                                const kernels::SamplingConfig* config = nullptr,
                                const std::int32_t* position = nullptr,
-                               bool force_sampled = false, bool pair_root = false);
+                               bool force_sampled = false, bool pair_root = false,
+                               std::int32_t treeopt_mode = 0);
+
+// QWR_W20_TREEOPT (default OFF): place deterministic root sibling candidates for tree4/tree6.
+// tree6: drafts[3] = raw q0 runner-up, drafts[4] = deterministic bigram-lookup candidate when it
+// is distinct from drafts[0..3] (fallback raw q0 third); tree4: drafts[2] = raw q0 runner-up.
+void step_treeopt_siblings(const StepScratch* scratch, StepOutDev* out,
+                           const TreeoptLookup* lookup, bool tree6, hipStream_t s);
 
 // Sampled T=1 decode (temperature > 0): top-20 exact, min-p/top-p, counter RNG. One workgroup.
 void step_sample(const float* logits, std::int32_t vocab, const kernels::SamplingConfig* config,
