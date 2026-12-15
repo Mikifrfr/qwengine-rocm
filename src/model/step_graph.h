@@ -156,6 +156,11 @@ private:
     // copied to that same distribution, so the exact chain6 verifier stays exact. Default 5 keeps
     // the full 5-layer chain byte-identical.
     std::int32_t chain6_tail_ = 5;
+    // QWR_W20_CHAIN8=1 (default OFF): exact T=8 linear depth-7 native MTP chain. Slots
+    // [0=anchor@p0, 1=d0@p0+1, ..., 7=d6@p0+7] are one causal chain (no sibling fork). Seven
+    // sequential sampled MTP layers produce d0..d6; the target verify runs linear T=8 kernels and
+    // the exact chain8 verifier over drafts[0..6] with all seven bridge q snapshots; mtp_k_ becomes 7.
+    bool chain8_ = false;
     // QWR_W18_WILDCARD=1 (default OFF): exact leftover-tail sibling proposal for tree4. The sibling
     // is drawn from the flattened tail of q0 excluding d0_a and its q_s snapshot replaces qpair[2].
     bool wildcard_ = false;
