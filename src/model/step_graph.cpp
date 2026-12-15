@@ -134,6 +134,13 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
                 if (draft_vocab_ && (mode == 1 || mode == 2)) bands_ = mode;
             }
             mtp_k_ = 3;
+        } else if (env_flag("QWR_W20_CHAIN4")) {
+            // QWR_W20_CHAIN4=1 (default OFF): exact T=4 linear depth-3 chain. Unlike TREE4/6 there
+            // is no sibling fork: the three drafts are produced by three sequential sampled MTP
+            // layers, the verify forward stays on the linear T=4 kernels (step_tree4_verify false),
+            // and the generic exact sampled chain verifier consumes drafts[0..2] + bridge q[0..2].
+            chain4_ = true;
+            mtp_k_ = 3;
         }
     }
     if (dflash_ && env_flag("QWR_SUP10_DFLASH_TURBO")) {
@@ -421,10 +428,15 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     // separate, already-fused path).
     const bool tree4_prod = tree4_ && sampled_dflash_;
     const bool tree6_prod = tree6_ && sampled_dflash_;
+    const bool chain4_prod = chain4_ && sampled_dflash_;
     const bool tree_prod  = tree4_prod || tree6_prod;
     const bool mtp_tree   = (tree4_prod && T == 4) || (tree6_prod && T == 6);
+    // QWR_W20_CHAIN4: the T=4 linear chain reuses the tree-style MTP transition/select row path
+    // (branch_mode stays 0, so it selects the accepted row of the linear chain), while the MTP
+    // layer KV prep and the target verify both stay on the plain linear path (no tree flag).
+    const bool mtp_tree_state = mtp_tree || (chain4_prod && T == 4);
     if (!transition_done) {
-        step_mtp_transition(in_dev_, out_dev_, T, scratch_, s, mtp_tree);
+        step_mtp_transition(in_dev_, out_dev_, T, scratch_, s, mtp_tree_state);
     }
     // Draft i is the target of the MTP layer state at bridge_pos+i. The layer at bridge_pos
     // consumes the accepted target hidden + next-token embedding; each following layer consumes
@@ -461,7 +473,7 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
                                 stage ? cache.ring : nullptr, stage ? cache.block_keys : nullptr);
         }
         step_select_mtp_qsa(ws.q, ws.q_stage, dims::kQsaQProjRows, ws.q_idx, ws.inj, ws.X_mtp,
-                            out_dev_, x_ar_, s, mtp_tree, scratch_, T == 6 ? 4 : 3);
+                            out_dev_, x_ar_, s, mtp_tree_state, scratch_, T == 6 ? 4 : 3);
         StepIo single;
         single.T         = 1;
         single.positions = &scratch_->bridge_pos;
@@ -474,6 +486,7 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         tick(7, s);
     }
     // TREE4 chains 2 slots (0, 1) + 1 sibling; TREE6 chains 3 slots (0, 1, 2) + 2 siblings.
+    // CHAIN4 (tree4_prod/tree6_prod false) chains all offered = 3 slots sequentially (0, 1, 2).
     const std::int32_t chained =
         tree6_prod ? std::min<std::int32_t>(offered, 3)
                    : (tree4_prod ? std::min<std::int32_t>(offered, 2) : offered);
@@ -625,7 +638,7 @@ void StepRunner::draft_and_advance(const std::int32_t* position, std::int32_t sl
         return *end == '\0' && n >= 128 && n < dims::kVocab && n % 128 == 0
                    ? static_cast<int>(n) : 0;
     }();
-    const bool widen_root = slot == 0 && (tree4_ || tree6_) && sampled_dflash_ &&
+    const bool widen_root = slot == 0 && (tree4_ || tree6_ || chain4_) && sampled_dflash_ &&
                             draft_vocab_ > 0 && root_cols > draft_vocab_;
     const std::int32_t dv = bands_ && sampled_dflash_ ? band_columns(slot)
                             : widen_root ? root_cols : (draft_vocab_ > 0 ? draft_vocab_ : dims::kVocab);
@@ -804,6 +817,8 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
                 }
                 step_set_gdn_commit(out_dev_, st.gdn_control(), s);
             } else {
+                // Plain linear exact chain (incl. QWR_W20_CHAIN4 k=3 at T=4): consumes drafts[0..k)
+                // against bridge q[0..k) and the linear round-local penalty overlay.
                 enqueue_sampled_accept(T, s);
             }
         } else {
@@ -1001,8 +1016,13 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
                              k_in >= 2 && rt_.options().max_context - p0 - 4 >= mtp_k_;
     const bool tree6_round = tree6_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 5 &&
                              k_in >= 3 && rt_.options().max_context - p0 - 6 >= mtp_k_;
-    const bool tree_round  = tree4_round || tree6_round;
-    const std::int32_t k   = tree6_round ? 5 : (tree4_round ? 3 : k_in);
+    // QWR_W20_CHAIN4: re-offered chain verifies all three linear drafts at T=4. Unlike TREE4/6 the
+    // columns stay a plain linear chain (positions p0..p0+3, linear PLE/GDN/QSA/fold, no fork).
+    const bool chain4_round = chain4_ && sampled_dflash_ && mtp_drafts && last_mtp_count_ == 3 &&
+                              k_in >= 2 && rt_.options().max_context - p0 - 4 >= mtp_k_;
+    const bool tree_round  = tree4_round || tree6_round || chain4_round;
+    const std::int32_t k =
+        tree6_round ? 5 : ((tree4_round || chain4_round) ? 3 : k_in);
     const std::int32_t T   = k + 1;
     if (T > dims::kMaxGraphWidth) throw std::invalid_argument("step: too many drafts");
     if (T > rt_.options().max_context - p0) {
