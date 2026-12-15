@@ -5,8 +5,12 @@
 #include "core/model_dims.h"
 #include "kernels/dflash/dflash.h"
 #include "kernels/exl3/exl3.h"
+#include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/moe/moe.h"
+#include "kernels/ple/ple.h"
+#include "kernels/qsa/qsa.h"
+#include "model/forward.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
 
@@ -21,6 +25,8 @@
 #include <cstring>
 #include <filesystem>
 #include <hip/hip_runtime.h>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -35,6 +41,362 @@ std::string arg_value(int argc, char** argv, int& i, const char* name) {
         std::exit(2);
     }
     return argv[++i];
+}
+bool env_flag_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+int env_int_or(const char* name, int fallback) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    return std::atoi(v);
+}
+void hip_ok(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
+    }
+}
+
+// QWR_BENCH_TSWEEP=1: synthetic verification-forward T-sweep in the real Forward/ModelState.
+// One synthetic sequence is prefilled to (ctx - reserve), snapshotted, and each T restores that
+// state and appends/commits KV+GDN+PLE state at sequential positions. Phase ticks reuse the
+// existing StepIo.phase_ticks 6-marker/layer layout of exl3_layer (wall_clock64, no host sync).
+// QWR_BENCH_TSWEEP_WARMUP (default 3) and QWR_BENCH_TSWEEP_ROUNDS (default 5) tune the rounds.
+struct TsweepRow {
+    int T = 0;
+    double fwd = 0, embed = 0, layers = 0, mix = 0, lm = 0, head = 0, total = 0, fold = 0;
+    double ple = 0, gr1 = 0, attn = 0, qsa = 0, gdn = 0, gr2 = 0, moe = 0, phase_sum = 0;
+};
+
+int run_tsweep(qwr::model::ModelRuntime& rt) {
+    namespace k = qwr::kernels;
+    using qwr::model::Pass;
+    using qwr::model::StepIo;
+    const std::int32_t ctx = rt.options().max_context;
+    const int warmup  = std::max(1, env_int_or("QWR_BENCH_TSWEEP_WARMUP", 3));
+    const int rounds  = std::max(1, env_int_or("QWR_BENCH_TSWEEP_ROUNDS", 5));
+    const int32_t Ts[] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16};
+    const int32_t max_t = 16;
+    const int32_t reserve = ((warmup + rounds) * max_t + 511) / 512 * 512;
+    if (reserve >= ctx) throw std::runtime_error("tsweep: --ctx too small for warmup+measured rounds");
+    const int32_t prefill_tokens = ctx - reserve;
+    auto token_at = [](std::int32_t pos) { return 1000 + (pos * 37) % 4000; };
+    hipStream_t s = rt.stream();
+    int rate = 0;
+    if (hipDeviceGetAttribute(&rate, hipDeviceAttributeWallClockRate, 0) != hipSuccess || rate <= 0)
+        rate = 100000;
+    std::printf("[tsweep] ctx=%d prefill=%d exl3=%d warmup=%d measured=%d ticks_per_ms=%d\n",
+                ctx, prefill_tokens, rt.has_exl3() ? 1 : 0, warmup, rounds, rate);
+    std::fflush(stdout);
+    if (prefill_tokens > 0) {
+        std::vector<std::int32_t> prompt(static_cast<std::size_t>(prefill_tokens), 0);
+        for (std::int32_t i = 0; i < prefill_tokens; ++i) prompt[std::size_t(i)] = token_at(i);
+        const double t0 = now_s();
+        rt.prefill(prompt);
+        const double dt = now_s() - t0;
+        std::printf("[tsweep] prefill %d tokens in %.2f s (%.1f tok/s), pos=%d\n",
+                    prefill_tokens, dt, double(prefill_tokens) / std::max(1e-9, dt), rt.position());
+        std::fflush(stdout);
+    }
+    const auto saved_hist = rt.ngram_history();
+    const std::int32_t base_pos = rt.position();
+    const std::size_t snap_bytes = rt.snapshot_bytes();
+    std::vector<std::uint8_t> snap(snap_bytes);
+    rt.snapshot_to(snap.data());
+    const std::size_t kMarkers = std::size_t(qwr::dims::kLayers) * 6;
+    qwr::DeviceBuffer ticks_dev(kMarkers * sizeof(std::uint64_t));
+    ticks_dev.fill(0);
+    qwr::DeviceBuffer commit_dev(sizeof(std::int32_t) + 16);
+    qwr::PinnedHostBuffer stage_tok(sizeof(std::int32_t) * 16);
+    qwr::PinnedHostBuffer stage_pos(sizeof(std::int32_t) * 16);
+    qwr::PinnedHostBuffer meta_buf(64);
+    hipEvent_t ev[6] = {};
+    for (int i = 0; i < 6; ++i) hip_ok(hipEventCreate(&ev[i]), "tsweep event create");
+    const double tick_ms = 1.0 / double(rate);
+    std::vector<std::uint64_t> ticks_host(kMarkers);
+    std::vector<TsweepRow> rows;
+    rows.reserve(sizeof(Ts) / sizeof(Ts[0]));
+    for (const std::int32_t T : Ts) {
+        rt.restore_from(snap.data(), base_pos, saved_hist);
+        TsweepRow row;
+        row.T = T;
+        const int total_rounds = warmup + rounds;
+        for (int r = 0; r < total_rounds; ++r) {
+            const std::int32_t p0 = rt.position();
+            auto* tok_h = static_cast<std::int32_t*>(stage_tok.data());
+            auto* pos_h = static_cast<std::int32_t*>(stage_pos.data());
+            for (int t = 0; t < T; ++t) {
+                tok_h[t] = token_at(p0 + t);
+                pos_h[t] = p0 + t;
+            }
+            auto& ws = rt.ws();
+            const bool has_ple = rt.has_ple();
+            if (has_ple) {
+                rt.ple_store().gather_tokens(tok_h, T, rt.ngram_history(), rt.ple_staging_host());
+            }
+            hip_ok(hipMemcpyAsync(ws.tokens, tok_h, sizeof(std::int32_t) * std::size_t(T),
+                                  hipMemcpyHostToDevice, s), "tsweep token copy");
+            hip_ok(hipMemcpyAsync(ws.positions, pos_h, sizeof(std::int32_t) * std::size_t(T),
+                                  hipMemcpyHostToDevice, s), "tsweep pos copy");
+            if (has_ple) rt.sync_ple_rows(T, s);
+            StepIo io;
+            io.T = T;
+            io.tokens = ws.tokens;
+            io.positions = ws.positions;
+            io.pass = (T == 1) ? Pass::Decode : Pass::Verify;
+            io.last_position = p0 + T - 1;
+            io.ple_prev1 = rt.ngram_history().prev1;
+            io.ple_prev2 = rt.ngram_history().prev2;
+            if (rt.has_exl3()) io.phase_ticks = static_cast<std::uint64_t*>(ticks_dev.p);
+            hip_ok(hipEventRecord(ev[0], s), "tsweep ev0");
+            rt.forward().embed(io, s);
+            hip_ok(hipEventRecord(ev[1], s), "tsweep ev1");
+            rt.forward().all_layers(io, s);
+            hip_ok(hipEventRecord(ev[2], s), "tsweep ev2");
+            rt.forward().final_mixer_auto(ws.X, T, ws.mix_bf16, s);
+            hip_ok(hipEventRecord(ev[3], s), "tsweep ev3");
+            rt.forward().lm_head(ws.mix_bf16, T, ws.logits, s);
+            hip_ok(hipEventRecord(ev[4], s), "tsweep ev4");
+            if (T >= 2) {
+                // Verify path stages GDN/PLE records; commit all T columns into the state.
+                k::GdnStepControl ctrl{0, 0, T, 0};
+                auto* meta = static_cast<unsigned char*>(meta_buf.data());
+                std::memset(meta, 0, 64);
+                std::memcpy(meta, &ctrl, sizeof(ctrl));
+                std::int32_t nc = T;
+                std::memcpy(meta + 32, &nc, sizeof(nc));
+                hip_ok(hipMemcpyAsync(rt.state().gdn_control(), meta, sizeof(ctrl),
+                                      hipMemcpyHostToDevice, s), "tsweep ctrl copy");
+                hip_ok(hipMemcpyAsync(commit_dev.p, meta + 32, sizeof(nc), hipMemcpyHostToDevice, s),
+                       "tsweep commit copy");
+                k::gdn_fold(rt.state().gdn_pool(), rt.state().gdn_records(),
+                            rt.state().gdn_control(), T, s);
+                if (has_ple) {
+                    k::ple_fold(rt.state().ple_conv_state(), ws.c_record,
+                                static_cast<const std::int32_t*>(commit_dev.p), T, s);
+                }
+            }
+            hip_ok(hipEventRecord(ev[5], s), "tsweep ev5");
+            hip_ok(hipStreamSynchronize(s), "tsweep sync");
+            if (r >= warmup) {
+                float ms01 = 0, ms12 = 0, ms23 = 0, ms34 = 0, ms45 = 0;
+                hip_ok(hipEventElapsedTime(&ms01, ev[0], ev[1]), "tsweep el01");
+                hip_ok(hipEventElapsedTime(&ms12, ev[1], ev[2]), "tsweep el12");
+                hip_ok(hipEventElapsedTime(&ms23, ev[2], ev[3]), "tsweep el23");
+                hip_ok(hipEventElapsedTime(&ms34, ev[3], ev[4]), "tsweep el34");
+                hip_ok(hipEventElapsedTime(&ms45, ev[4], ev[5]), "tsweep el45");
+                row.embed += ms01;
+                row.layers += ms12;
+                row.fwd += double(ms01) + double(ms12);
+                row.mix += ms23;
+                row.lm += ms34;
+                row.head += double(ms23) + double(ms34);
+                row.total += double(ms01) + double(ms12) + double(ms23) + double(ms34);
+                row.fold += ms45;
+                if (rt.has_exl3()) {
+                    hip_ok(hipMemcpy(ticks_host.data(), ticks_dev.p,
+                                     kMarkers * sizeof(std::uint64_t), hipMemcpyDeviceToHost),
+                           "tsweep ticks copy");
+                    double ple = 0, gr1 = 0, attn = 0, qsa = 0, gdn = 0, gr2 = 0, moe = 0;
+                    for (int l = 0; l < qwr::dims::kLayers; ++l) {
+                        const std::uint64_t* q = ticks_host.data() + std::size_t(l) * 6;
+                        auto dt = [&](int a, int b) { return double(q[b] - q[a]) * tick_ms; };
+                        if (l == qwr::dims::kPleLayer) ple += dt(0, 1);
+                        gr1 += dt(1, 2);
+                        const double a = dt(2, 3);
+                        attn += a;
+                        if (rt.exl3_weights().layer(l).qsa) qsa += a; else gdn += a;
+                        gr2 += dt(3, 4);
+                        moe += dt(4, 5);
+                    }
+                    row.ple += ple;
+                    row.gr1 += gr1;
+                    row.attn += attn;
+                    row.qsa += qsa;
+                    row.gdn += gdn;
+                    row.gr2 += gr2;
+                    row.moe += moe;
+                    row.phase_sum += ple + gr1 + attn + gr2 + moe;
+                }
+            }
+            rt.commit(std::span<const std::int32_t>(tok_h, std::size_t(T)));
+        }
+        const double inv = 1.0 / double(rounds);
+        row.fwd *= inv; row.embed *= inv; row.layers *= inv; row.mix *= inv; row.lm *= inv;
+        row.head *= inv; row.total *= inv; row.fold *= inv;
+        row.ple *= inv; row.gr1 *= inv; row.attn *= inv; row.qsa *= inv; row.gdn *= inv;
+        row.gr2 *= inv; row.moe *= inv; row.phase_sum *= inv;
+        rows.push_back(row);
+    }
+    for (int i = 0; i < 6; ++i) (void)hipEventDestroy(ev[i]);
+    std::printf("[tsweep] per-T verify forward (avg over %d measured rounds; ms; "
+                "fwd=embed+layers, head=final_mixer+lm_head, total=fwd+head)\n", rounds);
+    std::printf("[tsweep] %3s %9s %7s %7s %7s %7s %7s %7s %7s %7s %9s %7s %7s %8s %9s %7s\n",
+                "T", "fwd_ms", "embed", "PLE", "GR1", "ATTN", "QSA", "GDN", "GR2", "MOE",
+                "phase_sum", "mix_ms", "lm_ms", "head_ms", "total_ms", "fold_ms");
+    for (const auto& row : rows) {
+        std::printf("[tsweep] %3d %9.3f %7.3f %7.3f %7.3f %7.3f %7.3f %7.3f %7.3f %7.3f "
+                    "%9.3f %7.3f %7.3f %8.3f %9.3f %7.3f\n",
+                    row.T, row.fwd, row.embed, row.ple, row.gr1, row.attn, row.qsa, row.gdn,
+                    row.gr2, row.moe, row.phase_sum, row.mix, row.lm, row.head, row.total,
+                    row.fold);
+    }
+    if (!rows.empty()) {
+        const double total1 = rows.front().total;
+        const double fwd1   = rows.front().fwd;
+        std::printf("[tsweep] marginal per verified column vs T=1 (ms)\n");
+        std::printf("[tsweep] %3s %10s %12s %10s %12s\n", "T", "total/T", "marg_total",
+                    "fwd/T", "marg_fwd");
+        for (const auto& row : rows) {
+            const double denom = row.T > 1 ? double(row.T - 1) : 0.0;
+            const double mt = row.T > 1 ? (row.total - total1) / denom : 0.0;
+            const double mf = row.T > 1 ? (row.fwd - fwd1) / denom : 0.0;
+            std::printf("[tsweep] %3d %10.3f %12.3f %10.3f %12.3f\n", row.T,
+                        row.total / double(row.T), mt, row.fwd / double(row.T), mf);
+        }
+    }
+    std::printf("[tsweep] note: phases are wall_clock64 markers in exl3_layer (6/layer); "
+                "phase_sum excludes embed and tick-launch overhead; fold_ms is GDN/PLE commit.\n");
+    std::fflush(stdout);
+    return 0;
+}
+
+// QWR_BENCH_REPLAY=1: synthetic kernel replay at T=1..16 without a model forward.
+// Replays the EXL3 decode MoE pair (exl3_moe_up_decode + exl3_moe_down_combine_decode) on layer-0
+// weights with synthetic routing, and the QSA attention kernel over synthetic 64K-scale blocks.
+int run_replay(qwr::model::ModelRuntime& rt) {
+    namespace k = qwr::kernels;
+    if (!rt.has_exl3()) {
+        std::fprintf(stderr, "QWR_BENCH_REPLAY requires --exl3 weights\n");
+        return 2;
+    }
+    auto cv = [](const qwr::model::Exl3Weight& w) {
+        return k::Exl3Weight{w.trellis, w.suh, w.svh, w.k_bits, w.n, w.k};
+    };
+    const auto& l0 = rt.exl3_weights().layer(0);
+    const k::Exl3Experts experts = k::exl3_experts_interleaved(
+        cv(l0.moe.experts.gate), cv(l0.moe.experts.up), cv(l0.moe.experts.down),
+        qwr::dims::kExperts);
+    auto& ws = rt.ws();
+    auto& mws = ws.exl3_moe;
+    hipStream_t s = rt.stream();
+    if (mws.idx == nullptr || mws.wts == nullptr || mws.max_tokens < 16) {
+        std::fprintf(stderr, "[replay] exl3_moe workspace unavailable or max_tokens=%d < 16\n",
+                     mws.max_tokens);
+        return 2;
+    }
+    const int32_t Ts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    qwr::PinnedHostBuffer idx_buf(sizeof(std::int32_t) * 128);
+    qwr::PinnedHostBuffer wts_buf(sizeof(float) * 128);
+    qwr::PinnedHostBuffer pos_buf(sizeof(std::int32_t) * 16);
+    qwr::PinnedHostBuffer sel_buf(sizeof(std::int32_t) * 16 * 512);
+    qwr::PinnedHostBuffer cnt_buf(sizeof(std::int32_t) * 16);
+    hipEvent_t e0 = nullptr, e1 = nullptr;
+    hip_ok(hipEventCreate(&e0), "replay event0");
+    hip_ok(hipEventCreate(&e1), "replay event1");
+    // Synthetic inputs (workspace regions are sized for max_tokens >= 16).
+    hip_ok(hipMemsetAsync(ws.mix_bf16, 0, sizeof(*ws.mix_bf16) * 16 * qwr::dims::kHidden, s),
+           "replay mix zero");
+    hip_ok(hipMemsetAsync(ws.y_shared, 0, sizeof(float) * 16 * qwr::dims::kHidden, s),
+           "replay yshared zero");
+    hip_ok(hipMemsetAsync(ws.inj, 0, sizeof(float) * 16 * qwr::dims::kStreams, s),
+           "replay inj zero");
+    hip_ok(hipMemsetAsync(ws.X, 0, sizeof(float) * 16 * qwr::dims::kStreamHidden, s),
+           "replay X zero");
+    std::printf("[replay] synthetic EXL3 MoE routed (up+down_combine, layer-0 weights) and QSA "
+                "attention; us/call\n");
+    std::printf("[replay] %3s %10s %14s %12s %14s\n", "T", "moe_us", "moe_unique", "qsa_us",
+                "qsa_blocks");
+    for (const std::int32_t T : Ts) {
+        const int nslots = T * k::kMoeTopK;
+        auto* idx_h = static_cast<std::int32_t*>(idx_buf.data());
+        auto* wts_h = static_cast<float*>(wts_buf.data());
+        for (int i = 0; i < nslots; ++i) {
+            const int tok = i / k::kMoeTopK;
+            const int kk  = i % k::kMoeTopK;
+            idx_h[i]      = (tok * 8 + kk * 31) % k::kMoeExperts;
+            wts_h[i]      = 1.0f / float(k::kMoeTopK);
+        }
+        int unique_est = 0;
+        {
+            bool seen[256] = {};
+            for (int i = 0; i < nslots; ++i)
+                if (!seen[idx_h[i]]) { seen[idx_h[i]] = true; ++unique_est; }
+        }
+        hip_ok(hipMemcpyAsync(mws.idx, idx_h, sizeof(std::int32_t) * std::size_t(nslots),
+                              hipMemcpyHostToDevice, s), "replay idx copy");
+        hip_ok(hipMemcpyAsync(mws.wts, wts_h, sizeof(float) * std::size_t(nslots),
+                              hipMemcpyHostToDevice, s), "replay wts copy");
+        const auto* xq = reinterpret_cast<const qwr::kernels::Bf16*>(ws.mix_bf16);
+        auto launch_moe = [&] {
+            k::exl3_moe_up_decode(xq, T, experts, mws, s);
+            k::exl3_moe_down_combine_decode(T, experts, ws.y_shared, ws.inj, ws.X, mws, s);
+        };
+        for (int i = 0; i < 3; ++i) launch_moe();
+        hip_ok(hipStreamSynchronize(s), "replay moe warmup");
+        const int iters = T <= 8 ? 20 : 10;
+        hip_ok(hipEventRecord(e0, s), "replay moe e0");
+        for (int i = 0; i < iters; ++i) launch_moe();
+        hip_ok(hipEventRecord(e1, s), "replay moe e1");
+        hip_ok(hipStreamSynchronize(s), "replay moe sync");
+        float moe_ms = 0;
+        hip_ok(hipEventElapsedTime(&moe_ms, e0, e1), "replay moe elapsed");
+        const double moe_us = 1000.0 * double(moe_ms) / iters;
+        double qsa_us = 0.0;
+        int qsa_blocks = 0;
+        // QSA attention kernel replay over synthetic paged cache (zero q/gate rows already set).
+        {
+            hip_ok(hipMemsetAsync(ws.q, 0, sizeof(*ws.q) * 16 * qwr::dims::kQsaAttnOut, s),
+                   "replay q zero");
+            hip_ok(hipMemsetAsync(ws.q_stage, 0,
+                                  sizeof(*ws.q_stage) * 16 * qwr::dims::kQsaQProjRows, s),
+                   "replay qstage zero");
+            hip_ok(hipMemsetAsync(ws.attn, 0, sizeof(*ws.attn) * 16 * qwr::dims::kQsaAttnOut, s),
+                   "replay attn zero");
+            const std::int32_t cap = rt.state().capacity();
+            const std::int32_t p0 = cap >= 65536 ? 65024 : std::max<std::int32_t>(0, cap - 16);
+            qsa_blocks = std::min<std::int32_t>(512, std::max<std::int32_t>(1, (p0 + 1) / 4));
+            auto* pos_h = static_cast<std::int32_t*>(pos_buf.data());
+            auto* sel_h = static_cast<std::int32_t*>(sel_buf.data());
+            auto* cnt_h = static_cast<std::int32_t*>(cnt_buf.data());
+            for (int32_t t = 0; t < 16; ++t) {
+                pos_h[t] = p0 + t;
+                cnt_h[t] = qsa_blocks;
+                for (int32_t b = 0; b < 512; ++b) sel_h[std::size_t(t) * 512 + b] = b % qsa_blocks;
+            }
+            hip_ok(hipMemcpyAsync(ws.positions, pos_h, sizeof(std::int32_t) * 16,
+                                  hipMemcpyHostToDevice, s), "replay pos copy");
+            hip_ok(hipMemcpyAsync(ws.selected, sel_h, sizeof(std::int32_t) * 16 * 512,
+                                  hipMemcpyHostToDevice, s), "replay sel copy");
+            hip_ok(hipMemcpyAsync(ws.counts, cnt_h, sizeof(std::int32_t) * 16,
+                                  hipMemcpyHostToDevice, s), "replay cnt copy");
+            const auto& cache = rt.state().qsa(0).kv;
+            auto launch_qsa = [&] {
+                k::qsa_attention(cache, ws.q, ws.q_stage, ws.positions, ws.selected, ws.counts, T,
+                                 ws.attn_ws, ws.attn_ws_bytes, ws.attn, s,
+                                 qwr::dims::kQsaQProjRows);
+            };
+            for (int i = 0; i < 3; ++i) launch_qsa();
+            hip_ok(hipStreamSynchronize(s), "replay qsa warmup");
+            const int qiters = T <= 8 ? 20 : 10;
+            hip_ok(hipEventRecord(e0, s), "replay qsa e0");
+            for (int i = 0; i < qiters; ++i) launch_qsa();
+            hip_ok(hipEventRecord(e1, s), "replay qsa e1");
+            hip_ok(hipStreamSynchronize(s), "replay qsa sync");
+            float qsa_ms = 0;
+            hip_ok(hipEventElapsedTime(&qsa_ms, e0, e1), "replay qsa elapsed");
+            qsa_us = 1000.0 * double(qsa_ms) / qiters;
+        }
+        std::printf("[replay] %3d %10.1f %14d %12.1f %14d\n", T, moe_us, unique_est, qsa_us,
+                    qsa_blocks);
+        std::fflush(stdout);
+    }
+    (void)hipEventDestroy(e0);
+    (void)hipEventDestroy(e1);
+    std::printf("[replay] note: MoE = routed up+down combine per layer (no router/shared GEMV); "
+                "QSA = qsa_attention kernel only on synthetic zero q/gate and paged cache.\n");
+    std::fflush(stdout);
+    return 0;
 }
 }  // namespace
 
@@ -56,6 +418,7 @@ int main(int argc, char** argv) {
     bool print_tokens          = false;
     bool trace                 = false;
     bool bench_head            = false;
+    bool ctx_given             = false;
     bool micro                 = false;
     bool micro_moe             = false;
     bool micro_mem             = false;
@@ -80,6 +443,7 @@ int main(int argc, char** argv) {
             dflash          = true;
         } else if (a == "--ctx" || a == "-c") {
             ro.max_context = std::atoi(arg_value(argc, argv, i, a.c_str()).c_str());
+            ctx_given      = true;
         } else if (a == "--prefill-chunk") {
             ro.prefill_chunk = std::atoi(arg_value(argc, argv, i, a.c_str()).c_str());
         } else if (a == "-p") {
@@ -149,8 +513,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "no GGUF/EXL3 given and none found under %s\n", model_dir.c_str());
         return 2;
     }
+    const bool bench_tsweep = env_flag_on("QWR_BENCH_TSWEEP");
+    const bool bench_replay = env_flag_on("QWR_BENCH_REPLAY");
+    // Both synthetic modes default to the 64K target context when --ctx is not given (64K keeps
+    // the KV cache all-hot; 128K spills leading pages to the pinned-host cold tier).
+    if ((bench_tsweep || bench_replay) && !ctx_given) ro.max_context = 65536;
     try {
         qwr::model::ModelRuntime rt(ro);
+        if (bench_tsweep) return run_tsweep(rt);
+        if (bench_replay) return run_replay(rt);
         if (micro_mem) {
             const std::int32_t T = 512;
             auto& ws = rt.ws();

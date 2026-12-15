@@ -1081,7 +1081,8 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
         exl3_linear(w.shared_down_w, ws.shared_h, T, k::linear_store_f32(ws.y_shared), s);
         mark(6);
     }
-    if (io.phase_ticks && T == 1) step_tick(io.phase_ticks + 2, s);
+    // Note: the legacy T==1 MoE ticks at io.phase_ticks+2/+3 collided with layer 0's per-layer
+    // markers in exl3_layer (evb = l*6). Removed so per-layer phase_ticks are valid for every T.
     debug_rms("exl3.shHidN", ws.shared_h + std::size_t(T - 1) * dims::kSharedInter,
               dims::kSharedInter, true, s);
 
@@ -1103,7 +1104,6 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
                              ws.exl3_moe.wts, ws.exl3_moe.sh_gate, ws.exl3_moe.counts, s);
     }
     mark(7);
-    if (io.phase_ticks && T == 1) step_tick(io.phase_ticks + 3, s);
     const k::Exl3Experts ex = exl3_experts(w.experts);
     const auto* xq = reinterpret_cast<const Bf16*>(ws.mix_bf16);
     if (io.pass == Pass::Prefill) {
