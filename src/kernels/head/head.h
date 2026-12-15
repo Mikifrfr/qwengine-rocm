@@ -293,6 +293,20 @@ void speculative_accept_chain6(const float* logits, const std::int32_t* drafts,
                                const DraftDistribution* qpair,
                                const SpeculativeSamplingOptions* options = nullptr);
 
+// QWR_W20_CHAIN8 (default OFF): exact linear T=8 chain verifier. Slots:
+// [0=anchor(p0), 1=d0(p0+1), ..., 7=d6(p0+7)]; drafts = [d0..d6], qpair = [q0..q6].
+// The accept/residual walk is the chain6 logic extended to 7 drafts; bonus from column 7.
+// branch_mode is always 0.
+void speculative_accept_chain8(const float* logits, const std::int32_t* drafts,
+                               const std::int32_t* base_position, std::int32_t token_domain,
+                               const SamplingConfig* config, std::int32_t* length,
+                               std::int32_t* anchor, std::int32_t* licensed_tokens,
+                               std::int32_t* licensed_count, std::int32_t* accepted,
+                               std::int32_t* branch_mode, void* workspace,
+                               std::size_t workspace_bytes, hipStream_t stream,
+                               const DraftDistribution* qpair,
+                               const SpeculativeSamplingOptions* options = nullptr);
+
 void mtp_prepare_next_round(const std::int32_t* verify_ids, std::int32_t k,
                             const std::int32_t* next_anchor, const std::int32_t* accepted,
                             const std::int32_t* updated_frontier,
