@@ -106,6 +106,12 @@ public:
     void gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
                        std::uint8_t* staging);
 
+    // QWR_W20_FUSE: tree-indexed gather with one independent n-gram history per token. Produces
+    // exactly the same staging bytes as issuing one gather_tokens call per row, but batches the
+    // prefetch/memcpy passes across the whole tree (TREE4: 2 calls -> 1, TREE6: 3 -> 1).
+    void gather_tokens_hist(const std::int32_t* tokens, const NgramHistory* histories, int T,
+                            std::uint8_t* staging);
+
 private:
     void ensure_gather_pool();
     void stop_gather_pool();

@@ -648,40 +648,60 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
                                 &out_dev_->mtp_drafts[chained], &scratch_->ar_token[chained],
                                 &dists_->next[chained], s);
     }
-    if (tree6_prod && offered >= 5) {
-        step_tree6_siblings_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
-                                   &scratch_->bridge_pos, config_dev_, &out_dev_->mtp_drafts[3],
-                                   &out_dev_->mtp_drafts[4], s);
-        QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[3], &dists_->next[0],
-                                     sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
-        QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[4], &dists_->next[0],
-                                     sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
-    } else if (tree4_prod && offered >= 3) {
-        if (wildcard_) {
-            // QWR_W18_WILDCARD: draw the sibling from the flattened leftover tail q_s and export
-            // that exact proposal in dists_->next[2] so the bridge carries q_s to the verifier.
-            step_w18_leftover_sibling_sample(
-                &dists_->next[0], &out_dev_->mtp_drafts[0], &scratch_->bridge_pos, config_dev_,
-                &out_dev_->mtp_drafts[2], &dists_->next[2], s);
-        } else {
-            step_tree4_sibling_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
-                                      &scratch_->bridge_pos, config_dev_,
-                                      &out_dev_->mtp_drafts[2], s);
-            // Slot 2's draft was drawn from the slot-0 distribution (its sibling exclusion is
-            // folded in by the verifier), so the exported q snapshot carries q0 there too. Keeps
-            // the bridge self-consistent for the telemetry and for any narrower chain fallback.
-            QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[2], &dists_->next[0],
-                                         sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
+    static const bool w20_fuse = [] {
+        const char* v = std::getenv("QWR_W20_FUSE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (w20_fuse) {
+        int32_t tail_mode = 0;
+        if (tree6_prod && offered >= 5) {
+            tail_mode = 2;
+        } else if (tree4_prod && offered >= 3) {
+            if (wildcard_) {
+                step_w18_leftover_sibling_sample(
+                    &dists_->next[0], &out_dev_->mtp_drafts[0], &scratch_->bridge_pos, config_dev_,
+                    &out_dev_->mtp_drafts[2], &dists_->next[2], s);
+            } else {
+                tail_mode = 1;
+            }
         }
-    }
-    if (sampled_dflash_) {
-        // The verifier consumes this q snapshot on the next call: draft_kind couples the drafts
-        // to it, and the exact accept/residual walk needs the distribution they were drawn from.
-        // The policy signal is accumulated in the device arena so the captured step never writes
-        // host memory; finish() copies it after the stream sync.
-        step_draft_confidence(dists_->next, offered, draft_stats_dev_, draft_stats_dev_ + 1, s);
-        QWR_HIP_CHECK(hipMemcpyAsync(dists_->bridge, dists_->next, sizeof(dists_->bridge),
-                                     hipMemcpyDeviceToDevice, s));
+        if (sampled_dflash_) {
+            step_draft_tail(dists_->next, dists_->bridge, out_dev_, scratch_, config_dev_,
+                            tail_mode, offered, draft_stats_dev_, draft_stats_dev_ + 1, s);
+        }
+    } else {
+        if (tree6_prod && offered >= 5) {
+            step_tree6_siblings_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
+                                       &scratch_->bridge_pos, config_dev_, &out_dev_->mtp_drafts[3],
+                                       &out_dev_->mtp_drafts[4], s);
+            QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[3], &dists_->next[0],
+                                         sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
+            QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[4], &dists_->next[0],
+                                         sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
+        } else if (tree4_prod && offered >= 3) {
+            if (wildcard_) {
+                // QWR_W18_WILDCARD: draw the sibling from the flattened leftover tail q_s and
+                // export that exact proposal in dists_->next[2] so the bridge carries q_s to the
+                // verifier.
+                step_w18_leftover_sibling_sample(
+                    &dists_->next[0], &out_dev_->mtp_drafts[0], &scratch_->bridge_pos, config_dev_,
+                    &out_dev_->mtp_drafts[2], &dists_->next[2], s);
+            } else {
+                step_tree4_sibling_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
+                                          &scratch_->bridge_pos, config_dev_,
+                                          &out_dev_->mtp_drafts[2], s);
+                // Slot 2's draft was drawn from the slot-0 distribution (its sibling exclusion is
+                // folded in by the verifier), so the exported q snapshot carries q0 there too.
+                QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[2], &dists_->next[0],
+                                             sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice,
+                                             s));
+            }
+        }
+        if (sampled_dflash_) {
+            step_draft_confidence(dists_->next, offered, draft_stats_dev_, draft_stats_dev_ + 1, s);
+            QWR_HIP_CHECK(hipMemcpyAsync(dists_->bridge, dists_->next, sizeof(dists_->bridge),
+                                         hipMemcpyDeviceToDevice, s));
+        }
     }
 }
 
@@ -1084,12 +1104,24 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         tick(10, s);
         step_copy(trace_.device_ptr(), ticks_.p, trace_bytes, s);
     }
-    step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
-    if (draft && sampled_dflash_ && draft_stats_mapped_ != nullptr) {
-        step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
-    }
-    if (spin_sync_ && done_seq_mapped_ != nullptr) {
-        step_signal_done(done_seq_mapped_, in_dev_, s);
+    static const bool w20_fuse_pub = [] {
+        const char* v = std::getenv("QWR_W20_FUSE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (w20_fuse_pub) {
+        const bool copy_stats =
+            draft && sampled_dflash_ && draft_stats_mapped_ != nullptr;
+        const bool signal_done = spin_sync_ && done_seq_mapped_ != nullptr;
+        step_publish_out(out_mapped_, out_dev_, draft_stats_mapped_, draft_stats_dev_,
+                         done_seq_mapped_, in_dev_, copy_stats, signal_done, s);
+    } else {
+        step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
+        if (draft && sampled_dflash_ && draft_stats_mapped_ != nullptr) {
+            step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
+        }
+        if (spin_sync_ && done_seq_mapped_ != nullptr) {
+            step_signal_done(done_seq_mapped_, in_dev_, s);
+        }
     }
 }
 
@@ -1327,8 +1359,22 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
         QWR_HIP_CHECK(hipStreamSynchronize(s));
     }
     const auto t0 = std::chrono::steady_clock::now();
+    static const bool w20_fuse = [] {
+        const char* v = std::getenv("QWR_W20_FUSE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
     if (rt_.has_ple()) {
-        if (tree6_round && T == 6) {
+        if (w20_fuse && ((tree6_round && T == 6) || (tree4_round && T == 4))) {
+            const int32_t nrows = (tree6_round && T == 6) ? 6 : 4;
+            io::NgramHistory hists[6];
+            const io::NgramHistory hist = rt_.ngram_history();
+            const int chain_rows = (nrows == 6) ? 4 : 3;
+            for (int i = 0; i < chain_rows; ++i) hists[i] = hist;
+            const io::NgramHistory b_hist{in_host_->tokens[0], hist.prev1};
+            for (int i = chain_rows; i < nrows; ++i) hists[i] = b_hist;
+            rt_.ple_store().gather_tokens_hist(in_host_->tokens, hists, nrows,
+                                               rt_.ple_staging_host());
+        } else if (tree6_round && T == 6) {
             rt_.ple_store().gather_tokens(in_host_->tokens, 4, rt_.ngram_history(),
                                           rt_.ple_staging_host());
             const io::NgramHistory b_hist{in_host_->tokens[0], rt_.ngram_history().prev1};

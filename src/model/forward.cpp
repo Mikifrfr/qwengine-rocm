@@ -293,7 +293,12 @@ void Forward::exl3_final_mixer(const Exl3MixerWeights& w, const float* X, std::i
            k::linear_store_f32(ws.gr_up), s);
     static const bool c14_mtp_fast = [] {
         const char* v = std::getenv("QWR_C14_MTP_FAST");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) != 0) return true;
+        // QWR_W20_FUSE=1: the fused gr_mix_to_bf16 kernel performs the exact same stream-ordered
+        // sigmoid*mix expression and BF16 rounding as dflash_gr_mix + dflash_f32_to_bf16, with
+        // one launch and no ws.mix FP32 round trip.
+        const char* w = std::getenv("QWR_W20_FUSE");
+        return w != nullptr && w[0] != '\0' && std::atoi(w) != 0;
     }();
     if (c14_mtp_fast) {
         k::gr_mix_to_bf16(ws.gr_up, ws.Xn, rows, mix_out, s);
@@ -818,7 +823,12 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         const char* v = std::getenv("QWR_SUP7_QSA_KVI_FUSE");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    if (qsa_kvi_fuse && T >= 2 && T <= 8 && w.k.k_bits >= 5 && w.k.k_bits == w.v.k_bits &&
+    static const bool w20_fuse_qsa = [] {
+        const char* v = std::getenv("QWR_W20_FUSE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (qsa_kvi_fuse && ((T >= 2 && T <= 8) || (w20_fuse_qsa && T == 1)) && w.k.k_bits >= 5 &&
+        w.k.k_bits == w.v.k_bits &&
         w.k.k_bits == w.idx_qk.k_bits && w.k.k == dims::kHidden && w.v.k == dims::kHidden &&
         w.idx_qk.k == dims::kHidden) {
         k::exl3_qsa_kvi_sup7(ws.mix_bf16, T, exl3_view(w.k), exl3_view(w.v), exl3_view(w.idx_qk),

@@ -327,6 +327,175 @@ __global__ void w18_leftover_sibling_kernel(const kernels::DraftDistribution* q0
     *out_id = pick;
 }
 
+namespace {
+// QWR_W20_FUSE: shared implementations of the tree4 pair draw and tree6 triple draw. Extracted
+// so the fused draft-tail kernel runs the exact same arithmetic / RNG keys as the standalone
+// kernels above.
+__device__ __forceinline__ void tree4_pair_body(const kernels::DraftDistribution* q0,
+                                                const std::int32_t* exclude_id,
+                                                const std::int32_t* position,
+                                                const kernels::SamplingConfig* config,
+                                                std::int32_t* out_id, bool pair) {
+    const kernels::DraftDistribution& d = *q0;
+    const int n  = d.n < kernels::kDraftSupport ? d.n : kernels::kDraftSupport;
+    const int ex = *exclude_id;
+    if (pair && n == 1 && d.probs[1] == -1.f) {
+        *out_id = d.ids[1];
+        return;
+    }
+    int pick     = n > 0 ? d.ids[0] : ex;
+    float mass   = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        if (d.ids[j] != ex) mass += d.probs[j];
+    }
+    if (n > 1 && mass > 0.0f) {
+        const float u    = kernels::spec_uniform(config->seed, *position,
+                                                 kernels::kSamplePurposeSpeculativeBonus);
+        const float goal = u * mass;
+        float acc        = 0.0f;
+        int chosen       = -1;
+        int last         = -1;
+        for (int j = 0; j < n; ++j) {
+            if (d.ids[j] == ex) continue;
+            last = d.ids[j];
+            acc += d.probs[j];
+            chosen = d.ids[j];
+            if (goal < acc) break;
+        }
+        if (chosen >= 0) pick = chosen;
+        else if (last >= 0) pick = last;
+    }
+    *out_id = pick;
+}
+
+__device__ __forceinline__ void tree6_siblings_body(const kernels::DraftDistribution* q0,
+                                                    const std::int32_t* exclude_a,
+                                                    const std::int32_t* position,
+                                                    const kernels::SamplingConfig* config,
+                                                    std::int32_t* out_b, std::int32_t* out_c,
+                                                    bool triple) {
+    const kernels::DraftDistribution& d = *q0;
+    const int n  = d.n < kernels::kDraftSupport ? d.n : kernels::kDraftSupport;
+    const int ea = *exclude_a;
+    if (triple && n == 1 && d.probs[1] == -1.f && d.probs[2] == -1.f) {
+        *out_b = d.ids[1];
+        *out_c = d.ids[2];
+        return;
+    }
+    int pick_b   = n > 0 ? d.ids[0] : ea;
+    float mass_b = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        if (d.ids[j] != ea) mass_b += d.probs[j];
+    }
+    if (n > 1 && mass_b > 0.0f) {
+        const float ub   = kernels::spec_uniform(config->seed, *position,
+                                                 kernels::kSamplePurposeSpeculativeBonus);
+        const float goal = ub * mass_b;
+        float acc        = 0.0f;
+        int chosen       = -1;
+        int last         = -1;
+        for (int j = 0; j < n; ++j) {
+            if (d.ids[j] == ea) continue;
+            last = d.ids[j];
+            acc += d.probs[j];
+            chosen = d.ids[j];
+            if (goal < acc) break;
+        }
+        if (chosen >= 0) pick_b = chosen;
+        else if (last >= 0) pick_b = last;
+    }
+    *out_b = pick_b;
+
+    int pick_c   = pick_b;
+    float mass_c = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        if (d.ids[j] != ea && d.ids[j] != pick_b) mass_c += d.probs[j];
+    }
+    if (n > 2 && mass_c > 0.0f) {
+        const float uc   = kernels::spec_uniform(config->seed ^ 0x9E3779B97F4A7C15ull, *position,
+                                                 kernels::kSamplePurposeSpeculativeBonus);
+        const float goal = uc * mass_c;
+        float acc        = 0.0f;
+        int chosen       = -1;
+        int last         = -1;
+        for (int j = 0; j < n; ++j) {
+            if (d.ids[j] == ea || d.ids[j] == pick_b) continue;
+            last = d.ids[j];
+            acc += d.probs[j];
+            chosen = d.ids[j];
+            if (goal < acc) break;
+        }
+        if (chosen >= 0) pick_c = chosen;
+        else if (last >= 0) pick_c = last;
+    }
+    *out_c = pick_c;
+}
+}  // namespace
+
+__global__ void draft_tail_kernel(kernels::DraftDistribution* __restrict__ next,
+                                  kernels::DraftDistribution* __restrict__ bridge,
+                                  StepOutDev* __restrict__ out, const StepScratch* __restrict__ scratch,
+                                  const kernels::SamplingConfig* __restrict__ config,
+                                  int32_t sibling_mode, int32_t special, float* __restrict__ top1_out,
+                                  float* __restrict__ entropy_out) {
+    const int tid = int(threadIdx.x);
+    if (tid == 0) {
+        const kernels::DraftDistribution* q0 = &next[0];
+        if (sibling_mode == 1) {
+            tree4_pair_body(q0, &out->mtp_drafts[0], &scratch->bridge_pos, config,
+                            &out->mtp_drafts[2], special != 0);
+            next[2] = next[0];
+        } else if (sibling_mode == 2) {
+            tree6_siblings_body(q0, &out->mtp_drafts[0], &scratch->bridge_pos, config,
+                                &out->mtp_drafts[3], &out->mtp_drafts[4], special != 0);
+            next[3] = next[0];
+            next[4] = next[0];
+        }
+        if (top1_out != nullptr || entropy_out != nullptr) {
+            float top1    = 0.0f;
+            float entropy = 0.0f;
+            const kernels::DraftDistribution& q = next[0];
+            const int n = q.n < kernels::kDraftSupport ? q.n : kernels::kDraftSupport;
+            if (n <= 1) {
+                top1 = 1.0f;
+            } else {
+                top1 = q.probs[0] > 0.0f ? q.probs[0] : 0.0f;
+                for (int j = 0; j < n; ++j) {
+                    const float p = q.probs[j];
+                    if (p > 0.0f) entropy -= p * logf(p);
+                }
+            }
+            if (top1_out != nullptr) *top1_out = top1;
+            if (entropy_out != nullptr) *entropy_out = entropy;
+        }
+    }
+    __syncthreads();
+    unsigned char* dst = reinterpret_cast<unsigned char*>(bridge);
+    const unsigned char* src = reinterpret_cast<const unsigned char*>(next);
+    constexpr int kBytes = int(sizeof(kernels::DraftDistribution) * kStepMaxTokens);
+    for (int i = tid; i < kBytes; i += int(blockDim.x)) dst[i] = src[i];
+}
+
+__global__ void publish_out_kernel(int4* __restrict__ dst, const int4* __restrict__ src,
+                                   int4* __restrict__ stats_dst, const int4* __restrict__ stats_src,
+                                   std::uint32_t* __restrict__ done_mapped,
+                                   const StepInDev* __restrict__ in_dev, int32_t copy_stats,
+                                   int32_t signal_done) {
+    constexpr int kN = int(sizeof(StepOutDev) / sizeof(int4));
+    const int tid = int(threadIdx.x);
+    for (int i = tid; i < kN; i += int(blockDim.x)) dst[i] = src[i];
+    if (copy_stats != 0 && tid == 0) stats_dst[0] = stats_src[0];
+    if (signal_done != 0) {
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            *reinterpret_cast<volatile std::uint32_t*>(done_mapped) = in_dev->seq;
+            __threadfence_system();
+        }
+    }
+}
+
 __global__ void tree6_siblings_sample_kernel(const kernels::DraftDistribution* q0,
                                              const std::int32_t* exclude_a,
                                              const std::int32_t* position,
@@ -1796,6 +1965,38 @@ void step_draft_confidence(const kernels::DraftDistribution* dists, std::int32_t
                            float* top1, float* entropy, hipStream_t s) {
     if (dists == nullptr || slots <= 0 || (top1 == nullptr && entropy == nullptr)) { return; }
     draft_confidence_kernel<<<1, 1, 0, s>>>(dists, slots, top1, entropy);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void step_draft_tail(kernels::DraftDistribution* next, kernels::DraftDistribution* bridge,
+                     StepOutDev* out, StepScratch* scratch,
+                     const kernels::SamplingConfig* config, std::int32_t sibling_mode,
+                     std::int32_t offered, float* top1, float* entropy, hipStream_t s) {
+    (void)offered;
+    if (next == nullptr || bridge == nullptr) return;
+    static const bool pair = [] {
+        const char* v = std::getenv("QWR_ASTRA_PAIR");
+        return v && std::atoi(v) == 1;
+    }();
+    static const bool triple = [] {
+        const char* v = std::getenv("QWR_C14_TREE6_TRIPLE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const int32_t special = sibling_mode == 2 ? (triple ? 1 : 0) : (pair ? 1 : 0);
+    draft_tail_kernel<<<1, 256, 0, s>>>(next, bridge, out, scratch, config, sibling_mode, special,
+                                        top1, entropy);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
+void step_publish_out(void* out_mapped, const StepOutDev* out_dev, void* stats_mapped,
+                      const float* stats_dev, std::uint32_t* done_mapped, const StepInDev* in_dev,
+                      bool copy_stats, bool signal_done, hipStream_t s) {
+    if (out_mapped == nullptr || out_dev == nullptr) return;
+    const bool copy_ok = copy_stats && stats_mapped != nullptr && stats_dev != nullptr;
+    publish_out_kernel<<<1, 256, 0, s>>>(
+        static_cast<int4*>(out_mapped), reinterpret_cast<const int4*>(out_dev),
+        static_cast<int4*>(stats_mapped), reinterpret_cast<const int4*>(stats_dev), done_mapped,
+        in_dev, copy_ok ? 1 : 0, signal_done ? 1 : 0);
     QWR_HIP_CHECK(hipGetLastError());
 }
 

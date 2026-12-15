@@ -363,4 +363,38 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
     lookups_ += n;
 }
 
+void PleStore::gather_tokens_hist(const std::int32_t* tokens, const NgramHistory* histories,
+                                  int T, std::uint8_t* staging) {
+    if (T <= 0) return;
+    if (base_ == nullptr) { throw std::logic_error("PLE engram is not mapped"); }
+    constexpr int kStackMaxT = 16;
+    std::uint64_t stack_ids[kStackMaxT * kNgramHeads];
+    const std::uint8_t* stack_ptrs[kStackMaxT * kNgramHeads];
+    std::vector<std::uint64_t> heap_ids;
+    std::uint64_t* ids = stack_ids;
+    const std::size_t n = static_cast<std::size_t>(T) * kNgramHeads;
+    if (T > kStackMaxT) {
+        heap_ids.resize(n);
+        ids = heap_ids.data();
+    }
+    for (int t = 0; t < T; ++t) {
+        ngram_row_ids(params_, tokens + t, 1, histories[t], ids + std::size_t(t) * kNgramHeads);
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(params_.row_bytes);
+    if (T <= kStackMaxT) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint8_t* src = base_ + ids[i] * row_bytes;
+            stack_ptrs[i] = src;
+            __builtin_prefetch(src, 0, 0);
+            __builtin_prefetch(src + 64, 0, 0);
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            std::memcpy(staging + i * row_bytes, stack_ptrs[i], row_bytes);
+        }
+    } else {
+        gather_slice(ids, staging, 0, n);
+    }
+    lookups_ += n;
+}
+
 } // namespace qwr::io

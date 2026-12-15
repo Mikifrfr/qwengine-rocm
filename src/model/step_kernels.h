@@ -667,6 +667,22 @@ void step_spec_sample_residual(const SpecCandidateUnion* unions, std::int32_t ro
 // point mass, where top-1 is 1 and the entropy is 0.
 void step_draft_confidence(const kernels::DraftDistribution* dists, std::int32_t slots,
                            float* top1, float* entropy, hipStream_t s);
+
+// QWR_W20_FUSE=1 (default OFF): fused draft-tail kernel. One launch performs the tree sibling
+// draw(s) (mode 1 = tree4 d0_b, mode 2 = tree6 d0_b/d0_c; mode 0 = none), exports the sibling q
+// snapshots, computes the draft confidence/entropy pair and snapshots next[] into bridge[], with
+// the same RNG draws, support order and bytes as the separate launches/copies it replaces.
+void step_draft_tail(kernels::DraftDistribution* next, kernels::DraftDistribution* bridge,
+                     StepOutDev* out, StepScratch* scratch,
+                     const kernels::SamplingConfig* config, std::int32_t sibling_mode,
+                     std::int32_t offered, float* top1, float* entropy, hipStream_t s);
+
+// QWR_W20_FUSE=1 (default OFF): fused step publish. Copies StepOutDev (and the 16-byte mapped
+// draft stats block when requested) and optionally releases the spin-sync done sequence, exactly
+// like step_copy/step_copy/step_signal_done, in one launch.
+void step_publish_out(void* out_mapped, const StepOutDev* out_dev, void* stats_mapped,
+                      const float* stats_dev, std::uint32_t* done_mapped, const StepInDev* in_dev,
+                      bool copy_stats, bool signal_done, hipStream_t s);
 void step_ablate_delta_add(float* X, const float* delta, const float* dir, const float* weight,
                            std::int32_t T, hipStream_t s, const float* dir2 = nullptr,
                            const float* weight2 = nullptr);
