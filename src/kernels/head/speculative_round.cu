@@ -1914,4 +1914,256 @@ void speculative_accept_chain4(const float* logits, const std::int32_t* drafts,
     QWR_HIP_CHECK(hipGetLastError());
 }
 
+// ---------------------------------------------------------------------------------------------
+// QWR_W20_CHAIN6 (default OFF): exact linear T=6 chain verifier, mirroring TREE6 branch A.
+// Slots: [0=anchor(p0), 1=d0(p0+1), 2=d1(p0+2), 3=d2(p0+3), 4=d3(p0+4), 5=d4(p0+5)];
+// drafts = [d0, d1, d2, d3, d4]; qpair = [q0, q1, q2, q3, q4]. No sibling columns or tests.
+namespace {
+
+__launch_bounds__(kSamplerBlock) __global__ void speculative_chain6_partial_f4_kernel(
+    const float* __restrict__ logits, const std::int32_t* __restrict__ drafts,
+    const SamplingConfig* __restrict__ config, std::int32_t token_domain, std::int32_t num_tiles,
+    std::int32_t target_support, SamplingWorkspace workspace) {
+    const int col  = static_cast<int>(blockIdx.y);
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const SamplingConfig cfg = *config;
+    const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const int cap            = min(target_support, token_domain);
+    // Linear chain: column c overlays all previous drafts (cols 0..5 -> ov_len = col).
+    const std::int32_t* ov_ptr = drafts;
+    const int ov_len           = col;
+
+    const float* row  = logits + static_cast<std::int64_t>(col) * token_domain;
+    int tile_len      = (token_domain + num_tiles - 1) / num_tiles;
+    tile_len          = (tile_len + 3) & ~3;
+    const int t_begin = tile * tile_len;
+    const int t_end   = min(token_domain, t_begin + tile_len);
+    const int span    = t_end > t_begin ? (t_end - t_begin) : 0;
+    const int vfull   = t_begin + (((span & ~3) / 128) * 128);
+
+    __shared__ unsigned long long sh[kSamplerBlock / 32][kSamplerCandidateCap];
+    unsigned long long top = 0ull;
+    for (int v = t_begin + warp * 128; v + 128 <= vfull; v += kSamplerBlock * 4) {
+        const int i      = v + lane * 4;
+        const float4 raw = *reinterpret_cast<const float4*>(row + i);
+        const float a0   = penalties ? spec_adjusted_logit_exact(raw.x, i + 0, cfg, ov_ptr, ov_len) : raw.x;
+        const float a1   = penalties ? spec_adjusted_logit_exact(raw.y, i + 1, cfg, ov_ptr, ov_len) : raw.y;
+        const float a2   = penalties ? spec_adjusted_logit_exact(raw.z, i + 2, cfg, ov_ptr, ov_len) : raw.z;
+        const float a3   = penalties ? spec_adjusted_logit_exact(raw.w, i + 3, cfg, ov_ptr, ov_len) : raw.w;
+        top = sampling_warp_merge_top20_from32(top, sampling_sort_key(a0, i + 0), cap, lane);
+        top = sampling_warp_merge_top20_from32(top, sampling_sort_key(a1, i + 1), cap, lane);
+        top = sampling_warp_merge_top20_from32(top, sampling_sort_key(a2, i + 2), cap, lane);
+        top = sampling_warp_merge_top20_from32(top, sampling_sort_key(a3, i + 3), cap, lane);
+    }
+    for (int chunk = vfull + warp * 32; chunk < t_end; chunk += kSamplerBlock) {
+        const int i            = chunk + lane;
+        unsigned long long key = 0ull;
+        if (i < t_end) {
+            const float raw = row[i];
+            const float adj = penalties ? spec_adjusted_logit_exact(raw, i, cfg, ov_ptr, ov_len) : raw;
+            key             = sampling_sort_key(adj, i);
+        }
+        top = sampling_warp_merge_top20_from32(top, key, cap, lane);
+    }
+    if (lane < kSamplerCandidateCap) sh[warp][lane] = top;
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long merged = (lane < kSamplerCandidateCap) ? sh[0][lane] : 0ull;
+#pragma unroll
+        for (int w = 1; w < kSamplerBlock / 32; ++w) {
+            const unsigned long long cand = (lane < kSamplerCandidateCap) ? sh[w][lane] : 0ull;
+            merged                        = sampling_warp_merge_top20(merged, cand, lane);
+        }
+        if (lane < cap) {
+            workspace.partial_keys[sampling_partial_offset(workspace, col, tile, lane)] = merged;
+        }
+    }
+}
+
+__launch_bounds__(kSamplerGroupBlock) __global__ void speculative_chain6_finalize_kernel(
+    const std::int32_t* drafts, const std::int32_t* base_position, std::int32_t* length,
+    std::int32_t* anchor, std::int32_t* licensed_tokens, std::int32_t* licensed_count,
+    std::int32_t* accepted, std::int32_t* branch_mode, const SamplingConfig* config,
+    std::int32_t num_tiles, std::int32_t cap, std::uint64_t rng_seed,
+    std::int32_t use_seed, SamplingWorkspace workspace, const DraftDistribution* qpair) {
+    constexpr int kCols      = 6;
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int warp           = tid >> 5;
+    const int lane           = tid & 31;
+    const SamplingConfig cfg = *config;
+    __shared__ float cand_val[kSamplerCandidateCap];
+    __shared__ int cand_idx[kSamplerCandidateCap];
+    __shared__ float prob[kSamplerCandidateCap];
+    __shared__ int n_support;
+    __shared__ unsigned long long smem[kSamplerGroupBlock / 32][kSamplerCandidateCap];
+    __shared__ float sh_prob[kCols][kSamplerCandidateCap];
+    __shared__ int sh_idx[kCols][kSamplerCandidateCap];
+    __shared__ int sh_n[kCols];
+
+    for (int col = 0; col < kCols; ++col) {
+        __syncthreads();
+        unsigned long long top20 = 0ull;
+        for (int t = warp; t < num_tiles; t += kSamplerGroupBlock / 32) {
+            const unsigned long long cand =
+                (lane < cap) ? workspace.partial_keys[sampling_partial_offset(workspace, col, t,
+                                                                            lane)]
+                             : 0ull;
+            top20 = sampling_warp_merge_top20(top20, cand, lane);
+        }
+        if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
+        __syncthreads();
+        if (warp == 0) {
+            unsigned long long merged = (lane < kSamplerCandidateCap) ? smem[0][lane] : 0ull;
+#pragma unroll
+            for (int w = 1; w < kSamplerGroupBlock / 32; ++w) {
+                const unsigned long long cand = (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
+                merged                        = sampling_warp_merge_top20(merged, cand, lane);
+            }
+            if (lane < cap) {
+                cand_val[lane] = sampling_key_float(merged);
+                cand_idx[lane] = sampling_key_index(merged);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            spec_normalize_support_matched(cfg, cand_val, prob, &n_support, cap);
+            const int n = n_support < kSamplerCandidateCap ? n_support : kSamplerCandidateCap;
+            sh_n[col]   = n;
+            for (int j = 0; j < n; ++j) {
+                sh_idx[col][j]  = cand_idx[j];
+                sh_prob[col][j] = prob[j];
+            }
+        }
+    }
+    __syncthreads();
+    if (tid != 0) return;
+
+    const int L                   = *base_position;
+    const unsigned long long seed = use_seed != 0 ? rng_seed : cfg.seed;
+
+    auto p_at = [&](int col, int id) {
+        const int n = sh_n[col];
+        for (int j = 0; j < n; ++j) {
+            if (sh_idx[col][j] == id) return sh_prob[col][j];
+        }
+        return 0.0f;
+    };
+    auto q_at = [&](const DraftDistribution& q, int qn, int id) {
+        for (int j = 0; j < qn; ++j) {
+            if (q.ids[j] == id) return q.probs[j];
+        }
+        return 0.0f;
+    };
+    auto q_ok = [&](const DraftDistribution& q, int qn) {
+        if (q.n < 1 || qn < 1) return false;
+        float s = 0.0f;
+        for (int j = 0; j < qn; ++j) {
+            if (!(q.probs[j] > 0.0f)) return false;
+            s += q.probs[j];
+        }
+        return s > 1.0f - 2.0e-4f && s < 1.0f + 2.0e-4f;
+    };
+
+    // Cascading exact linear chain over 5 drafts: test level i against q_i / p_i; on first
+    // rejection draw the residual from (p_i - q_i)+ (or plain support pick when q_i is invalid).
+    int a           = 0;
+    int term        = 0;
+    bool all_accept = true;
+    for (int i = 0; i < 5; ++i) {
+        const int d                 = drafts[i];
+        const DraftDistribution& qi = qpair[i];
+        const int qin               = qi.n < kDraftSupport ? qi.n : kDraftSupport;
+        const float qid             = q_at(qi, qin, d);
+        const float pid             = p_at(i, d);
+        const bool ok               = q_ok(qi, qin) && qid > 0.0f;
+        if (ok && spec_uniform(seed, L + i, kSamplePurposeDecode) * qid < pid) {
+            a = i + 1;
+            continue;
+        }
+        all_accept = false;
+        const int ni = sh_n[i];
+        const float ur =
+            spec_uniform(seed, L + i, kSamplePurposeSpeculativeCorrection);
+        if (!ok) {
+            term = sampling_pick_from_support(sh_idx[i], sh_prob[i], ni, d, ur);
+        } else {
+            float qx[kSamplerCandidateCap];
+            for (int j = 0; j < ni; ++j) qx[j] = q_at(qi, qin, sh_idx[i][j]);
+            term = tree4_pick_residual(sh_idx[i], sh_prob[i], qx, ni, ur, sh_idx[i][ni - 1]);
+        }
+        break;
+    }
+    if (all_accept) {
+        a    = 5;
+        term = spec_pick_bonus(sh_idx[5], sh_prob[5], sh_n[5],
+                               spec_uniform(seed, L + 5, kSamplePurposeDecode));
+    }
+
+    for (int i = 0; i < 6; ++i) licensed_tokens[i] = 0;
+    for (int i = 0; i < a; ++i) licensed_tokens[i] = drafts[i];
+    licensed_tokens[a] = term;
+    const int produced = a + 1;
+    *licensed_count    = produced;
+    *accepted          = a;
+    *anchor            = term;
+    *length += produced;
+    *branch_mode = 0;
+    if (cfg.token_counts != nullptr) {
+        for (int i = 0; i < produced; ++i) {
+            atomicAdd(&cfg.token_counts[licensed_tokens[i]], 1);
+        }
+    }
+}
+
+}  // namespace
+
+void speculative_accept_chain6(const float* logits, const std::int32_t* drafts,
+                               const std::int32_t* base_position, std::int32_t token_domain,
+                               const SamplingConfig* config, std::int32_t* length,
+                               std::int32_t* anchor, std::int32_t* licensed_tokens,
+                               std::int32_t* licensed_count, std::int32_t* accepted,
+                               std::int32_t* branch_mode, void* workspace,
+                               std::size_t workspace_bytes, hipStream_t stream,
+                               const DraftDistribution* qpair,
+                               const SpeculativeSamplingOptions* options) {
+    if (drafts == nullptr || qpair == nullptr || workspace == nullptr) {
+        throw std::invalid_argument("speculative_accept_chain6: null argument");
+    }
+    constexpr std::int32_t kCols = 6;
+    if (!sampler_route_ok(token_domain, kCols)) {
+        throw std::invalid_argument("speculative_accept_chain6: token domain out of range");
+    }
+    const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, kCols);
+    if (workspace_bytes < layout.bytes) {
+        throw std::invalid_argument("speculative_accept_chain6: workspace too small");
+    }
+    std::int32_t target_support = kSpecTargetSupport;
+    std::uint64_t rng_seed      = 0;
+    std::int32_t use_seed       = 0;
+    if (options != nullptr) {
+        if (options->target_support < 1 || options->target_support > kSpecTargetSupport) {
+            throw std::invalid_argument(
+                "speculative_accept_chain6: target_support must be in [1, kSpecTargetSupport]");
+        }
+        target_support = options->target_support;
+        use_seed       = options->use_seed != 0 ? 1 : 0;
+        rng_seed       = options->seed;
+    }
+    const std::int32_t partial_blocks = sampler_partial_blocks(token_domain);
+    const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
+    const SamplingWorkspace scratch   = layout.bind(workspace);
+    const std::int32_t cap            = target_support < token_domain ? target_support : token_domain;
+    speculative_chain6_partial_f4_kernel<<<dim3(static_cast<unsigned int>(num_tiles), 6u),
+                                           kSamplerBlock, 0, stream>>>(
+        logits, drafts, config, token_domain, num_tiles, target_support, scratch);
+    QWR_HIP_CHECK(hipGetLastError());
+    speculative_chain6_finalize_kernel<<<1, kSamplerGroupBlock, 0, stream>>>(
+        drafts, base_position, length, anchor, licensed_tokens, licensed_count, accepted,
+        branch_mode, config, num_tiles, cap, rng_seed, use_seed, scratch, qpair);
+    QWR_HIP_CHECK(hipGetLastError());
+}
+
 }  // namespace qwr::kernels
