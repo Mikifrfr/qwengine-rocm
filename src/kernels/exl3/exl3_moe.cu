@@ -348,6 +348,23 @@ bool w20_moe_group_enabled() {
     return env;
 }
 
+// QWR_W20_MOE4_OPT=1 (default OFF, T=4 horizontal verify only): low-register T=4 arm schedule.
+// The deployed T=4 up/down kernels fully unroll the 4-kt chunk loop over bulk-staged row arms
+// (load_up_rows / load_down_rows hold every masked token's activation fragment live before the
+// dot), which pins the whole kernel at up 163-172 VGPR (1 CTA/CU) and down 102-104 VGPR
+// (2 CTAs/CU). Here the chunk loop is not unrolled and each token row is loaded and dotted right
+// after the tile decode (N>=3 behind a compiler barrier), dropping both kernels' VGPR peak without
+// changing the per-token fdot2 order, kt order, slot order, partial layout or slice reduction
+// order: up <=123 VGPR (2 CTAs/CU) and down <=68 VGPR (3 CTAs/CU at ChunkKt=4). Unset/0 leaves
+// every launch on the deployed template.
+bool w20_moe4_opt_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_W20_MOE4_OPT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
 bool sup12_combine_64_enabled() {
     static const bool env = [] {
         const char* v = std::getenv("QWR_SUP12_COMBINE_64");
@@ -2306,6 +2323,45 @@ __device__ __forceinline__ void up_oneshot_arm(const std::uint32_t (&sg)[kSupChu
     }
 }
 
+// QWR_W20_MOE4_OPT: low-register arm. Same decode and per-token fdot2 order as up_oneshot_arm,
+// but the 4-kt chunk loop is kept rolled and each token row is loaded and dotted in sequence; the
+// compiler barrier between tokens for N>=3 keeps the wide arm from hoisting all rows live.
+template <int bits, int Tokens, int N>
+__device__ __forceinline__ void up_oneshot_arm_seq(
+    const std::uint32_t (&sg)[kSupChunkKt][kSupStripWords(bits)],
+    const std::uint32_t (&su)[kSupChunkKt][kSupStripWords(bits)], int wofs,
+    const __half2* __restrict__ xg2, const __half2* __restrict__ xu2,
+    const std::int32_t (&slots)[Tokens], int k, int a, int i0, int i1, int sh, int step0,
+    float (&acc_g)[Tokens][2], float (&acc_u)[Tokens][2]) {
+    std::int32_t roff[N];
+#pragma unroll
+    for (int s = 0; s < N; ++s) roff[s] = slots[s] * (k >> 1) + a;
+#pragma unroll 1
+    for (int t = 0; t < kSupChunkKt; ++t) {
+        __half2 fg[4], fu[4];
+        exl3::lane_frags_fast<bits>(sg[t][wofs + i0], sg[t][wofs + i1], sh, fg);
+        exl3::lane_frags_fast<bits>(su[t][wofs + i0], su[t][wofs + i1], sh, fu);
+#pragma unroll
+        for (int s = 0; s < N; ++s) {
+            const __half2* pg = xg2 + roff[s] + step0 + t * 8;
+            const __half2* pu = xu2 + roff[s] + step0 + t * 8;
+            const __half2 ga = pg[0];
+            const __half2 gb = pg[4];
+            const __half2 ua = pu[0];
+            const __half2 ub = pu[4];
+            acc_g[s][0] = __builtin_amdgcn_fdot2(fg[0], ga, acc_g[s][0], false);
+            acc_g[s][0] = __builtin_amdgcn_fdot2(fg[1], gb, acc_g[s][0], false);
+            acc_g[s][1] = __builtin_amdgcn_fdot2(fg[2], ga, acc_g[s][1], false);
+            acc_g[s][1] = __builtin_amdgcn_fdot2(fg[3], gb, acc_g[s][1], false);
+            acc_u[s][0] = __builtin_amdgcn_fdot2(fu[0], ua, acc_u[s][0], false);
+            acc_u[s][0] = __builtin_amdgcn_fdot2(fu[1], ub, acc_u[s][0], false);
+            acc_u[s][1] = __builtin_amdgcn_fdot2(fu[2], ua, acc_u[s][1], false);
+            acc_u[s][1] = __builtin_amdgcn_fdot2(fu[3], ub, acc_u[s][1], false);
+            if constexpr (N >= 3) __asm__ volatile("" ::: "memory");
+        }
+    }
+}
+
 template <int N>
 __device__ __forceinline__ void moe_dot_up_batch2(const __half2 (&fg)[4], const __half2 (&fu)[4],
                                                   const __half2 (&ga)[N], const __half2 (&gb)[N],
@@ -2809,6 +2865,34 @@ __device__ __forceinline__ void down_oneshot_arm(
     }
 }
 
+// QWR_W20_MOE4_OPT: low-register down arm (rolled chunk loop, one token row at a time, same fdot2
+// order).
+template <int bits, int Tokens, int N, int ChunkKt = kSupDnChunkKt>
+__device__ __forceinline__ void down_oneshot_arm_seq(
+    const std::uint32_t (&sd)[ChunkKt][kSupStripWords(bits)], int wofs,
+    const __half2* __restrict__ xd2, const std::int32_t (&slots)[Tokens], int k, int a, int i0,
+    int i1, int sh, int step0, float (&acc)[Tokens][2]) {
+    std::int32_t roff[N];
+#pragma unroll
+    for (int s = 0; s < N; ++s) roff[s] = slots[s] * (k >> 1) + a;
+#pragma unroll 1
+    for (int t = 0; t < ChunkKt; ++t) {
+        __half2 f[4];
+        exl3::lane_frags_fast<bits>(sd[t][wofs + i0], sd[t][wofs + i1], sh, f);
+#pragma unroll
+        for (int s = 0; s < N; ++s) {
+            const __half2* p = xd2 + roff[s] + step0 + t * 8;
+            const __half2 xa = p[0];
+            const __half2 xb = p[4];
+            acc[s][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[s][0], false);
+            acc[s][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[s][0], false);
+            acc[s][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[s][1], false);
+            acc[s][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[s][1], false);
+            if constexpr (N >= 3) __asm__ volatile("" ::: "memory");
+        }
+    }
+}
+
 template <int bits, int N, int ChunkKt = kSupDnChunkKt>
 __device__ __forceinline__ void down_oneshot_arm2(
     const std::uint32_t (&sd)[ChunkKt][kSupStripWords(bits)], int wofs,
@@ -3127,7 +3211,8 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_decode_kernel(
 }
 
 // QWR_C14_MOE_HORIZ=1: Horizontal Shared+Routed up kernel (T = 4, sh_bits = 6).
-template <int bits, int ShBits, int Tokens, bool W18 = false, bool Pair2 = false>
+template <int bits, int ShBits, int Tokens, bool W18 = false, bool Pair2 = false,
+          bool SeqRow = false>
 __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     const Bf16* __restrict__ x_bf16, const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -3548,7 +3633,25 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
                                        tuu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
             }
             if constexpr (Tokens == 4) {
-                if (ns <= 1) {
+                if constexpr (SeqRow) {
+                    if (ns <= 1) {
+                        up_oneshot_arm_seq<bits, Tokens, 1>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs,
+                                                            xg2, xu2, slots, k, a, i0, i1, sh,
+                                                            kt * 8, acc_g, acc_u);
+                    } else if (ns == 2) {
+                        up_oneshot_arm_seq<bits, Tokens, 2>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs,
+                                                            xg2, xu2, slots, k, a, i0, i1, sh,
+                                                            kt * 8, acc_g, acc_u);
+                    } else if (ns == 3) {
+                        up_oneshot_arm_seq<bits, Tokens, 3>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs,
+                                                            xg2, xu2, slots, k, a, i0, i1, sh,
+                                                            kt * 8, acc_g, acc_u);
+                    } else {
+                        up_oneshot_arm_seq<bits, Tokens, 4>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs,
+                                                            xg2, xu2, slots, k, a, i0, i1, sh,
+                                                            kt * 8, acc_g, acc_u);
+                    }
+                } else if (ns <= 1) {
                     up_oneshot_arm<bits, Tokens, 1>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
                                                     xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
                                                     acc_u);
@@ -3704,7 +3807,7 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
 
 // QWR_C14_MOE_HORIZ=1: Horizontal Shared+Routed down_oneshot_s1 kernel (T = 4, sh_bits = 6).
 template <int bits, int ShBits, int Tokens, int ChunkKt = kSupDnChunkKt, bool W18 = false,
-          bool Pair2 = false>
+          bool Pair2 = false, bool SeqRow = false>
 __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -3972,7 +4075,25 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
                     sm.sD[buf ^ 1], tdu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
             }
             if constexpr (Tokens == 4) {
-                if (ns <= 1) {
+                if constexpr (SeqRow) {
+                    if (ns <= 1) {
+                        down_oneshot_arm_seq<bits, Tokens, 1, ChunkKt>(sm.sD[buf], wofs, xd2,
+                                                                       slots, k, a, i0, i1, sh,
+                                                                       kt * 8, acc);
+                    } else if (ns == 2) {
+                        down_oneshot_arm_seq<bits, Tokens, 2, ChunkKt>(sm.sD[buf], wofs, xd2,
+                                                                       slots, k, a, i0, i1, sh,
+                                                                       kt * 8, acc);
+                    } else if (ns == 3) {
+                        down_oneshot_arm_seq<bits, Tokens, 3, ChunkKt>(sm.sD[buf], wofs, xd2,
+                                                                       slots, k, a, i0, i1, sh,
+                                                                       kt * 8, acc);
+                    } else {
+                        down_oneshot_arm_seq<bits, Tokens, 4, ChunkKt>(sm.sD[buf], wofs, xd2,
+                                                                       slots, k, a, i0, i1, sh,
+                                                                       kt * 8, acc);
+                    }
+                } else if (ns <= 1) {
                     down_oneshot_arm<bits, Tokens, 1, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
                                                                i0, i1, sh, kt * 8, acc);
                 } else if (ns == 2) {
@@ -7011,6 +7132,7 @@ void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& 
                      ex.down.k_bits >= 1 && ex.down.k_bits <= 4 &&
                      ws.up_part != nullptr && ws.fuse_ctr != nullptr && ws.xr_dn != nullptr;
     const bool grp = w20_moe_group_enabled();
+    const bool opt4 = w20_moe4_opt_enabled() && M == 4;
     if (w18) {
         std::uint16_t* act_arg = sup12_gr_nowrite_enabled() ? nullptr : ws.act;
 #define QWR_UP_HORIZ_W18(B, TN, P)                                                               \
@@ -7026,6 +7148,22 @@ void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& 
             QWR_UP_HORIZ_W18(B, TN, false);                                                      \
         }                                                                                        \
     } while (0)
+#define QWR_UP_HORIZ_W18_OPT(B)                                                                  \
+    do {                                                                                         \
+        if (grp) {                                                                               \
+            up_oneshot_horiz_kernel<B, 6, 4, true, true, false><<<g, kThreads, 0, stream>>>(     \
+                x, ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, act_arg, ws.up_part,     \
+                kt_per_slice, ws.fuse_ctr, ws.xr_dn, up_s, sh_gate, sh_up, sh_ws.part_gu,        \
+                sh_ws.ctr, sh_act);                                                              \
+        } else if (opt4) {                                                                       \
+            up_oneshot_horiz_kernel<B, 6, 4, true, false, true><<<g, kThreads, 0, stream>>>(     \
+                x, ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, act_arg, ws.up_part,     \
+                kt_per_slice, ws.fuse_ctr, ws.xr_dn, up_s, sh_gate, sh_up, sh_ws.part_gu,        \
+                sh_ws.ctr, sh_act);                                                              \
+        } else {                                                                                 \
+            QWR_UP_HORIZ_W18(B, 4, false);                                                       \
+        }                                                                                        \
+    } while (0)
         if (M == 6) {
             switch (ex.gate.k_bits) {
             case 1: QWR_UP_HORIZ_W18_SEL(1, 6); break;
@@ -7035,12 +7173,13 @@ void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& 
             }
         } else {
             switch (ex.gate.k_bits) {
-            case 1: QWR_UP_HORIZ_W18_SEL(1, 4); break;
-            case 2: QWR_UP_HORIZ_W18_SEL(2, 4); break;
-            case 3: QWR_UP_HORIZ_W18_SEL(3, 4); break;
-            default: QWR_UP_HORIZ_W18_SEL(4, 4); break;
+            case 1: QWR_UP_HORIZ_W18_OPT(1); break;
+            case 2: QWR_UP_HORIZ_W18_OPT(2); break;
+            case 3: QWR_UP_HORIZ_W18_OPT(3); break;
+            default: QWR_UP_HORIZ_W18_OPT(4); break;
             }
         }
+#undef QWR_UP_HORIZ_W18_OPT
 #undef QWR_UP_HORIZ_W18_SEL
 #undef QWR_UP_HORIZ_W18
     } else {
@@ -7098,6 +7237,7 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
                      ws.xr_dn != nullptr && ws.yrot != nullptr && ws.uniq != nullptr &&
                      ws.uniq_mask != nullptr && ws.uniq_n != nullptr && ws.wts != nullptr;
     const bool grp = w20_moe_group_enabled();
+    const bool opt4_dn = w20_moe4_opt_enabled() && M == 4;
     if (w18) {
 #define QWR_DN_HORIZ_W18(B, TN, CK, P)                                                           \
     do {                                                                                         \
@@ -7121,6 +7261,30 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
             QWR_DN_HORIZ_W18_TOK(B, TN, false);                                                  \
         }                                                                                        \
     } while (0)
+#define QWR_DN_HORIZ_W18_OPT(B)                                                                  \
+    do {                                                                                         \
+        if (grp) {                                                                               \
+            if (dn4) {                                                                           \
+                QWR_DN_HORIZ_W18(B, 4, 4, true);                                                 \
+            } else {                                                                             \
+                QWR_DN_HORIZ_W18(B, 4, 8, true);                                                 \
+            }                                                                                    \
+        } else if (opt4_dn) {                                                                    \
+            if (dn4) {                                                                           \
+                down_oneshot_s1_horiz_kernel<B, 6, 4, 4, true, false, true>                      \
+                    <<<g, kThreads, 0, stream>>>(ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, \
+                                                 nslots, ws.yrot, sh_act, sh_down,              \
+                                                 sh_ws.part_down);                              \
+            } else {                                                                             \
+                down_oneshot_s1_horiz_kernel<B, 6, 4, 8, true, false, true>                      \
+                    <<<g, kThreads, 0, stream>>>(ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, \
+                                                 nslots, ws.yrot, sh_act, sh_down,              \
+                                                 sh_ws.part_down);                              \
+            }                                                                                    \
+        } else {                                                                                 \
+            QWR_DN_HORIZ_W18_TOK(B, 4, false);                                                   \
+        }                                                                                        \
+    } while (0)
         if (M == 6) {
             switch (ex.down.k_bits) {
             case 1: QWR_DN_HORIZ_W18_SEL(1, 6); break;
@@ -7130,12 +7294,13 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
             }
         } else {
             switch (ex.down.k_bits) {
-            case 1: QWR_DN_HORIZ_W18_SEL(1, 4); break;
-            case 2: QWR_DN_HORIZ_W18_SEL(2, 4); break;
-            case 3: QWR_DN_HORIZ_W18_SEL(3, 4); break;
-            default: QWR_DN_HORIZ_W18_SEL(4, 4); break;
+            case 1: QWR_DN_HORIZ_W18_OPT(1); break;
+            case 2: QWR_DN_HORIZ_W18_OPT(2); break;
+            case 3: QWR_DN_HORIZ_W18_OPT(3); break;
+            default: QWR_DN_HORIZ_W18_OPT(4); break;
             }
         }
+#undef QWR_DN_HORIZ_W18_OPT
 #undef QWR_DN_HORIZ_W18_SEL
 #undef QWR_DN_HORIZ_W18_TOK
 #undef QWR_DN_HORIZ_W18
