@@ -817,6 +817,7 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     const bool tree4_step = tree4_ && T == 4 && sampled_dflash_ && draft;
     const bool tree6_step = tree6_ && T == 6 && sampled_dflash_ && draft;
     const bool chain4_step = chain4_ && T == 4 && sampled_dflash_ && draft;
+    const bool chain6_step = chain6_ && T == 6 && sampled_dflash_ && draft;
     const bool tree       = tree4_step || tree6_step;
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     static const bool ple_mapped = [] {
@@ -925,6 +926,17 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
                 // sibling tests; linear chain forward stays active (step_tree4_verify false).
                 const k::SpeculativeSamplingOptions chain_opts{1, k::kSpecTargetSupport};
                 k::speculative_accept_chain4(ws.logits, in_dev_->drafts, &in_dev_->positions[0],
+                                             dims::kVocab, config_dev_, &out_dev_->length,
+                                             &out_dev_->anchor, out_dev_->licensed,
+                                             &out_dev_->licensed_count, &out_dev_->accepted,
+                                             &scratch_->branch_mode, ws.accept_ws,
+                                             ws.accept_ws_bytes, s, dists_->bridge, &chain_opts);
+                step_set_gdn_commit(out_dev_, st.gdn_control(), s);
+            } else if (chain6_step) {
+                // QWR_W20_CHAIN6: exact TREE6 branch-A chain verifier over columns 0..5, no
+                // sibling tests; linear chain forward stays active (step_tree4_verify false).
+                const k::SpeculativeSamplingOptions chain_opts{1, k::kSpecTargetSupport};
+                k::speculative_accept_chain6(ws.logits, in_dev_->drafts, &in_dev_->positions[0],
                                              dims::kVocab, config_dev_, &out_dev_->length,
                                              &out_dev_->anchor, out_dev_->licensed,
                                              &out_dev_->licensed_count, &out_dev_->accepted,
