@@ -759,11 +759,23 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
             auto* base   = static_cast<std::uint8_t*>(ws.linear_ws);
             auto* xr_out = reinterpret_cast<std::uint16_t*>(base);
             auto* part_o = reinterpret_cast<float*>(base + xr_b);
-            k::gdn_out_norm_rot_exl3(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows,
-                                     w.norm.data, kw_out.suh, xr_out, T, s);
-            mark(8);
-            k::exl3_dense_gemv(xr_out, T, kw_out, part_o, s);
-            k::exl3_dense_out_had(part_o, T, kw_out, k::linear_gr_write(ws.X, ws.inj), s);
+            // QWR_W20_ATTN4_OPT=1: one fused norm_rot + coalesced GEMV + last-slice epilogue
+            // launch (bit-identical). Falls back to the three-launch default when off.
+            if (k::exl3_w20_attn4_gdn_out(ws.core, ws.qkvz + dims::kGdnConvChannels,
+                                          dims::kGdnQkvzRows, w.norm.data, T, kw_out, part_o,
+                                          k::linear_gr_write(ws.X, ws.inj), s)) {
+                mark(8);
+            } else {
+                k::gdn_out_norm_rot_exl3(ws.core, ws.qkvz + dims::kGdnConvChannels,
+                                         dims::kGdnQkvzRows, w.norm.data, kw_out.suh, xr_out, T,
+                                         s);
+                mark(8);
+                if (!k::exl3_w20_attn4_prerot(xr_out, T, kw_out, part_o,
+                                              k::linear_gr_write(ws.X, ws.inj), s)) {
+                    k::exl3_dense_gemv(xr_out, T, kw_out, part_o, s);
+                    k::exl3_dense_out_had(part_o, T, kw_out, k::linear_gr_write(ws.X, ws.inj), s);
+                }
+            }
         } else {
             k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows,
                             w.norm.data, ws.normed, T, s);

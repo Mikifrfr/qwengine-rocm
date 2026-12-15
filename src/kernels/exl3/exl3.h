@@ -265,6 +265,26 @@ void exl3_dense_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Wei
 void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight& w,
                         const LinearEpilogueParams& epilogue, hipStream_t stream);
 
+// QWR_W20_ATTN4_OPT=1 (default OFF, T = 4 only): coalesced-reader (shfl) dense GEMV path and the
+// fused rotate + coalesced GEMV + slice reduce + H128 + epilogue kernel for QSA q/o (and PLE key).
+// The arithmetic is the exact per-shape slice geometry of exl3_linear/gemv_rows_kernel/out_had, so
+// every candidate output is bit-identical to the default path; only the launch structure and the
+// trellis load instruction sequence change. Read per call so one process can A/B.
+bool exl3_w20_attn4_enabled();
+
+// Fused coalesced GEMV (pre-rotated xr, same slices as exl3_dense_gemv) + final slice reduce +
+// H128/svh/epilogue, replacing exl3_dense_gemv + exl3_dense_out_had for GDN out (n=2048, k=4096).
+// Returns false (without launching) when the flag is off or the shape/bits/epilogue do not match.
+bool exl3_w20_attn4_prerot(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight& w,
+                           float* part, const LinearEpilogueParams& epilogue, hipStream_t stream);
+
+// Fused GDN out path: folds gdn_out_norm_rot_exl3(core, z, norm_w, w.suh) + coalesced GEMV +
+// last-slice H128/epilogue into one launch (replaces norm_rot + exl3_w20_attn4_prerot). Same
+// per-value expression and slice order as gdn_out_norm_rot_exl3 + exl3_dense_gemv + out_had.
+bool exl3_w20_attn4_gdn_out(const hip_bfloat16* core, const hip_bfloat16* z, std::int32_t z_ld,
+                            const float* norm_w, std::int32_t tokens, const Exl3Weight& w,
+                            float* part, const LinearEpilogueParams& epilogue, hipStream_t stream);
+
 // ------------------------------------------------- shared-expert T=1 fusion (QWR_SHEXP_BW)
 // At T=1 the three dense shared-expert projections are one 2.36 MB stream of 6-bit trellis per
 // layer, but the dense GEMV geometry only puts a few hundred warps on it (~55 GB/s measured). This

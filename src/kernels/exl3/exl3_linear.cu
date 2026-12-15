@@ -22,6 +22,7 @@
 #include "kernels/common/top2.cuh"
 #include "kernels/exl3/exl3_hadamard.cuh"
 #include "kernels/exl3/exl3_mcg.cuh"
+#include "kernels/gdn/hip_common.cuh"
 #include "kernels/linear/linear_output.cuh"
 
 #include <hip/hip_bfloat16.h>
@@ -1125,6 +1126,13 @@ bool sup4_dense_all_enabled() {
     return enabled;
 }
 
+// QWR_W20_ATTN4_OPT=1 (default OFF, T = 4 verify): coalesced shfl dense reader and fused
+// rotate/GEMV/slice-reduce/epilogue for QSA q, QSA o and GDN out. Read per launch for A/B.
+bool w20_attn4_opt_on() {
+    const char* v = std::getenv("QWR_W20_ATTN4_OPT");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
 __device__ __forceinline__ std::uint32_t sup_pack2(std::uint16_t lo, std::uint16_t hi) {
     return static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
 }
@@ -1926,6 +1934,279 @@ __global__ __launch_bounds__(256) void gemv_rows_had_kernel(
             const float y = v[i] * __half2float(sv[lane * 4 + i]);
             epi_store(ep, n, col0 + lane * 4 + i, t, y);
         }
+    }
+}
+
+// QWR_W20_ATTN4_OPT=1 (default OFF, T = 4): fused rotate + coalesced shfl GEMV + slice reduce +
+// H128/svh/epilogue in ONE launch per projection. Covers QSA q (n=8192, k=2048, slices=5,
+// per=26 kt), QSA o and GDN out (n=2048, k=4096, slices=8, per=32 kt). Grid = (n/128, slices),
+// 8 warps/CTA, one 16-column tile per warp; the slice count, per-slice k range, kt-ascending
+// fdot2 order and per-element slice sum order are the default gemv_rows_kernel + out_had_kernel
+// ones, so every output is bit-identical. FoldRot also folds rot_rows_kernel into the CTA: each
+// warp rotates the 128-wide chunks its 16-k-tile range touches (identical bf16*suh -> H128 ->
+// f16-round expression, into LDS), so no xr global round-trip or separate rotate launch exists.
+// The last arriving slice CTA of each 128-column block reduces the L2-hot partial planes and runs
+// the output transform, removing the out_had launch. Counters wrap back to 0 on every call.
+__device__ unsigned int g_w20_attn4_arrive[128];
+
+// Mode 0: prerecorded xr global (GDN out after gdn_out_norm_rot_exl3).
+// Mode 1: fold rot_rows(x, suh) into the CTA (QSA q/o projections).
+// Mode 2: fold gdn_out_norm_rot_exl3(core, z, norm_w, out.suh) into the CTA (GDN out).
+template <int bits, int Mode>
+__global__ __launch_bounds__(256) void w20_attn4_fused_kernel(
+    const Bf16* __restrict__ x, const __half* __restrict__ suh,
+    const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
+    const __half* __restrict__ svh, std::int32_t k, std::int32_t n, std::int32_t kt_per,
+    std::int32_t slices, float* __restrict__ part, LinearEpilogueParams ep,
+    const hip_bfloat16* __restrict__ core, const hip_bfloat16* __restrict__ z, std::int32_t z_ld,
+    const float* __restrict__ norm_w) {
+    static_assert(bits == 6 || bits == 8, "attn4: coalesced reader supports 6/8-bit");
+    constexpr int Tokens = 4;
+    constexpr int kWords = 8 * bits;
+    constexpr int DS     = 4;
+    constexpr bool kFold = Mode != 0;
+    __shared__ std::uint32_t s_xu[kFold ? Tokens : 1][kFold ? 256 : 1];
+    __shared__ float sY[Tokens][128];
+    __shared__ int s_last;
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
+    const int colblk = static_cast<int>(blockIdx.x);
+    const int slice  = static_cast<int>(blockIdx.y);
+    const int col0   = colblk * 128;
+    const int ntile  = colblk * 8 + warp;
+    const int g      = lane >> 2;
+    const int a      = lane & 3;
+    const int ntiles = n >> 4;
+    const int kt_total = k >> 4;
+    const int kt_begin = slice * kt_per;
+    const int kt_end   = std::min(kt_total, kt_begin + kt_per);
+    const int avail    = kt_end - kt_begin;
+
+    int c_begin = 0;
+    if constexpr (kFold) {
+        c_begin = kt_begin >> 3;
+        const int c_end = ((kt_end << 4) - 1) >> 7;
+        const int nchunks = c_end - c_begin + 1;
+        for (int cl = warp; cl < nchunks; cl += 8) {
+            const int kbase = (c_begin + cl) * 128;
+            if constexpr (Mode == 2) {
+                const int d = lane * 4;
+                const float4 wd = load_vec<float4>(norm_w + d);
+                const int col = kbase + d;
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    const std::int64_t co = static_cast<std::int64_t>(t) * dims::kGdnValueDim + col;
+                    const float c0 = hip::bf16_to_f32(core[co + 0]);
+                    const float c1 = hip::bf16_to_f32(core[co + 1]);
+                    const float c2 = hip::bf16_to_f32(core[co + 2]);
+                    const float c3 = hip::bf16_to_f32(core[co + 3]);
+                    const float z0 = hip::bf16_to_f32(z[static_cast<std::int64_t>(t) * z_ld + col + 0]);
+                    const float z1 = hip::bf16_to_f32(z[static_cast<std::int64_t>(t) * z_ld + col + 1]);
+                    const float z2 = hip::bf16_to_f32(z[static_cast<std::int64_t>(t) * z_ld + col + 2]);
+                    const float z3 = hip::bf16_to_f32(z[static_cast<std::int64_t>(t) * z_ld + col + 3]);
+                    float sum = c0 * c0;
+                    sum       = fmaf(c1, c1, sum);
+                    sum       = fmaf(c2, c2, sum);
+                    sum       = fmaf(c3, c3, sum);
+                    sum = hip::warp_sum(sum);
+                    const float inv = rsqrtf(sum * (1.0f / dims::kGdnHeadDim) + dims::kRmsEps);
+                    const auto gated_bf16 = [&](float c, float w, float zv) {
+                        const float n = hip::round_bf16(c * inv);
+                        return hip::round_bf16(n * w * hip::sigmoid(zv));
+                    };
+                    const __half* su = suh + col;
+                    float v[4];
+                    v[0] = gated_bf16(c0, wd.x, z0) * __half2float(su[0]);
+                    v[1] = gated_bf16(c1, wd.y, z1) * __half2float(su[1]);
+                    v[2] = gated_bf16(c2, wd.z, z2) * __half2float(su[2]);
+                    v[3] = gated_bf16(c3, wd.w, z3) * __half2float(su[3]);
+                    exl3::had128_wave_scaled(v, lane);
+                    auto* p = reinterpret_cast<std::uint32_t*>(&s_xu[t][cl * 64]) + lane * 2;
+                    p[0] = sup_pack2(h_bits(__float2half_rn(v[0])), h_bits(__float2half_rn(v[1])));
+                    p[1] = sup_pack2(h_bits(__float2half_rn(v[2])), h_bits(__float2half_rn(v[3])));
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    const Bf16* src  = x + static_cast<std::size_t>(t) * k + kbase;
+                    const __half* su = suh + kbase;
+                    float v[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int idx = lane * 4 + i;
+                        v[i]          = bf16_to_float_d(src[idx]) * __half2float(su[idx]);
+                    }
+                    exl3::had128_wave_scaled(v, lane);
+                    auto* p = reinterpret_cast<std::uint32_t*>(&s_xu[t][cl * 64]) + lane * 2;
+                    p[0] = sup_pack2(h_bits(__float2half_rn(v[0])), h_bits(__float2half_rn(v[1])));
+                    p[1] = sup_pack2(h_bits(__float2half_rn(v[2])), h_bits(__float2half_rn(v[3])));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    float acc[Tokens][2];
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) acc[t][0] = acc[t][1] = 0.0f;
+
+    auto dot = [&](int kt, const __half2 (&f)[4]) {
+        if constexpr (kFold) {
+            const int cl  = (kt >> 3) - c_begin;
+            const int off = cl * 64 + (kt & 7) * 8 + a;
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const std::uint32_t* xp = &s_xu[t][off];
+                const __half2 xa = *reinterpret_cast<const __half2*>(xp);
+                const __half2 xb = *reinterpret_cast<const __half2*>(xp + 4);
+                acc[t][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[t][0], false);
+                acc[t][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[t][0], false);
+                acc[t][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[t][1], false);
+                acc[t][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[t][1], false);
+            }
+        } else {
+            const int kbase = kt * 16 + 2 * a;
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const __half* xrow = reinterpret_cast<const __half*>(xr) +
+                                     static_cast<std::size_t>(t) * k + kbase;
+                const __half2 xa = *reinterpret_cast<const __half2*>(xrow);
+                const __half2 xb = *reinterpret_cast<const __half2*>(xrow + 8);
+                acc[t][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[t][0], false);
+                acc[t][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[t][0], false);
+                acc[t][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[t][1], false);
+                acc[t][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[t][1], false);
+            }
+        }
+    };
+
+    const u32* tbase             = reinterpret_cast<const u32*>(trellis);
+    const std::size_t tile_stride = static_cast<std::size_t>(ntiles) * kWords;
+    const u32* tp = tbase + (static_cast<std::size_t>(kt_begin) * ntiles + ntile) * kWords;
+    const u32* last = tp + static_cast<std::size_t>(avail - 1) * tile_stride;
+
+    const int at = lane * 8 * bits + bits - 16;
+    const int r0 = at >> 5;
+    const int o0 = at & 31;
+    int p = r0 & ~1;
+    if (p < 0) p += kWords;
+    int q = p + 2;
+    if (q >= kWords) q -= kWords;
+    const int lp   = p >> 1;
+    const int lq   = q >> 1;
+    const bool odd = (r0 & 1) != 0;
+    const int qsh  = 80 - o0 - 7 * bits;
+
+    uint2 V[DS];
+#pragma unroll
+    for (int d = 0; d < DS; ++d) {
+        const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+        if (src > last) src = last;
+        V[d] = shfl_load_68<bits>(src, lane);
+    }
+    int ktl = 0;
+    for (; ktl + DS <= avail; ktl += DS) {
+        const int lim = avail - 1 - ktl;
+#pragma unroll
+        for (int d = 0; d < DS; ++d) {
+            const int pd   = (DS + d) <= lim ? (DS + d) : lim;
+            const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
+            const uint2 Vn = shfl_load_68<bits>(src, lane);
+            __half2 f[4];
+            shfl_frags_68<bits>(V[d], lane, lp, lq, odd, qsh, f);
+            dot(kt_begin + ktl + d, f);
+            V[d] = Vn;
+        }
+        tp += static_cast<std::size_t>(DS) * tile_stride;
+    }
+    for (; ktl < avail; ++ktl) {
+        const uint2 Vv = shfl_load_68<bits>(tp, lane);
+        __half2 f[4];
+        shfl_frags_68<bits>(Vv, lane, lp, lq, odd, qsh, f);
+        dot(kt_begin + ktl, f);
+        tp += tile_stride;
+    }
+
+    const std::size_t sstride = static_cast<std::size_t>(Tokens) * static_cast<std::size_t>(n);
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        acc[t][0] += dpp_xor1(acc[t][0]);
+        acc[t][0] += dpp_xor2(acc[t][0]);
+        acc[t][1] += dpp_xor1(acc[t][1]);
+        acc[t][1] += dpp_xor2(acc[t][1]);
+        if (a == 0) {
+            float* dst = part + static_cast<std::size_t>(slice) * sstride +
+                         static_cast<std::size_t>(t) * n + col0 + warp * 16 + g;
+            dst[0] = acc[t][0];
+            dst[8] = acc[t][1];
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        s_last = (atomicInc(&g_w20_attn4_arrive[colblk],
+                            static_cast<unsigned>(slices - 1)) ==
+                  static_cast<unsigned>(slices - 1))
+                     ? 1
+                     : 0;
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+
+    for (int idx = tid; idx < Tokens * 128; idx += 256) {
+        const int t = idx >> 7;
+        const int c = idx & 127;
+        const volatile float* pv = part + static_cast<std::size_t>(t) * n + col0 + c;
+        float v = 0.0f;
+#pragma unroll 4
+        for (int s = 0; s < slices; ++s) v += pv[static_cast<std::size_t>(s) * sstride];
+        sY[t][c] = v;
+    }
+    __syncthreads();
+    if (warp < Tokens) {
+        const int t = warp;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = sY[t][lane * 4 + i];
+        exl3::had128_wave_scaled(v, lane);
+        const __half* sv = svh + col0;
+        float y[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) y[i] = v[i] * __half2float(sv[lane * 4 + i]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) epi_store(ep, n, col0 + lane * 4 + i, t, y[i]);
+    }
+}
+
+bool w20_attn4_fold_ok(std::int32_t k, std::int32_t per, std::int32_t slices) {
+    if (per <= 0 || slices <= 0 || (k % 128) != 0) return false;
+    const int kt_total = k >> 4;
+    for (int s = 0; s < slices; ++s) {
+        const int b = s * per;
+        const int e = std::min(kt_total, b + per);
+        if (b >= e) return false;
+        const int c0 = b >> 3;
+        const int c1 = ((e << 4) - 1) >> 7;
+        if (c1 - c0 + 1 > 4) return false;
+    }
+    return true;
+}
+
+template <int bits, int Mode>
+void launch_w20_attn4_fused(const Bf16* x, const __half* suh, const std::uint16_t* xr,
+                            const Exl3Weight& w, std::int32_t kt_per, std::int32_t slices,
+                            float* part, const LinearEpilogueParams& ep, hipStream_t stream,
+                            const hip_bfloat16* core = nullptr,
+                            const hip_bfloat16* z = nullptr, std::int32_t z_ld = 0,
+                            const float* norm_w = nullptr) {
+    const dim3 grid(static_cast<unsigned>(w.n / 128), static_cast<unsigned>(slices));
+    w20_attn4_fused_kernel<bits, Mode><<<grid, 256, 0, stream>>>(
+        x, suh, xr, w.trellis, w.svh, w.k, w.n, kt_per, slices, part, ep, core, z, z_ld, norm_w);
+    if (hipGetLastError() != hipSuccess) {
+        throw std::runtime_error("w20_attn4_fused: launch failed");
     }
 }
 
@@ -5342,7 +5623,8 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
 #define QWR_EXL3_VERIFY(Tok)                                                                  \
     do {                                                                                      \
         if constexpr (bits == 6 || bits == 8) {                                               \
-            if (c14_dense_shfl_enabled() || w18_head_mode() == 1) {                           \
+            if (c14_dense_shfl_enabled() || w18_head_mode() == 1 ||                           \
+                (w20_attn4_opt_on() && tokens == 4)) {                                  \
                 gemv_rows_kernel<bits, Tok, true><<<grid, kGemvWarps * 32, 0, stream>>>(      \
                     xr, w.trellis, part, w.k, w.n, per);                                      \
             } else {                                                                          \
@@ -5553,6 +5835,24 @@ void launch_dense(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
     auto* part = reinterpret_cast<float*>(xr + static_cast<std::size_t>(rows_pad) * w.k);
 
     const dim3 rot_grid(static_cast<unsigned>(w.k / 128), static_cast<unsigned>(rows_pad));
+
+    // QWR_W20_ATTN4_OPT=1 (default OFF): QSA q (8192 x 2048) / QSA o + GDN out (2048 x 4096) at
+    // T = 4 run as one fused rotate + coalesced GEMV + last-slice epilogue launch. Same slice
+    // geometry and reduction order as gemv_rows_kernel + out_had_kernel -> bit-identical.
+    if constexpr (bits == 6 || bits == 8) {
+        if (w20_attn4_opt_on() && tokens == 4 && n_out == 0 && !ws && !wmma &&
+            head_chunks == nullptr && ep.kind != LinearEpilogue::TopKTiles &&
+            w.n <= 16384 &&
+            ((w.k == 2048 && w.n == 8192) || (w.k == 4096 && w.n == 2048))) {
+            const int per    = gemv_kt_per_slice(w.n, w.k);
+            const int slices = gemv_slices(w.n, w.k);
+            if (w20_attn4_fold_ok(w.k, per, slices)) {
+                launch_w20_attn4_fused<bits, 1>(x, w.suh, nullptr, w, per, slices, part, ep,
+                                                stream);
+                return;
+            }
+        }
+    }
 
     // QWR_SUP_DENSE=1 (default OFF): T = 2..4 dense verify/GDN projections run as ONE launch, with
     // the H128 input rotate folded into the GEMV workgroups (see gemv_sup_kernel). Gated to the
@@ -6066,6 +6366,8 @@ void exl3_dense_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Wei
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("exl3_dense_gemv: launch failed");
 }
 
+bool exl3_w20_attn4_enabled() { return w20_attn4_opt_on(); }
+
 void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight& w,
                         const LinearEpilogueParams& ep, hipStream_t stream) {
     check_staged(w, tokens, "exl3_dense_out_had");
@@ -6077,6 +6379,56 @@ void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("exl3_dense_out_had: launch failed");
     }
+}
+
+bool exl3_w20_attn4_prerot(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight& w,
+                           float* part, const LinearEpilogueParams& ep, hipStream_t stream) {
+    if (!w20_attn4_opt_on() || tokens != 4 || xr == nullptr || part == nullptr ||
+        ep.out == nullptr) {
+        return false;
+    }
+    if (w.k != 4096 || w.n != 2048 || (w.n % 128) != 0 || (w.k % 128) != 0 ||
+        (w.k_bits != 6 && w.k_bits != 8) || w.trellis == nullptr || w.svh == nullptr ||
+        ep.kind == LinearEpilogue::TopKTiles) {
+        return false;
+    }
+    const int per    = gemv_kt_per_slice(w.n, w.k);
+    const int slices = gemv_slices(w.n, w.k);
+    if (per <= 0 || (w.k >> 4) < per || slices <= 0 || slices > 32) return false;
+    if (w.k_bits == 6) {
+        launch_w20_attn4_fused<6, 0>(nullptr, nullptr, xr, w, per, slices, part, ep, stream);
+    } else {
+        launch_w20_attn4_fused<8, 0>(nullptr, nullptr, xr, w, per, slices, part, ep, stream);
+    }
+    return true;
+}
+
+bool exl3_w20_attn4_gdn_out(const hip_bfloat16* core, const hip_bfloat16* z, std::int32_t z_ld,
+                            const float* norm_w, std::int32_t tokens, const Exl3Weight& w,
+                            float* part, const LinearEpilogueParams& ep, hipStream_t stream) {
+    if (!w20_attn4_opt_on() || tokens != 4 || core == nullptr || z == nullptr ||
+        norm_w == nullptr || part == nullptr || ep.out == nullptr) {
+        return false;
+    }
+    if (w.k != 4096 || w.n != 2048 || (w.n % 128) != 0 || (w.k % 128) != 0 ||
+        z_ld < 4096 || (z_ld % 4) != 0 || (w.k_bits != 6 && w.k_bits != 8) ||
+        w.trellis == nullptr || w.suh == nullptr || w.svh == nullptr ||
+        ep.kind == LinearEpilogue::TopKTiles) {
+        return false;
+    }
+    const int per    = gemv_kt_per_slice(w.n, w.k);
+    const int slices = gemv_slices(w.n, w.k);
+    if (per <= 0 || slices <= 0 || slices > 32 || !w20_attn4_fold_ok(w.k, per, slices)) {
+        return false;
+    }
+    if (w.k_bits == 6) {
+        launch_w20_attn4_fused<6, 2>(nullptr, w.suh, nullptr, w, per, slices, part, ep, stream,
+                                     core, z, z_ld, norm_w);
+    } else {
+        launch_w20_attn4_fused<8, 2>(nullptr, w.suh, nullptr, w, per, slices, part, ep, stream,
+                                     core, z, z_ld, norm_w);
+    }
+    return true;
 }
 
 // ------------------------------------------------------------------- shared-expert T=1 fusion
@@ -6462,7 +6814,7 @@ void launch_c14_gdn_pair(const std::uint16_t* xr_a, const std::uint16_t* xr_b,
                          std::int32_t out_ld, hipStream_t stream) {
     const unsigned blocks = static_cast<unsigned>((wqkv.n + wz.n) / 128);
     if constexpr (bits == 6 || bits == 8) {
-        if (w18_head_mode() == 1) {
+        if (w18_head_mode() == 1 || (Tokens == 4 && w20_attn4_opt_on())) {
             gemv_rows_had_pair_raw_kernel<bits, Tokens, true><<<blocks, 256, 0, stream>>>(
                 xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n,
                 out_qkvz, out_ld);
