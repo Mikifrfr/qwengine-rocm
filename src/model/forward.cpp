@@ -85,6 +85,17 @@ bool router_wide_enabled() {
     return wide;
 }
 
+// QWR_W20_T8_FAST=1 (default OFF): extend the T <= 6 verify fast paths to T = 7/8 (fused GDN
+// pre-projection, pair-decode dense GEMV routed in exl3_linear, router/gate top-k fusion, QSA split
+// balance and MTP-layer QSA KVI fusion). T <= 6 and the default T = 7/8 path are unchanged.
+bool w20_t8_fast() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_W20_T8_FAST");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // QWR_DEBUG_GR=1 prints the RMS of the gated-residual intermediates (kept in the tree because it
 // is the fastest way to isolate an EXL3 GR mismatch from an attention/MoE mismatch).
 void debug_rms(const char* tag, const void* data, std::size_t count, bool bf16, hipStream_t s) {
@@ -387,8 +398,8 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
         const char* v = std::getenv("QWR_SUP8_GR_UPMIX");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
-    if (sup11_gr_upmix && T >= 2 && T <= 6 && slices_up == 1 && kw_up.k == 256 && kw_up.n == 8192 &&
-        kw_up.k_bits >= 5) {
+    if (sup11_gr_upmix && T >= 2 && T <= (w20_t8_fast() ? 8 : 6) && slices_up == 1 &&
+        kw_up.k == 256 && kw_up.n == 8192 && kw_up.k_bits >= 5) {
         k::exl3_gr_up_mix_sup11(xr_up, T, kw_up, ws.Xn, ws.gr_up, mix_out, s);
         mark(4);
     } else if (sup8_gr_upmix && slices_up == 1 && kw_up.k == 256 && kw_up.n == 8192 &&
@@ -675,7 +686,8 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     const bool gdn_pre_width =
-        T == 4 || (T == 6 && io.pass == Pass::Verify && w20_attn_t());
+        T == 4 || (T == 6 && io.pass == Pass::Verify && w20_attn_t()) ||
+        ((T == 7 || T == 8) && io.pass == Pass::Verify && w20_t8_fast());
     if (c14_gdn_pre_fuse > 0 && gdn_pre_width && io.pass != Pass::Prefill &&
         w.qkv.k == dims::kHidden && w.z.k == dims::kHidden && w.qkv.k_bits == w.z.k_bits &&
         w.qkv.k_bits >= 5 && w.qkv.n == dims::kGdnConvChannels) {
@@ -956,13 +968,15 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     bool topk_fused  = false;
     if (router_wide_enabled() && T == 1) {
         router_wide = k::router_gemv_wide(router_w, ws.mix_bf16, ws.router, s);
-    } else if (c14_router_topk_fuse && T >= 2 && T <= 6 && io.pass != Pass::Prefill) {
+    } else if (c14_router_topk_fuse && T >= 2 && T <= (w20_t8_fast() ? 8 : 6) &&
+               io.pass != Pass::Prefill) {
         topk_fused = k::router_gate_topk_batch(router_w, w.shared_gate.data, ws.mix_bf16, T,
                                                ws.router, ws.shexp_gate, ws.exl3_moe.idx,
                                                ws.exl3_moe.wts, ws.exl3_moe.sh_gate, s);
         gate_fused  = topk_fused;
         router_wide = topk_fused;
-    } else if (router_gate_fuse && T >= 2 && T <= 6 && io.pass != Pass::Prefill) {
+    } else if (router_gate_fuse && T >= 2 && T <= (w20_t8_fast() ? 8 : 6) &&
+               io.pass != Pass::Prefill) {
         gate_fused = k::router_gate_batch(router_w, w.shared_gate.data, ws.mix_bf16, T, ws.router,
                                           ws.shexp_gate, s);
         router_wide = gate_fused;
@@ -1282,7 +1296,9 @@ void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream
         const char* v = std::getenv("QWR_C14_MTP_FAST");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
-    if (qsa_kvi_fuse && ((T >= 2 && T <= 6) || (c14_mtp_fast && T == 1)) && w.k.k_bits >= 5 &&
+    const bool kvi_width =
+        (T >= 2 && T <= 6) || (w20_t8_fast() && T >= 7 && T <= 8) || (c14_mtp_fast && T == 1);
+    if (qsa_kvi_fuse && kvi_width && w.k.k_bits >= 5 &&
         w.k.k_bits == w.v.k_bits && w.k.k_bits == w.idx_qk.k_bits && w.k.k == dims::kHidden &&
         w.v.k == dims::kHidden && w.idx_qk.k == dims::kHidden) {
         k::exl3_qsa_kvi_sup7(ws.mix_bf16, T, exl3_view(w.k), exl3_view(w.v), exl3_view(w.idx_qk),

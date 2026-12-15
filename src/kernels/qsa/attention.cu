@@ -1226,6 +1226,15 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
 // ---------------------------------------------------------------------------------------------
 // Host side
 // ---------------------------------------------------------------------------------------------
+// QWR_W20_T8_FAST=1 (default OFF): T = 7/8 verify attention split balance and nosplit window.
+bool w20_t8_fast_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_W20_T8_FAST");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 int32_t cached_compute_units() {
     static std::atomic<int32_t> cached{0};
     const int32_t value = cached.load(std::memory_order_relaxed);
@@ -1459,7 +1468,8 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
     if (splits > 1) {
         if constexpr (Format == KvFormat::Q4_0) {
             const bool tree6_grp = tree && tokens == 6 && w20_qsa6_enabled();
-            if (!tree6_grp && c14_qsa_nosplit_enabled() && tokens >= 2 && tokens <= 6) {
+            const std::int32_t nosplit_max = w20_t8_fast_enabled() ? 8 : 6;
+            if (!tree6_grp && c14_qsa_nosplit_enabled() && tokens >= 2 && tokens <= nosplit_max) {
                 qsa_attention_nosplit_kernel<StoreF32>
                     <<<dim3(kQsaHeads, static_cast<unsigned>(tokens)), dim3(kAttnThreads), 0,
                        stream>>>(cache, q, qkv, gate_ld, positions, selected, counts, out, tree,
@@ -1606,6 +1616,13 @@ std::int32_t qsa_attention_splits(std::int32_t tokens) {
     // One workgroup per (token, KV head, split); spread the two KV heads of a decode step over the
     // compute units, capped so every split still gets at least one 24-key chunk.
     const int32_t units = tokens * kQsaKvHeads;
+    if (w20_t8_fast_enabled() && (tokens == 7 || tokens == 8)) {
+        // T = 7/8: ceil(60 / units) launches 70/64 CTAs, overflowing the 60 CUs by one short tail
+        // wave that doubles the wall time. Floor keeps the whole grid in one wave (7: 4x14=56,
+        // 8: 3x16=48 CTAs); token order and split merge arithmetic are unchanged.
+        const int32_t want = cached_compute_units() / units;
+        return std::clamp(want, 1, kMaxSplits);
+    }
     const int32_t want  = (cached_compute_units() + units - 1) / units;
     return std::clamp(want, 1, kMaxSplits);
 }

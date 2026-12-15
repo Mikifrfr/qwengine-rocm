@@ -206,22 +206,35 @@ __launch_bounds__(Warps * 32) __global__ void gemv_float_wide_kernel(
 // Covers all 40 MoE routers (F32 or BF16) and all 30 GDN `ab` projections on verify steps:
 // loads each weight row ONCE in 512 B uint4 bursts instead of T separate scalar passes, keeping
 // the exact lane-strided summation order and warp_sum tree of gemv_float_kernel (0/96 bit-exact).
-template <ggml::GgmlType T, int Tokens, int Warps = kGemvWarps,
+// QWR_W20_T8_FAST=1 (default OFF): T = 7/8 router/shared-gate/ab batched wide GEMV.
+bool w20_t8_fast_enabled_linear() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_W20_T8_FAST");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+template <ggml::GgmlType T, int Tokens, bool CompactX = false, int Warps = kGemvWarps,
           int Batch = (T == GgmlType::F32 ? 2 : 1)>
 __launch_bounds__(Warps * 32) __global__ void gemv_float_wide_batch_kernel(
     const void* __restrict__ w, const Bf16* __restrict__ x, std::int32_t k, std::int32_t n,
     float* __restrict__ out, std::int32_t out_ld,
     const float* __restrict__ gate_w = nullptr, float* __restrict__ gate_out = nullptr) {
     static_assert(T == GgmlType::F32 || T == GgmlType::BF16);
-    static_assert(Tokens >= 2 && Tokens <= 6);
+    static_assert(Tokens >= 2 && Tokens <= 8);
     constexpr int kPerLane = (T == GgmlType::F32) ? 4 : 8;  // 16 B of weights per lane
     constexpr int kGroup   = 32 * kPerLane;                // 128 F32 / 256 BF16 elements
     constexpr int kRound   = Batch * kGroup;               // 256 elements/round for both types
     using Vec = uint4;
 
-    extern __shared__ float smem[];
-    float* sx = smem;                         // [Tokens][k] widened BF16 activations
-    float* sw = smem + Tokens * k;            // [Warps][Batch][kGroup] transposed weights
+    extern __shared__ unsigned char smem_raw[];
+    const std::size_t kSxBytes =
+        CompactX ? static_cast<std::size_t>(Tokens) * k * sizeof(Bf16)
+                 : static_cast<std::size_t>(Tokens) * k * sizeof(float);
+    float* sx = reinterpret_cast<float*>(smem_raw);  // [Tokens][k] widened BF16 activations
+    Bf16* sx_b = reinterpret_cast<Bf16*>(smem_raw);  // compact [Tokens][k] BF16 activations
+    float* sw = reinterpret_cast<float*>(smem_raw + ((kSxBytes + 15u) & ~std::size_t(15u)));
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -232,18 +245,29 @@ __launch_bounds__(Warps * 32) __global__ void gemv_float_wide_batch_kernel(
     for (int base = 0; base < total_x; base += (Warps * 32) * 8) {
         const int i = base + tid * 8;
         if (i + 8 <= total_x) {
-            const uint4 raw  = *reinterpret_cast<const uint4*>(x + i);
-            const float2 a0  = bf16x2_bits_to_float2(raw.x);
-            const float2 a1  = bf16x2_bits_to_float2(raw.y);
-            const float2 a2  = bf16x2_bits_to_float2(raw.z);
-            const float2 a3  = bf16x2_bits_to_float2(raw.w);
-            *reinterpret_cast<float4*>(sx + i)     = make_float4(a0.x, a0.y, a1.x, a1.y);
-            *reinterpret_cast<float4*>(sx + i + 4) = make_float4(a2.x, a2.y, a3.x, a3.y);
+            const uint4 raw = *reinterpret_cast<const uint4*>(x + i);
+            if constexpr (CompactX) {
+                *reinterpret_cast<uint4*>(sx_b + i) = raw;
+            } else {
+                const float2 a0 = bf16x2_bits_to_float2(raw.x);
+                const float2 a1 = bf16x2_bits_to_float2(raw.y);
+                const float2 a2 = bf16x2_bits_to_float2(raw.z);
+                const float2 a3 = bf16x2_bits_to_float2(raw.w);
+                *reinterpret_cast<float4*>(sx + i)     = make_float4(a0.x, a0.y, a1.x, a1.y);
+                *reinterpret_cast<float4*>(sx + i + 4) = make_float4(a2.x, a2.y, a3.x, a3.y);
+            }
         } else {
-            for (int j = 0; i + j < total_x; ++j) sx[i + j] = bf16_to_float_d(x[i + j]);
+            for (int j = 0; i + j < total_x; ++j) {
+                if constexpr (CompactX) sx_b[i + j] = x[i + j];
+                else sx[i + j] = bf16_to_float_d(x[i + j]);
+            }
         }
     }
     __syncthreads();
+    auto xval = [&](int s, int idx) -> float {
+        if constexpr (CompactX) return bf16_to_float_d(sx_b[s * k + idx]);
+        else return sx[s * k + idx];
+    };
 
     // QWR_SUP7_ROUTER_GATE: optional extra CTA computes the F32 shared-expert gate dot for all
     // Tokens from the already-staged LDS activations (exact same lane-strided sum as gr_gate_f32).
@@ -255,7 +279,7 @@ __launch_bounds__(Warps * 32) __global__ void gemv_float_wide_batch_kernel(
         for (int i = lane; i < k; i += 32) {
             const float gw = gate_w[i];
 #pragma unroll
-            for (int s = 0; s < Tokens; ++s) gacc[s] = fmaf(sx[s * k + i], gw, gacc[s]);
+            for (int s = 0; s < Tokens; ++s) gacc[s] = fmaf(xval(s, i), gw, gacc[s]);
         }
 #pragma unroll
         for (int s = 0; s < Tokens; ++s) {
@@ -303,7 +327,7 @@ __launch_bounds__(Warps * 32) __global__ void gemv_float_wide_batch_kernel(
                 const float wv = slot[g * kGroup + lane + 32 * t];
 #pragma unroll
                 for (int s = 0; s < Tokens; ++s) {
-                    partial[s] += wv * sx[s * k + idx];
+                    partial[s] += wv * xval(s, idx);
                 }
             }
         }
@@ -321,7 +345,7 @@ __launch_bounds__(Warps * 32) __global__ void gemv_float_wide_batch_kernel(
 // routing in ONE 65-CTA launch for T = 2..6 (last CTA runs top-8 straight from L2-hot buffers).
 __device__ unsigned int g_c14_router_arrive = 0u;
 
-template <ggml::GgmlType T, int Tokens, int Warps = kGemvWarps,
+template <ggml::GgmlType T, int Tokens, bool CompactX = false, int Warps = kGemvWarps,
           int Batch = (T == GgmlType::F32 ? 2 : 1)>
 __launch_bounds__(Warps * 32) __global__ void router_gate_topk_batch_kernel(
     const void* __restrict__ w, const Bf16* __restrict__ x, std::int32_t k, std::int32_t n,
@@ -329,15 +353,19 @@ __launch_bounds__(Warps * 32) __global__ void router_gate_topk_batch_kernel(
     std::int32_t* __restrict__ idx_out, float* __restrict__ wts_out,
     float* __restrict__ sh_gate_out) {
     static_assert(T == GgmlType::F32 || T == GgmlType::BF16);
-    static_assert(Tokens >= 2 && Tokens <= 6);
+    static_assert(Tokens >= 2 && Tokens <= 8);
     constexpr int kPerLane = (T == GgmlType::F32) ? 4 : 8;
     constexpr int kGroup   = 32 * kPerLane;
     constexpr int kRound   = Batch * kGroup;
     using Vec = uint4;
 
-    extern __shared__ float smem[];
-    float* sx = smem;
-    float* sw = smem + Tokens * k;
+    extern __shared__ unsigned char smem_raw[];
+    const std::size_t kSxBytes =
+        CompactX ? static_cast<std::size_t>(Tokens) * k * sizeof(Bf16)
+                 : static_cast<std::size_t>(Tokens) * k * sizeof(float);
+    float* sx = reinterpret_cast<float*>(smem_raw);
+    Bf16* sx_b = reinterpret_cast<Bf16*>(smem_raw);
+    float* sw = reinterpret_cast<float*>(smem_raw + ((kSxBytes + 15u) & ~std::size_t(15u)));
     __shared__ int s_win;
 
     const int tid  = static_cast<int>(threadIdx.x);
@@ -348,18 +376,29 @@ __launch_bounds__(Warps * 32) __global__ void router_gate_topk_batch_kernel(
     for (int base = 0; base < total_x; base += (Warps * 32) * 8) {
         const int i = base + tid * 8;
         if (i + 8 <= total_x) {
-            const uint4 raw  = *reinterpret_cast<const uint4*>(x + i);
-            const float2 a0  = bf16x2_bits_to_float2(raw.x);
-            const float2 a1  = bf16x2_bits_to_float2(raw.y);
-            const float2 a2  = bf16x2_bits_to_float2(raw.z);
-            const float2 a3  = bf16x2_bits_to_float2(raw.w);
-            *reinterpret_cast<float4*>(sx + i)     = make_float4(a0.x, a0.y, a1.x, a1.y);
-            *reinterpret_cast<float4*>(sx + i + 4) = make_float4(a2.x, a2.y, a3.x, a3.y);
+            const uint4 raw = *reinterpret_cast<const uint4*>(x + i);
+            if constexpr (CompactX) {
+                *reinterpret_cast<uint4*>(sx_b + i) = raw;
+            } else {
+                const float2 a0 = bf16x2_bits_to_float2(raw.x);
+                const float2 a1 = bf16x2_bits_to_float2(raw.y);
+                const float2 a2 = bf16x2_bits_to_float2(raw.z);
+                const float2 a3 = bf16x2_bits_to_float2(raw.w);
+                *reinterpret_cast<float4*>(sx + i)     = make_float4(a0.x, a0.y, a1.x, a1.y);
+                *reinterpret_cast<float4*>(sx + i + 4) = make_float4(a2.x, a2.y, a3.x, a3.y);
+            }
         } else {
-            for (int j = 0; i + j < total_x; ++j) sx[i + j] = bf16_to_float_d(x[i + j]);
+            for (int j = 0; i + j < total_x; ++j) {
+                if constexpr (CompactX) sx_b[i + j] = x[i + j];
+                else sx[i + j] = bf16_to_float_d(x[i + j]);
+            }
         }
     }
     __syncthreads();
+    auto xval = [&](int s, int idx) -> float {
+        if constexpr (CompactX) return bf16_to_float_d(sx_b[s * k + idx]);
+        else return sx[s * k + idx];
+    };
 
     if (static_cast<int>(blockIdx.x) * Warps >= n) {
         if (warp == 0) {
@@ -369,7 +408,7 @@ __launch_bounds__(Warps * 32) __global__ void router_gate_topk_batch_kernel(
             for (int i = lane; i < k; i += 32) {
                 const float gw = gate_w[i];
 #pragma unroll
-                for (int s = 0; s < Tokens; ++s) gacc[s] = fmaf(sx[s * k + i], gw, gacc[s]);
+                for (int s = 0; s < Tokens; ++s) gacc[s] = fmaf(xval(s, i), gw, gacc[s]);
             }
 #pragma unroll
             for (int s = 0; s < Tokens; ++s) {
@@ -416,7 +455,7 @@ __launch_bounds__(Warps * 32) __global__ void router_gate_topk_batch_kernel(
                         const float wv = slot[g * kGroup + lane + 32 * t];
 #pragma unroll
                         for (int s = 0; s < Tokens; ++s) {
-                            partial[s] += wv * sx[s * k + idx];
+                            partial[s] += wv * xval(s, idx);
                         }
                     }
                 }
@@ -1027,12 +1066,19 @@ void launch_float(const hip_bfloat16* x, std::int32_t tokens, const QWeight& w,
             const char* v = std::getenv("QWR_SUP2_FLOAT_BATCH");
             return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
         }();
-        if (float_batch && ep.kind == LinearEpilogue::StoreF32 && tokens >= 2 && tokens <= 6 &&
-            (w.k % 256) == 0 && (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0 &&
+        const bool t8_fast = w20_t8_fast_enabled_linear();
+        if (float_batch && ep.kind == LinearEpilogue::StoreF32 && tokens >= 2 &&
+            (tokens <= 6 || (t8_fast && tokens <= 8)) && (w.k % 256) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0 &&
             (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0) {
             constexpr int kSwFloats = kGemvWarps * 256;
+            const bool compact = tokens > 6;
             const std::size_t smem =
-                (static_cast<std::size_t>(tokens) * w.k + kSwFloats) * sizeof(float);
+                compact
+                    ? ((static_cast<std::size_t>(tokens) * w.k * sizeof(Bf16) + 15u) &
+                       ~static_cast<std::size_t>(15u)) +
+                          static_cast<std::size_t>(kSwFloats) * sizeof(float)
+                    : (static_cast<std::size_t>(tokens) * w.k + kSwFloats) * sizeof(float);
             if (smem <= 60u * 1024u) {
                 auto* out_f32 = static_cast<float*>(ep.out);
                 const std::int32_t out_ld = (ep.out_ld > 0) ? ep.out_ld : w.n;
@@ -1059,6 +1105,18 @@ void launch_float(const hip_bfloat16* x, std::int32_t tokens, const QWeight& w,
                 if (tokens == 6) {
                     gemv_float_wide_batch_kernel<T, 6><<<grid, kGemvBlockThreads, smem, stream>>>(
                         w.data, x, w.k, w.n, out_f32, out_ld);
+                    return;
+                }
+                if (t8_fast && tokens == 7) {
+                    gemv_float_wide_batch_kernel<T, 7, true>
+                        <<<grid, kGemvBlockThreads, smem, stream>>>(w.data, x, w.k, w.n, out_f32,
+                                                                   out_ld);
+                    return;
+                }
+                if (t8_fast && tokens == 8) {
+                    gemv_float_wide_batch_kernel<T, 8, true>
+                        <<<grid, kGemvBlockThreads, smem, stream>>>(w.data, x, w.k, w.n, out_f32,
+                                                                   out_ld);
                     return;
                 }
             }
@@ -1191,8 +1249,9 @@ bool router_gemv_wide(const QWeight& weight, const Bf16* x, float* out, hipStrea
 bool router_gate_batch(const QWeight& router_w, const float* shared_gate_w, const Bf16* x,
                        std::int32_t tokens, float* router_out, float* shexp_gate_out,
                        hipStream_t stream) {
+    const bool t8_fast = w20_t8_fast_enabled_linear();
     if (shared_gate_w == nullptr || router_out == nullptr || shexp_gate_out == nullptr ||
-        x == nullptr || tokens < 2 || tokens > 6) {
+        x == nullptr || tokens < 2 || tokens > (t8_fast ? 8 : 6)) {
         return false;
     }
     if (router_w.type != GgmlType::F32 && router_w.type != GgmlType::BF16) return false;
@@ -1201,30 +1260,39 @@ bool router_gate_batch(const QWeight& router_w, const float* shared_gate_w, cons
         return false;
     }
     constexpr int kSwFloats = kGemvWarps * 256;
+    const bool compact = tokens > 6;
     const std::size_t smem =
-        (static_cast<std::size_t>(tokens) * router_w.k + kSwFloats) * sizeof(float);
+        compact
+            ? ((static_cast<std::size_t>(tokens) * router_w.k * sizeof(Bf16) + 15u) &
+               ~static_cast<std::size_t>(15u)) +
+                  static_cast<std::size_t>(kSwFloats) * sizeof(float)
+            : (static_cast<std::size_t>(tokens) * router_w.k + kSwFloats) * sizeof(float);
     if (smem > 60u * 1024u) return false;
     const unsigned grid =
         static_cast<unsigned>((router_w.n + kGemvWarps - 1) / kGemvWarps) + 1u;
-#define QWR_SUP7_RG(GT, Tok)                                                                   \
-    gemv_float_wide_batch_kernel<GT, Tok><<<grid, kGemvBlockThreads, smem, stream>>>(          \
+#define QWR_SUP7_RG(GT, Tok, Cx)                                                               \
+    gemv_float_wide_batch_kernel<GT, Tok, Cx><<<grid, kGemvBlockThreads, smem, stream>>>(      \
         router_w.data, x, router_w.k, router_w.n, router_out, router_w.n, shared_gate_w,       \
         shexp_gate_out)
     if (router_w.type == GgmlType::BF16) {
         switch (tokens) {
-        case 2: QWR_SUP7_RG(GgmlType::BF16, 2); break;
-        case 3: QWR_SUP7_RG(GgmlType::BF16, 3); break;
-        case 4: QWR_SUP7_RG(GgmlType::BF16, 4); break;
-        case 5: QWR_SUP7_RG(GgmlType::BF16, 5); break;
-        default: QWR_SUP7_RG(GgmlType::BF16, 6); break;
+        case 2: QWR_SUP7_RG(GgmlType::BF16, 2, false); break;
+        case 3: QWR_SUP7_RG(GgmlType::BF16, 3, false); break;
+        case 4: QWR_SUP7_RG(GgmlType::BF16, 4, false); break;
+        case 5: QWR_SUP7_RG(GgmlType::BF16, 5, false); break;
+        case 6: QWR_SUP7_RG(GgmlType::BF16, 6, false); break;
+        case 7: QWR_SUP7_RG(GgmlType::BF16, 7, true); break;
+        default: QWR_SUP7_RG(GgmlType::BF16, 8, true); break;
         }
     } else {
         switch (tokens) {
-        case 2: QWR_SUP7_RG(GgmlType::F32, 2); break;
-        case 3: QWR_SUP7_RG(GgmlType::F32, 3); break;
-        case 4: QWR_SUP7_RG(GgmlType::F32, 4); break;
-        case 5: QWR_SUP7_RG(GgmlType::F32, 5); break;
-        default: QWR_SUP7_RG(GgmlType::F32, 6); break;
+        case 2: QWR_SUP7_RG(GgmlType::F32, 2, false); break;
+        case 3: QWR_SUP7_RG(GgmlType::F32, 3, false); break;
+        case 4: QWR_SUP7_RG(GgmlType::F32, 4, false); break;
+        case 5: QWR_SUP7_RG(GgmlType::F32, 5, false); break;
+        case 6: QWR_SUP7_RG(GgmlType::F32, 6, false); break;
+        case 7: QWR_SUP7_RG(GgmlType::F32, 7, true); break;
+        default: QWR_SUP7_RG(GgmlType::F32, 8, true); break;
         }
     }
 #undef QWR_SUP7_RG
@@ -1235,9 +1303,10 @@ bool router_gate_topk_batch(const QWeight& router_w, const float* shared_gate_w,
                             std::int32_t tokens, float* router_out, float* shexp_gate_out,
                             std::int32_t* idx_out, float* wts_out, float* sh_gate_out,
                             hipStream_t stream) {
+    const bool t8_fast = w20_t8_fast_enabled_linear();
     if (shared_gate_w == nullptr || router_out == nullptr || shexp_gate_out == nullptr ||
         idx_out == nullptr || wts_out == nullptr || sh_gate_out == nullptr || x == nullptr ||
-        tokens < 2 || tokens > 6 || router_w.n != 256) {
+        tokens < 2 || tokens > (t8_fast ? 8 : 6) || router_w.n != 256) {
         return false;
     }
     if (router_w.type != GgmlType::F32 && router_w.type != GgmlType::BF16) return false;
@@ -1246,30 +1315,39 @@ bool router_gate_topk_batch(const QWeight& router_w, const float* shared_gate_w,
         return false;
     }
     constexpr int kSwFloats = kGemvWarps * 256;
+    const bool compact = tokens > 6;
     const std::size_t smem =
-        (static_cast<std::size_t>(tokens) * router_w.k + kSwFloats) * sizeof(float);
+        compact
+            ? ((static_cast<std::size_t>(tokens) * router_w.k * sizeof(Bf16) + 15u) &
+               ~static_cast<std::size_t>(15u)) +
+                  static_cast<std::size_t>(kSwFloats) * sizeof(float)
+            : (static_cast<std::size_t>(tokens) * router_w.k + kSwFloats) * sizeof(float);
     if (smem > 60u * 1024u) return false;
     const unsigned grid =
         static_cast<unsigned>((router_w.n + kGemvWarps - 1) / kGemvWarps) + 1u;
-#define QWR_C14_RGT(GT, Tok)                                                                   \
-    router_gate_topk_batch_kernel<GT, Tok><<<grid, kGemvBlockThreads, smem, stream>>>(         \
+#define QWR_C14_RGT(GT, Tok, Cx)                                                               \
+    router_gate_topk_batch_kernel<GT, Tok, Cx><<<grid, kGemvBlockThreads, smem, stream>>>(     \
         router_w.data, x, router_w.k, router_w.n, router_out, shared_gate_w, shexp_gate_out,    \
         idx_out, wts_out, sh_gate_out)
     if (router_w.type == GgmlType::BF16) {
         switch (tokens) {
-        case 2: QWR_C14_RGT(GgmlType::BF16, 2); break;
-        case 3: QWR_C14_RGT(GgmlType::BF16, 3); break;
-        case 4: QWR_C14_RGT(GgmlType::BF16, 4); break;
-        case 5: QWR_C14_RGT(GgmlType::BF16, 5); break;
-        default: QWR_C14_RGT(GgmlType::BF16, 6); break;
+        case 2: QWR_C14_RGT(GgmlType::BF16, 2, false); break;
+        case 3: QWR_C14_RGT(GgmlType::BF16, 3, false); break;
+        case 4: QWR_C14_RGT(GgmlType::BF16, 4, false); break;
+        case 5: QWR_C14_RGT(GgmlType::BF16, 5, false); break;
+        case 6: QWR_C14_RGT(GgmlType::BF16, 6, false); break;
+        case 7: QWR_C14_RGT(GgmlType::BF16, 7, true); break;
+        default: QWR_C14_RGT(GgmlType::BF16, 8, true); break;
         }
     } else {
         switch (tokens) {
-        case 2: QWR_C14_RGT(GgmlType::F32, 2); break;
-        case 3: QWR_C14_RGT(GgmlType::F32, 3); break;
-        case 4: QWR_C14_RGT(GgmlType::F32, 4); break;
-        case 5: QWR_C14_RGT(GgmlType::F32, 5); break;
-        default: QWR_C14_RGT(GgmlType::F32, 6); break;
+        case 2: QWR_C14_RGT(GgmlType::F32, 2, false); break;
+        case 3: QWR_C14_RGT(GgmlType::F32, 3, false); break;
+        case 4: QWR_C14_RGT(GgmlType::F32, 4, false); break;
+        case 5: QWR_C14_RGT(GgmlType::F32, 5, false); break;
+        case 6: QWR_C14_RGT(GgmlType::F32, 6, false); break;
+        case 7: QWR_C14_RGT(GgmlType::F32, 7, true); break;
+        default: QWR_C14_RGT(GgmlType::F32, 8, true); break;
         }
     }
 #undef QWR_C14_RGT
