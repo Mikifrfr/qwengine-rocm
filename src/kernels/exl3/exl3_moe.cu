@@ -3057,13 +3057,14 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     std::uint16_t* __restrict__ xr_dn, std::int32_t slices, const Exl3Weight sh_gate,
     const Exl3Weight sh_up, float* __restrict__ sh_part_gu, std::uint32_t* __restrict__ sh_ctr,
     Bf16* __restrict__ sh_act_bf16) {
-    static_assert(Tokens == 4 || Tokens == 6, "up_oneshot_horiz: T == 4 or 6");
+    static_assert(Tokens == 4 || Tokens == 6 || Tokens == 8,
+                  "up_oneshot_horiz: T == 4, 6 or 8");
     static_assert(bits >= 1 && bits <= 4 && ShBits >= 5);
     constexpr int kS        = kSupStripWords(bits);
     constexpr int kKtc      = kSupChunkKt;
-    // Shared gate/up slice geometry: T=4 keeps the horizontal 4 x 32-kt form; T=6 uses the
+    // Shared gate/up slice geometry: T=4 keeps the horizontal 4 x 32-kt form; T=6/8 use the
     // deployed sup6 geometry (8 x 16-kt) so the fp32 partial grouping is bit-identical.
-    constexpr int kShSlices = (Tokens == 6) ? 8 : 4;
+    constexpr int kShSlices = (Tokens == 4) ? 4 : 8;
     constexpr int kShKtPer  = 128 / kShSlices;          // 32 or 16
     constexpr int kShChunks = (kShKtPer * 16) / 128;    // 4 or 2
     constexpr int kShTasks  = kShSlices * 2;
@@ -3267,8 +3268,8 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
                 }
             }
         } else {
-            // Tokens == 6: 12 projection-token reductions over kWarps == 8 warps. Stage the up rows
-            // first, then run the gate rows through the same BF16 rounding and SwiGLU expression.
+            // Tokens == 6 or 8: stage the up rows first, then run the gate rows through the same
+            // BF16 rounding and SwiGLU expression (the strided loop covers 6 or 8 tokens).
             const float* pb = sh_part_gu + plane;
             for (int wt = warp; wt < Tokens; wt += kWarps) {
                 float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -3413,7 +3414,8 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
                                                 slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
             }
         } else {
-            // Tokens == 6: one arm per live-slot count, same fdot2 order as up_oneshot_decode_kernel.
+            // Tokens == 6 or 8: one arm per live-slot count, same fdot2 order as
+            // up_oneshot_decode_kernel.
             if (ns <= 1) {
                 up_oneshot_arm<bits, Tokens, 1>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
                                                 slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
@@ -3429,6 +3431,20 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
             } else if (ns == 5) {
                 up_oneshot_arm<bits, Tokens, 5>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
                                                 slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+            } else if constexpr (Tokens >= 8) {
+                if (ns == 6) {
+                    up_oneshot_arm<bits, Tokens, 6>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else if (ns == 7) {
+                    up_oneshot_arm<bits, Tokens, 7>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else {
+                    up_oneshot_arm<bits, Tokens, 8>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                }
             } else {
                 up_oneshot_arm<bits, Tokens, 6>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
                                                 slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
@@ -3549,12 +3565,13 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
     const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, float* __restrict__ yrot,
     const Bf16* __restrict__ sh_act_bf16, const Exl3Weight sh_down,
     float* __restrict__ sh_part_down) {
-    static_assert(Tokens == 4 || Tokens == 6, "down_oneshot_s1_horiz: T == 4 or 6");
+    static_assert(Tokens == 4 || Tokens == 6 || Tokens == 8,
+                  "down_oneshot_s1_horiz: T == 4, 6 or 8");
     static_assert(bits >= 1 && bits <= 4 && ShBits >= 5);
     constexpr int kS = kSupStripWords(bits);
-    // Shared down slice geometry: T=4 keeps the horizontal single 32-kt slice; T=6 uses the
+    // Shared down slice geometry: T=4 keeps the horizontal single 32-kt slice; T=6/8 use the
     // deployed sup6 gemv_sup geometry (2 x 16-kt slices) so its fp32 grouping is bit-identical.
-    constexpr int kShDnSlices = (Tokens == 6) ? 2 : 1;
+    constexpr int kShDnSlices = (Tokens == 4) ? 1 : 2;
     constexpr int kShKt       = 32 / kShDnSlices;  // 32 or 16
     constexpr int kShChunks   = kShKt / 8;         // 4 or 2 (128 k per staged chunk)
     __shared__ union {
@@ -3764,7 +3781,8 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
                                                            i1, sh, kt * 8, acc);
             }
         } else {
-            // Tokens == 6: one arm per live-slot count, same fdot2 order as down_oneshot_s1_decode.
+            // Tokens == 6 or 8: one arm per live-slot count, same fdot2 order as
+            // down_oneshot_s1_decode.
             if (ns <= 1) {
                 down_oneshot_arm<bits, Tokens, 1, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
                                                            i1, sh, kt * 8, acc);
@@ -3780,6 +3798,17 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
             } else if (ns == 5) {
                 down_oneshot_arm<bits, Tokens, 5, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
                                                            i1, sh, kt * 8, acc);
+            } else if constexpr (Tokens >= 8) {
+                if (ns == 6) {
+                    down_oneshot_arm<bits, Tokens, 6, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k,
+                                                               a, i0, i1, sh, kt * 8, acc);
+                } else if (ns == 7) {
+                    down_oneshot_arm<bits, Tokens, 7, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k,
+                                                               a, i0, i1, sh, kt * 8, acc);
+                } else {
+                    down_oneshot_arm<bits, Tokens, 8, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k,
+                                                               a, i0, i1, sh, kt * 8, acc);
+                }
             } else {
                 down_oneshot_arm<bits, Tokens, 6, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
                                                            i1, sh, kt * 8, acc);
@@ -6763,8 +6792,8 @@ void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& 
                               const Exl3Weight& sh_gate, const Exl3Weight& sh_up, Bf16* sh_act,
                               const Exl3SharedT1Workspace& sh_ws, const Exl3MoeWorkspace& ws,
                               hipStream_t stream) {
-    require((M == 4 || M == 6) && sh_gate.k_bits == 6 && sh_up.k_bits == 6,
-            "exl3_moe_up_decode_horiz: requires M==4|6 and 6-bit shared gate/up");
+    require((M == 4 || M == 6 || M == 8) && sh_gate.k_bits == 6 && sh_up.k_bits == 6,
+            "exl3_moe_up_decode_horiz: requires M==4|6|8 and 6-bit shared gate/up");
     const std::int32_t nslots = M * kTopK;
     const dim3 rot_grid(static_cast<unsigned>(kHid / 128),
                         static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
@@ -6778,8 +6807,8 @@ void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& 
     const std::int32_t up_kt = ex.gate.k / 16;  // 128
     const int up_s           = choose_slices(up_kt, kTkUpSlices, up_env_slices());
     const int kt_per_slice   = up_kt / up_s;
-    // T=6 packs the 8 shared gate/up slices (deployed sup6 geometry) instead of T=4's 4.
-    const int sh_slices      = (M == 6) ? 8 : 4;
+    // T=6/8 pack the 8 shared gate/up slices (deployed sup6 geometry) instead of T=4's 4.
+    const int sh_slices      = (M == 4) ? 4 : 8;
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots + sh_slices),
                  static_cast<unsigned>(std::max(up_s, 2)));
     const bool w18 = w18_expert_enabled() &&
@@ -6800,6 +6829,13 @@ void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& 
             case 2: QWR_UP_HORIZ_W18(2, 6); break;
             case 3: QWR_UP_HORIZ_W18(3, 6); break;
             default: QWR_UP_HORIZ_W18(4, 6); break;
+            }
+        } else if (M == 8) {
+            switch (ex.gate.k_bits) {
+            case 1: QWR_UP_HORIZ_W18(1, 8); break;
+            case 2: QWR_UP_HORIZ_W18(2, 8); break;
+            case 3: QWR_UP_HORIZ_W18(3, 8); break;
+            default: QWR_UP_HORIZ_W18(4, 8); break;
             }
         } else {
             switch (ex.gate.k_bits) {
@@ -6822,6 +6858,13 @@ void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& 
             case 3: QWR_UP_HORIZ(3, 6); break;
             default: QWR_UP_HORIZ(4, 6); break;
             }
+        } else if (M == 8) {
+            switch (ex.gate.k_bits) {
+            case 1: QWR_UP_HORIZ(1, 8); break;
+            case 2: QWR_UP_HORIZ(2, 8); break;
+            case 3: QWR_UP_HORIZ(3, 8); break;
+            default: QWR_UP_HORIZ(4, 8); break;
+            }
         } else {
             switch (ex.gate.k_bits) {
             case 1: QWR_UP_HORIZ(1, 4); break;
@@ -6843,11 +6886,11 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
                                         const Exl3SharedT1Workspace& sh_ws, float* y_shared,
                                         const float* inj, float* X, const Exl3MoeWorkspace& ws,
                                         hipStream_t stream) {
-    require((M == 4 || M == 6) && sh_down.k_bits == 6,
-            "exl3_moe_down_combine_decode_horiz: requires M==4|6 and 6-bit shared down");
+    require((M == 4 || M == 6 || M == 8) && sh_down.k_bits == 6,
+            "exl3_moe_down_combine_decode_horiz: requires M==4|6|8 and 6-bit shared down");
     g_fuse_up_ran             = false;
     const std::int32_t nslots = M * kTopK;
-    const int sh_dn_slices    = (M == 6) ? 2 : 1;
+    const int sh_dn_slices    = (M == 4) ? 1 : 2;
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots + sh_dn_slices), 1u);
     const bool dn4 = c14_moe_dn4_enabled();
     const bool w18 = w18_expert_enabled() &&
@@ -6876,6 +6919,13 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
             case 2: QWR_DN_HORIZ_W18_TOK(2, 6); break;
             case 3: QWR_DN_HORIZ_W18_TOK(3, 6); break;
             default: QWR_DN_HORIZ_W18_TOK(4, 6); break;
+            }
+        } else if (M == 8) {
+            switch (ex.down.k_bits) {
+            case 1: QWR_DN_HORIZ_W18_TOK(1, 8); break;
+            case 2: QWR_DN_HORIZ_W18_TOK(2, 8); break;
+            case 3: QWR_DN_HORIZ_W18_TOK(3, 8); break;
+            default: QWR_DN_HORIZ_W18_TOK(4, 8); break;
             }
         } else {
             switch (ex.down.k_bits) {
@@ -6908,6 +6958,13 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
             case 2: QWR_DN_HORIZ_TOK(2, 6); break;
             case 3: QWR_DN_HORIZ_TOK(3, 6); break;
             default: QWR_DN_HORIZ_TOK(4, 6); break;
+            }
+        } else if (M == 8) {
+            switch (ex.down.k_bits) {
+            case 1: QWR_DN_HORIZ_TOK(1, 8); break;
+            case 2: QWR_DN_HORIZ_TOK(2, 8); break;
+            case 3: QWR_DN_HORIZ_TOK(3, 8); break;
+            default: QWR_DN_HORIZ_TOK(4, 8); break;
             }
         } else {
             switch (ex.down.k_bits) {
