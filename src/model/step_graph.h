@@ -10,12 +10,14 @@
 #include "kernels/head/head.h"
 #include "model/runtime.h"
 #include "model/step_kernels.h"
+#include "text/prompt_lookup.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace qwr::model {
 
@@ -39,6 +41,17 @@ struct StepLoopMode {
     std::int32_t draft_vocab = 0;  // 0 = full-vocabulary draft head
     std::int32_t draft_topk = 20;
     bool pair_root = false;
+};
+
+// QWR_W20_LOOKUP=1 (default OFF) host-side lookup telemetry. A matched round found a suffix
+// n-gram of the committed token history (prompt + generated) long enough to trust; an injected
+// round replaced one or more linear-chain draft slots with the deterministic continuation (exact
+// point-mass proposal q). `drafted`/`accepted` count only the injected lookup slots.
+struct StepLookupStats {
+    std::uint64_t matched_rounds   = 0;
+    std::uint64_t injected_rounds  = 0;
+    std::uint64_t drafted          = 0;
+    std::uint64_t accepted         = 0;
 };
 
 struct StepResult {
@@ -101,6 +114,11 @@ public:
     bool activate_loop_mode(std::size_t slot);
 
     void set_sampling(const kernels::SamplingConfig& config);
+    // QWR_W20_LOOKUP=1 (default OFF): replaces the committed lookup context with the request
+    // prompt. The runner appends every token it emits afterwards, so the lookup index sees the
+    // same prompt + generated token history the engine tracks. Inert (no allocation) when off.
+    void reset_lookup_context(std::span<const std::int32_t> prompt);
+    [[nodiscard]] const StepLookupStats& lookup_stats() const noexcept { return lookup_stats_; }
     StepResult first_token(std::int32_t length);
     StepResult step(std::int32_t anchor, std::span<const std::int32_t> drafts,
                     bool mtp_drafts = false);
@@ -168,6 +186,22 @@ private:
     // QWR_W18_WILDCARD=1 (default OFF): exact leftover-tail sibling proposal for tree4. The sibling
     // is drawn from the flattened tail of q0 excluding d0_a and its q_s snapshot replaces qpair[2].
     bool wildcard_ = false;
+    // QWR_W20_LOOKUP=1 (default OFF): sampled-exact hybrid lookup proposals for linear MTP chains
+    // (chain4/chain6/chain8 and the generic sampled MTP chain). A deterministic n-gram continuation
+    // token is proposed as a point mass q = delta_token; the existing exact chain verifier accepts
+    // it with P = p(token) and residual-corrects from p on rejection, so the emitted marginal stays
+    // the target p. Mode 0=hybrid (extend matching MTP prefix; replace whole chain only on a long
+    // match), 1=tail-only (shallow pseudo-random tail slots when the real MTP prefix matches),
+    // 2=aggressive (replace from the matched prefix on any trusted match). QWR_W20_LOOKUP_MIN
+    // (default 8) sets the trusted suffix-match length; QWR_W20_LOOKUP_FULL_MIN (default 16) sets
+    // the whole-chain replacement threshold for hybrid mode.
+    bool w20_lookup_ = false;
+    int w20_lookup_mode_ = 0;
+    int w20_lookup_min_match_ = 8;
+    int w20_lookup_full_min_ = 16;
+    std::vector<std::int32_t> lookup_history_;
+    text::PromptLookup lookup_;
+    StepLookupStats lookup_stats_{};
     std::int32_t dflash_slots_ = kernels::kDflashDraftSlots;
     // QWR_W12_MOON_SHORTHEAD=1 keeps the target verify on the full dims::kVocab head but runs the
     // draft-only lm_head over the first `draft_vocab_` rows (QWR_DRAFT_VOCAB, default 32768, rounded

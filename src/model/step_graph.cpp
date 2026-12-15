@@ -1,4 +1,4 @@
-﻿#include "model/step_graph.h"
+#include "model/step_graph.h"
 
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -196,6 +196,35 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     adapt_wide_cap_ = mtp_k_;
     if (adapt_ && mtp_ && rt_.options().max_context >= adapt_ctx_)
         adapt_wide_cap_ = std::min<std::int32_t>(mtp_k_, 3);
+    // QWR_W20_LOOKUP=1 (default OFF): sampled-exact hybrid lookup proposals for linear MTP chains.
+    // Knobs (all inert unless the flag is on):
+    //   QWR_W20_LOOKUP_MODE = hybrid (default) | tail | aggressive (0/1/2 also accepted)
+    //   QWR_W20_LOOKUP_MIN (default 8): minimum matched suffix length for a trusted lookup match.
+    //   QWR_W20_LOOKUP_FULL_MIN (default 16): hybrid whole-chain replacement threshold.
+    w20_lookup_ = env_flag("QWR_W20_LOOKUP");
+    if (w20_lookup_) {
+        if (const char* mode_env = std::getenv("QWR_W20_LOOKUP_MODE")) {
+            if (std::strcmp(mode_env, "tail") == 0) {
+                w20_lookup_mode_ = 1;
+            } else if (std::strcmp(mode_env, "aggressive") == 0 ||
+                       std::strcmp(mode_env, "full") == 0) {
+                w20_lookup_mode_ = 2;
+            } else if (std::strcmp(mode_env, "hybrid") == 0) {
+                w20_lookup_mode_ = 0;
+            } else {
+                w20_lookup_mode_ = std::clamp(std::atoi(mode_env), 0, 2);
+            }
+        }
+        if (const char* min_env = std::getenv("QWR_W20_LOOKUP_MIN")) {
+            w20_lookup_min_match_ = std::clamp(std::atoi(min_env), 2, 128);
+        }
+        if (const char* full_env = std::getenv("QWR_W20_LOOKUP_FULL_MIN")) {
+            w20_lookup_full_min_ =
+                std::clamp(std::atoi(full_env), w20_lookup_min_match_, 128);
+        }
+        if (w20_lookup_full_min_ < w20_lookup_min_match_)
+            w20_lookup_full_min_ = w20_lookup_min_match_;
+    }
     if (dflash_ && env_flag("QWR_SUP10_DFLASH_TURBO")) {
         if (const char* s_env = std::getenv("QWR_DF_SLOTS")) {
             dflash_slots_ = std::clamp<std::int32_t>(std::atoi(s_env), 2, k::kDflashDraftSlots);
@@ -471,6 +500,13 @@ void StepRunner::set_sampling(const k::SamplingConfig& config) {
     QWR_HIP_CHECK(hipMemcpyAsync(config_dev_, &c, sizeof(c), hipMemcpyHostToDevice, s));
     QWR_HIP_CHECK(hipMemcpyAsync(draft_config_dev_, &cd, sizeof(cd), hipMemcpyHostToDevice, s));
     QWR_HIP_CHECK(hipStreamSynchronize(s));
+}
+
+void StepRunner::reset_lookup_context(std::span<const std::int32_t> prompt) {
+    if (!w20_lookup_) return;
+    lookup_ = text::PromptLookup{};
+    lookup_history_.assign(prompt.begin(), prompt.end());
+    lookup_stats_ = {};
 }
 
 void StepRunner::reset_graphs() {
@@ -1196,7 +1232,13 @@ StepResult StepRunner::first_token(std::int32_t length) {
         adapt_last_verified_ = 0;
         adapt_last_cap_      = 0;
     }
-    return finish(secs, draft);
+    StepResult r = finish(secs, draft);
+    if (w20_lookup_ && r.count > 0) {
+        // The first sampled token extends the prompt+generated context used by the next step's
+        // lookup proposal.
+        lookup_history_.push_back(r.licensed[0]);
+    }
+    return r;
 }
 
 StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> drafts,
@@ -1293,10 +1335,69 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     hipStream_t s    = rt_.stream();
     const std::uint32_t seq = rt_.next_seq();
 
+    // QWR_W20_LOOKUP=1 (default OFF): sampled-exact hybrid lookup proposals. The producer's linear
+    // MTP drafts are kept as the base chain; when the committed history has a trusted suffix
+    // n-gram match, the matched continuation tokens replace the tail (or whole chain) slots. Each
+    // lookup slot is proposed as a deterministic point mass q = delta_token: the exact chain
+    // verifier tests P = p_target(token) and on rejection residual-corrects from p, which is exact
+    // for a deterministic proposal distribution even at temperature > 0.
+    const bool lookup_linear = w20_lookup_ && sampled_dflash_ && mtp_drafts && k > 0 &&
+                               !tree4_ && !tree6_;
+    std::array<std::int32_t, kStepMaxTokens> eff_drafts{};
+    for (std::int32_t j = 0; j < k; ++j) {
+        eff_drafts[std::size_t(j)] =
+            tree_round ? last_mtp_[std::size_t(j)] : drafts[std::size_t(j)];
+    }
+    bool lookup_injected         = false;
+    std::int32_t lookup_first_slot = k;
+    if (lookup_linear) {
+        if (lookup_history_.empty() || lookup_history_.back() != anchor) {
+            lookup_history_.push_back(anchor);
+        }
+        std::array<std::int32_t, kStepMaxTokens> look{};
+        const std::uint32_t got = lookup_.propose(
+            lookup_history_, std::span<std::int32_t>(look.data(), std::size_t(k)));
+        const std::int32_t match = lookup_.last_match();
+        if (got == static_cast<std::uint32_t>(k) && match >= w20_lookup_min_match_) {
+            ++lookup_stats_.matched_rounds;
+            std::int32_t shared = 0;
+            while (shared < k &&
+                   eff_drafts[std::size_t(shared)] == look[std::size_t(shared)]) {
+                ++shared;
+            }
+            std::int32_t start = k;
+            if (w20_lookup_mode_ == 1) {
+                // Tail-only: replace pseudo-random shallow tail slots when the real MTP prefix
+                // agrees with the lookup continuation.
+                std::int32_t tail_start = k;
+                if (chain4_ && chain4_tail_ < k) tail_start = chain4_tail_;
+                else if (chain6_ && chain6_tail_ < k) tail_start = chain6_tail_;
+                if (tail_start < k && shared >= tail_start) start = shared;
+            } else if (w20_lookup_mode_ == 2) {
+                // Aggressive: replace everything after the matching MTP prefix on any trusted match.
+                start = shared;
+            } else {
+                // Hybrid: extend a matching MTP prefix with lookup; replace the whole chain only
+                // when the copied suffix is long (>= QWR_W20_LOOKUP_FULL_MIN).
+                if (shared > 0) start = shared;
+                else if (match >= w20_lookup_full_min_) start = 0;
+            }
+            if (start < k) {
+                for (std::int32_t j = start; j < k; ++j) {
+                    eff_drafts[std::size_t(j)] = look[std::size_t(j)];
+                }
+                lookup_injected   = true;
+                lookup_first_slot = start;
+                ++lookup_stats_.injected_rounds;
+                lookup_stats_.drafted += static_cast<std::uint64_t>(k - start);
+            }
+        }
+    }
+
     std::memset(in_host_, 0, sizeof(StepInDev));
     in_host_->tokens[0] = anchor;
     for (std::int32_t j = 0; j < k; ++j) {
-        const std::int32_t d = tree_round ? last_mtp_[std::size_t(j)] : drafts[std::size_t(j)];
+        const std::int32_t d = eff_drafts[std::size_t(j)];
         in_host_->tokens[j + 1] = d;
         in_host_->drafts[j]     = d;
     }
@@ -1311,6 +1412,7 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     in_host_->seq            = seq;
     in_host_->draft_kind     = mtp_drafts && k > 0 && k <= last_mtp_count_ &&
                            std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
+    if (lookup_injected) in_host_->draft_kind = 1;
     in_host_->ple_history[0] = rt_.ngram_history().prev1;
     in_host_->ple_history[1] = rt_.ngram_history().prev2;
 
@@ -1363,6 +1465,22 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
         rt_.note_dflash_tokens(std::span<const std::int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
     }
+    if (lookup_injected) {
+        // Publish the exact point-mass proposal q = delta_token for every replaced slot into the
+        // device bridge before the step graph (or eager step) reads it in the exact chain verifier.
+        std::array<kernels::DraftDistribution, kStepMaxTokens> pm{};
+        for (std::int32_t j = lookup_first_slot; j < k; ++j) {
+            pm[std::size_t(j)].n       = 1;
+            pm[std::size_t(j)].ids[0]  = eff_drafts[std::size_t(j)];
+            pm[std::size_t(j)].probs[0] = 1.0f;
+        }
+        QWR_HIP_CHECK(hipMemcpy(
+            dists_->bridge + lookup_first_slot,
+            &pm[std::size_t(lookup_first_slot)],
+            sizeof(kernels::DraftDistribution) *
+                static_cast<std::size_t>(k - lookup_first_slot),
+            hipMemcpyHostToDevice));
+    }
     if (graph) graph_slot->launch(s);
     else enqueue_step(T, s, draft);
     const auto t_launch = std::chrono::steady_clock::now();
@@ -1410,6 +1528,14 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
         }
     }
     StepResult r      = finish(secs, draft);
+    if (lookup_injected) {
+        const std::int32_t lookup_accepted =
+            std::max(0, std::min(r.accepted, k) - lookup_first_slot);
+        lookup_stats_.accepted += static_cast<std::uint64_t>(lookup_accepted);
+    }
+    if (w20_lookup_) {
+        for (std::int32_t j = 0; j < r.count; ++j) lookup_history_.push_back(r.licensed[j]);
+    }
     audit_dump(T, draft);
     if (ticks_.p && T >= 2 && mtp_ && sampled_dflash_ && draft) {
         auto* a = static_cast<const std::uint64_t*>(trace_.data());

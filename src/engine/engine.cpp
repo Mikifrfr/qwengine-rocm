@@ -777,6 +777,9 @@ void Engine::Impl::process(RequestState& rq) {
         throw;
     }
     seq_.assign(prompt.begin(), prompt.end());
+    // QWR_W20_LOOKUP=1 (default OFF, inert otherwise): seed the step runner's sampled lookup
+    // context with the full prompt; it appends every generated token as it is licensed.
+    if (runner_) runner_->reset_lookup_context(seq_);
     result.reused_prompt_tokens = static_cast<std::uint32_t>(reused);
     ++local_.requests;
     local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);

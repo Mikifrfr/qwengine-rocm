@@ -402,6 +402,9 @@ int main(int argc, char** argv) {
                 prompt[std::size_t(i)] = 1000 + (i * 37) % 4000;
             }
         }
+        // QWR_W20_LOOKUP=1 (default OFF; inert otherwise): seed the runner's sampled-exact
+        // prompt-lookup context with the full prompt before decode.
+        runner.reset_lookup_context(prompt);
         const double t0 = now_s();
         if (trace) {
             qwr::model::PrefillHooks hooks;
@@ -507,6 +510,18 @@ int main(int argc, char** argv) {
                 std::printf(" slot%zu %d/%d", j + 1, slot_accepted[j], slot_offered[j]);
             }
             std::printf("\n");
+        }
+        {
+            const auto lk = runner.lookup_stats();
+            if (lk.matched_rounds > 0 || lk.injected_rounds > 0) {
+                std::printf("lookup: matched_rounds=%llu injected_rounds=%llu drafted=%llu "
+                            "accepted=%llu (%.1f%%)\n",
+                            static_cast<unsigned long long>(lk.matched_rounds),
+                            static_cast<unsigned long long>(lk.injected_rounds),
+                            static_cast<unsigned long long>(lk.drafted),
+                            static_cast<unsigned long long>(lk.accepted),
+                            lk.drafted ? 100.0 * double(lk.accepted) / double(lk.drafted) : 0.0);
+            }
         }
         if (print_tokens) {
             std::printf("tokens:");
