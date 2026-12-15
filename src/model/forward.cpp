@@ -995,12 +995,31 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
         const char* v = std::getenv("QWR_C14_MOE_HORIZ");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
+    static const bool w20_moe6_env = [] {
+        const char* v = std::getenv("QWR_W20_MOE6");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
     const bool moe_horiz =
         c14_moe_horiz_env && shexp_sup6 && !overlap && T == 4 && io.pass == Pass::Verify &&
         w.shared_gate_w.k_bits == 6 && w.shared_up_w.k_bits == 6 && w.shared_down_w.k_bits == 6 &&
         k::exl3_trellis_layout() == k::kExl3TrellisLayoutStrip &&
         w.experts.gate.k_bits <= 4 && w.experts.down.k_bits <= 4;
+    // QWR_W20_MOE6=1 (default OFF): exact T=6 horizontal shared+routed verify MoE. Same fused
+    // up/down kernels as the T=4 C14 horizontal path with Tokens=6, shared slices kept at the
+    // deployed sup6 geometry (8 up / 2 down) so every partial sums in the same fp32 order.
+    const bool moe_horiz6 =
+        w20_moe6_env && shexp_shape_ok && !overlap && T == 6 && io.pass == Pass::Verify &&
+        w.shared_gate_w.k_bits == 6 && w.shared_up_w.k_bits == 6 && w.shared_down_w.k_bits == 6 &&
+        k::exl3_trellis_layout() == k::kExl3TrellisLayoutStrip &&
+        w.experts.gate.k_bits <= 4 && w.experts.down.k_bits <= 4;
     if (moe_horiz) {
+        if (!gate_fused) k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
+        mark(2);
+        mark(3);
+        mark(4);
+        mark(5);
+        mark(6);
+    } else if (moe_horiz6) {
         if (!gate_fused) k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
         mark(2);
         mark(3);
@@ -1087,6 +1106,13 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     if (io.pass == Pass::Prefill) {
         k::exl3_moe_prefill(xq, T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s);
     } else if (moe_horiz) {
+        k::exl3_moe_up_decode_horiz(xq, T, ex, exl3_view(w.shared_gate_w),
+                                    exl3_view(w.shared_up_w), ws.shared_h, ws.exl3_shared_t1,
+                                    ws.exl3_moe, s);
+        k::exl3_moe_down_combine_decode_horiz(T, ex, exl3_view(w.shared_down_w), ws.shared_h,
+                                              ws.exl3_shared_t1, ws.y_shared, ws.inj, X,
+                                              ws.exl3_moe, s);
+    } else if (moe_horiz6) {
         k::exl3_moe_up_decode_horiz(xq, T, ex, exl3_view(w.shared_gate_w),
                                     exl3_view(w.shared_up_w), ws.shared_h, ws.exl3_shared_t1,
                                     ws.exl3_moe, s);
