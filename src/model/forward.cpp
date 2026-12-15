@@ -834,11 +834,14 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         // staged sibling rows go straight to k_tree/v_tree on the first pass.
         // QWR_W20_QSA6=1 (T == 6): same single-pass tree staging, plus sibling-aliased indexer
         // score/select (rows 4 and 5 reuse row 1, so the two mirror launches are not needed here).
+        // QWR_W20_CTX=1 (T == 6): same sibling-aliased indexer score/select with a grouped four-row
+        // block-key scan; the mirror launches are also skipped here (rows 4,5 q_idx are unused).
         static const bool tree4_fast = [] {
             const char* v = std::getenv("QWR_SUP7_TREE4_FAST");
             return v != nullptr && std::atoi(v) != 0;
         }();
         const bool w20_qsa6  = T == 6 && k::w20_qsa6_enabled();
+        const bool w20_ctx   = T == 6 && k::w20_ctx_enabled();
         const bool tree_stage = tree4_fast || w20_qsa6;
         k::qsa_qk_norm_rope_kv_append_split(
             st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
@@ -856,14 +859,14 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         } else {
             k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
                                st.ring, st.block_keys, ws.q_idx, s);
-            if (!w20_qsa6) {
+            if (!w20_qsa6 && !w20_ctx) {
                 step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
                 if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
             }
         }
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
                               ws.score_ws_bytes, ws.selected, ws.counts, s, stage ? st.ring : nullptr,
-                              w20_qsa6);
+                              w20_qsa6, w20_ctx);
         k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T,
                          ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows, true);
         mark(8);

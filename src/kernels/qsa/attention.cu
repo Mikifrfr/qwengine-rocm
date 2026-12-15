@@ -56,13 +56,14 @@ constexpr float kScaleLog2     = 0.0625f * 1.4426950408889634f;  // 1/16 * log2(
 // Empty/failed slots are -1, so a key whose block is not staged (or the union overflowed the cap)
 // falls back to the paged cache per key. QWR_QSA_UNION=0 bypasses both passes.
 constexpr int   kUnionMaxTokens  = 8;      // wider verify batches keep the direct path
-constexpr int   kUnionStageCap   = 1024;   // compact blocks staged; the worst case is 8*512
+constexpr int   kUnionStageCap   = 2048;   // compact blocks staged; covers 4x512 TREE6 rows
+constexpr int   kUnionMapBlocks  = 131072; // block -> rank table covers 512K context (131072 blocks)
 constexpr int   kStageRowsPerKey = 4;      // 2 KV heads * (K plane, V plane)
 constexpr int   kStageSlotStride = kStageRowsPerKey * kQ4_0HeadBytes;  // 576 B per staged key
 constexpr int   kStageKeys       = kUnionStageCap * kIdxBlock;
 constexpr std::size_t kStageBytes =
-    static_cast<std::size_t>(kStageKeys) * kStageSlotStride;             // 2.25 MiB
-constexpr std::size_t kSlotOfBytes = static_cast<std::size_t>(kIdxMaxBlocks) * sizeof(std::int32_t);
+    static_cast<std::size_t>(kStageKeys) * kStageSlotStride;             // 4.5 MiB
+constexpr std::size_t kSlotOfBytes = static_cast<std::size_t>(kUnionMapBlocks) * sizeof(std::int32_t);
 constexpr std::size_t kUnionBytes  = kStageBytes + kSlotOfBytes + sizeof(std::int32_t);
 constexpr int   kUnionBuildThreads = 512;
 constexpr int   kUnionStageThreads = 128;
@@ -1253,9 +1254,9 @@ std::size_t split_workspace_bytes(int32_t tokens, int32_t splits) {
 std::size_t union_workspace_bytes() { return kUnionBytes; }
 
 // The selected-block union is opt-in: QWR_QSA_UNION=1 enables it (same-process A/B hook). The
-// 1024-block cap stages only a quarter of the 8x512 worst case at 128K, and the extra build/stage
-// launches measured slower than the direct paged path on the 7800 XT, so the default stays off
-// until the cap covers the full union. Read per launch like QWR_QSA_LEGACY.
+// 2048-block cap covers the TREE6 4x512 distinct-row union; QWR_W20_CTX=1 additionally enables the
+// union for the T = 6 tree attention path when the cache has a cold tier. Read per launch like
+// QWR_QSA_LEGACY.
 bool union_enabled() {
     const char* value = std::getenv("QWR_QSA_UNION");
     return value != nullptr && std::atoi(value) != 0;
@@ -1479,9 +1480,10 @@ void launch(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bfloat16* 
             }
         }
         const bool use_union = Format == KvFormat::Q4_0 && stage != nullptr && slot_of != nullptr &&
-                               tokens >= 2 && tokens <= kUnionMaxTokens && union_enabled();
+                               tokens >= 2 && tokens <= kUnionMaxTokens &&
+                               (union_enabled() || (w20_ctx_enabled() && tree && tokens == 6));
         if (use_union) {
-            std::int32_t* union_count = slot_of + kIdxMaxBlocks;
+            std::int32_t* union_count = slot_of + kUnionMapBlocks;
             qsa_union_build_kernel<<<dim3(1), dim3(kUnionBuildThreads), 0, stream>>>(
                 positions, selected, counts, tokens, slot_of, union_count);
             qsa_union_stage_kernel<<<dim3(kUnionStageBlocks), dim3(kUnionStageThreads), 0,
@@ -1573,8 +1575,11 @@ void attention_impl(const QsaKvCache& cache, const hip_bfloat16* q, const hip_bf
     std::int32_t* slot_of = nullptr;
     if (splits > 1) {
         const std::size_t split_bytes = split_workspace_bytes(tokens, splits);
+        const bool ctx_tree6          = w20_ctx_enabled() && tree && tokens == 6 &&
+                                        (cache.capacity_tokens + kIdxBlock - 1) / kIdxBlock <=
+                                            kUnionMapBlocks;
         const bool union_capable      = cache.format == KvFormat::Q4_0 && cache.cold_pages > 0 &&
-                                   tokens >= 2 && tokens <= kUnionMaxTokens && !tree;
+                                   tokens >= 2 && tokens <= kUnionMaxTokens && (!tree || ctx_tree6);
         const std::size_t needed =
             align16(split_bytes) + (union_capable ? union_workspace_bytes() : std::size_t(0));
         if (workspace_bytes < needed) {
