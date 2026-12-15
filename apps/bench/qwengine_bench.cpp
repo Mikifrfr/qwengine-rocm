@@ -7,6 +7,7 @@
 #include "kernels/exl3/exl3.h"
 #include "kernels/gr/gr.h"
 #include "kernels/moe/moe.h"
+#include "model/exl3_weights.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
 
@@ -59,6 +60,7 @@ int main(int argc, char** argv) {
     bool micro                 = false;
     bool micro_moe             = false;
     bool micro_mem             = false;
+    bool exl3_plan             = false;
     std::int32_t force_drafts  = 0;
     float temperature          = 0.0f;
     std::int32_t top_k         = 20;
@@ -102,6 +104,8 @@ int main(int argc, char** argv) {
             micro_moe = true;
         } else if (a == "--micro-mem") {
             micro_mem = true;
+        } else if (a == "--exl3-plan") {
+            exl3_plan = true;
         } else if (a == "--force-drafts") {
             force_drafts = std::atoi(arg_value(argc, argv, i, a.c_str()).c_str());
         } else if (a == "--temp" || a == "--temperature") {
@@ -119,6 +123,7 @@ int main(int argc, char** argv) {
         } else if (a == "-h" || a == "--help") {
             std::printf("usage: qwengine-rocm-bench -m MODEL.gguf [--ple E.gguf] [--dflash D.gguf]\n"
                         "       qwengine-rocm-bench --exl3 EXL3_DIR --ple E.gguf [--gguf SHARD1]\n"
+                        "       qwengine-rocm-bench --exl3 EXL3_DIR --exl3-plan (host preflight, no GPU)\n"
                         "  -p prompt_tokens -n gen_tokens --ctx N --prefill-chunk N --no-graph\n"
                         "  --temp T --top-k K --top-p P --min-p M --seed S (sampled decode)\n");
             return 0;
@@ -143,6 +148,35 @@ int main(int argc, char** argv) {
         if (!dflash && std::filesystem::exists(df)) {
             ro.dflash_path = df;
             dflash          = true;
+        }
+    }
+    if (exl3_plan) {
+        if (ro.exl3_path.empty()) {
+            std::fprintf(stderr, "--exl3-plan needs --exl3 EXL3_DIR\n");
+            return 2;
+        }
+        try {
+            qwr::model::Exl3WeightsOptions eo;
+            eo.include_mtp = ro.mtp;
+            const auto p = qwr::model::Exl3Weights::plan(ro.exl3_path, eo);
+            std::printf("[exl3 plan] quant=%s codebook=%s layers=%d hidden=%d experts=%d top_k=%d "
+                        "vocab=%d ple_layer=%d out_scales_always=%d\n",
+                        p.meta.quantization.c_str(), p.meta.codebook.c_str(), p.meta.layers,
+                        p.meta.hidden, p.meta.experts, p.meta.top_k, p.meta.vocab, p.meta.ple_layer,
+                        p.meta.out_scales_always ? 1 : 0);
+            std::printf("[exl3 plan] tensors_in_set=%u uploads=%u exl3_weights=%u arena=%.3f GiB "
+                        "(dense %.3f + cold %.3f) bytes=%llu\n",
+                        p.tensors_in_set, p.uploads, p.exl3_weights,
+                        double(p.arena_bytes) / double(1ull << 30),
+                        double(p.dense_bytes) / double(1ull << 30),
+                        double(p.cold_bytes) / double(1ull << 30),
+                        static_cast<unsigned long long>(p.arena_bytes));
+            std::printf("[exl3 plan] v2 markers: mul1=%u half_trellises=%u f16_weight_tensors=%u\n",
+                        p.mul1_markers, p.half_trellises, p.f16_dense_weights);
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "--exl3-plan failed: %s\n", e.what());
+            return 1;
         }
     }
     if (ro.gguf_path.empty() && ro.exl3_path.empty()) {

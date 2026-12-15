@@ -5290,6 +5290,12 @@ void check_weight(const Exl3Weight& w, const char* what) {
     if (w.k_bits < 1 || w.k_bits > 8) {
         throw std::invalid_argument(std::string(what) + ": trellis bitrate must be 1..8");
     }
+    if (w.mul1 || w.half_k) {
+        throw std::runtime_error(std::string(what) +
+                                 ": EXL3 v2 mul1 codebook / half-integer bitrate GPU decode is "
+                                 "not implemented in this build (only mcg integer-bitrate "
+                                 "kernels are compiled)");
+    }
 }
 
 void check_epilogue(LinearEpilogue kind, const char* what) {

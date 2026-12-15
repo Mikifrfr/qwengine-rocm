@@ -57,6 +57,8 @@ struct Exl3Weight {
     std::int32_t k_bits          = 0;        // 1..8 (the checkpoint uses 2, 3, 4, 6, 8)
     std::int32_t n               = 0;
     std::int32_t k               = 0;
+    std::uint8_t mul1            = 0;        // QWR_EXL3_V2: mul1 codebook (cb=2), else mcg
+    std::uint8_t half_k          = 0;        // QWR_EXL3_V2: bitrate k_bits + 0.5
 
     [[nodiscard]] bool valid() const noexcept {
         return trellis != nullptr && suh != nullptr && svh != nullptr && k > 0 && n > 0 &&
@@ -66,8 +68,8 @@ struct Exl3Weight {
 
 // uint16 elements of one matrix's trellis.
 [[nodiscard]] inline std::size_t exl3_trellis_elems(const Exl3Weight& w) noexcept {
-    return static_cast<std::size_t>(w.k / 16) * static_cast<std::size_t>(w.n / 16) * 16u *
-           static_cast<std::size_t>(w.k_bits);
+    return static_cast<std::size_t>(w.k / 16) * static_cast<std::size_t>(w.n / 16) *
+           (16u * static_cast<std::size_t>(w.k_bits) + (w.half_k ? 8u : 0u));
 }
 
 // ------------------------------------------------------- routed-expert trellis repack (strip-v1)

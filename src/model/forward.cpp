@@ -56,7 +56,7 @@ k::DFType map_df_type(k::GgmlType t) {
 }
 
 k::Exl3Weight exl3_view(const Exl3Weight& w) {
-    return k::Exl3Weight{w.trellis, w.suh, w.svh, w.k_bits, w.n, w.k};
+    return k::Exl3Weight{w.trellis, w.suh, w.svh, w.k_bits, w.n, w.k, w.mul1, w.half_k};
 }
 k::Exl3Experts exl3_experts(const Exl3Experts& e) {
     return k::exl3_experts_interleaved(exl3_view(e.gate), exl3_view(e.up), exl3_view(e.down),
@@ -286,11 +286,23 @@ void Forward::exl3_final_mixer(const Exl3MixerWeights& w, const float* X, std::i
                                Bf16* mix_out, hipStream_t s) {
     Workspace& ws = *ctx_.ws;
     k::gr_norm(X, rows, w.hc_norm.data, ws.Xn, s, ws.Xn_bf16);
-    linear(bf16_weight(w.down, dims::kGrLowRank, dims::kStreamHidden), ws.Xn_bf16, rows,
-           k::linear_store_f32(ws.exl3_lo), s);
+    if (w.dense_f16) {
+        const k::QWeight wd{w.down_f16, k::GgmlType::F16, dims::kGrLowRank, dims::kStreamHidden,
+                            static_cast<std::uint32_t>(dims::kStreamHidden) * 2u};
+        linear(wd, ws.Xn_bf16, rows, k::linear_store_f32(ws.exl3_lo), s);
+    } else {
+        linear(bf16_weight(w.down, dims::kGrLowRank, dims::kStreamHidden), ws.Xn_bf16, rows,
+               k::linear_store_f32(ws.exl3_lo), s);
+    }
     k::gr_split_exl3(ws.exl3_lo, nullptr, rows, ws.exl3_lo, nullptr, s, ws.exl3_lo_bf16);
-    linear(bf16_weight(w.up, dims::kStreamHidden, dims::kGrLowRank), ws.exl3_lo_bf16, rows,
-           k::linear_store_f32(ws.gr_up), s);
+    if (w.dense_f16) {
+        const k::QWeight wu{w.up_f16, k::GgmlType::F16, dims::kStreamHidden, dims::kGrLowRank,
+                            static_cast<std::uint32_t>(dims::kGrLowRank) * 2u};
+        linear(wu, ws.exl3_lo_bf16, rows, k::linear_store_f32(ws.gr_up), s);
+    } else {
+        linear(bf16_weight(w.up, dims::kStreamHidden, dims::kGrLowRank), ws.exl3_lo_bf16, rows,
+               k::linear_store_f32(ws.gr_up), s);
+    }
     static const bool c14_mtp_fast = [] {
         const char* v = std::getenv("QWR_C14_MTP_FAST");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
@@ -323,6 +335,26 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
     }
     auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
     const std::int32_t row = T - 1;
+
+    if (w.dense_f16) {
+        // QWR_EXL3_V2: the v2 checkpoint stores the GR low-rank pair as dense F16 [out][in]
+        // weights (no EXL3 trellis). Run the same unfused GR sequence with the F16 linear_q path.
+        mark(0);
+        k::gr_norm(X, T, w.hc_norm.data, ws.Xn, s, ws.Xn_bf16);
+        const k::QWeight wd{w.down_f16, k::GgmlType::F16, dims::kGrLowRank, dims::kStreamHidden,
+                            static_cast<std::uint32_t>(dims::kStreamHidden) * 2u};
+        linear(wd, ws.Xn_bf16, T, k::linear_store_f32(ws.exl3_lo), s);
+        k::gr_inject_bf16(reinterpret_cast<const Bf16*>(w.inject.data), ws.Xn_bf16, T,
+                          ws.exl3_inject, s);
+        k::gr_split_exl3(ws.exl3_lo, ws.exl3_inject, T, ws.exl3_lo, ws.inj, s, ws.exl3_lo_bf16);
+        const k::QWeight wu{w.up_f16, k::GgmlType::F16, dims::kStreamHidden, dims::kGrLowRank,
+                            static_cast<std::uint32_t>(dims::kGrLowRank) * 2u};
+        linear(wu, ws.exl3_lo_bf16, T, k::linear_store_f32(ws.gr_up), s);
+        k::dflash_gr_mix(ws.gr_up, T, ws.Xn, ws.mix, dims::kHidden, s);
+        k::dflash_f32_to_bf16(ws.mix, mix_out, static_cast<std::size_t>(T) * dims::kHidden, s);
+        mark(1);
+        return;
+    }
 
     if (T > 8) {
         // Prefill / long verify: exl3_linear owns the WMMA path, so keep the unfused GR sequence.
@@ -611,9 +643,21 @@ void Forward::exl3_ple(const StepIo& io, hipStream_t s) {
     mark(0);
     k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
     mark(1);
-    exl3_linear(w.key, ws.E, io.T, k::linear_store_bf16(ws.K), s);
-    mark(2);
-    exl3_linear(w.value, ws.E, io.T, k::linear_store_bf16(ws.V), s);
+    if (w.dense_f16) {
+        // QWR_EXL3_V2: v2 stores PLE key/value as dense F16 [out][in] weights.
+        const std::int32_t T = io.T;
+        const k::QWeight wk{w.key_f16, k::GgmlType::F16, dims::kStreamHidden, dims::kHidden,
+                            static_cast<std::uint32_t>(dims::kHidden) * 2u};
+        const k::QWeight wv{w.value_f16, k::GgmlType::F16, dims::kHidden, dims::kHidden,
+                            static_cast<std::uint32_t>(dims::kHidden) * 2u};
+        linear(wk, ws.E, T, k::linear_store_bf16(ws.K), s);
+        mark(2);
+        linear(wv, ws.E, T, k::linear_store_bf16(ws.V), s);
+    } else {
+        exl3_linear(w.key, ws.E, io.T, k::linear_store_bf16(ws.K), s);
+        mark(2);
+        exl3_linear(w.value, ws.E, io.T, k::linear_store_bf16(ws.V), s);
+    }
     mark(3);
     const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data,
                                ctx_.ple_conv_f32};

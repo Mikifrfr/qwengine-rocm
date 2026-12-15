@@ -121,12 +121,14 @@ struct Bf16View {
 // trailing fields (the kernels take this by value). Every tensor in this checkpoint uses the `mcg`
 // codebook; the loader validates the `.mcg` scalar (`0xCBAC1FED`) and rejects anything else.
 struct Exl3Weight {
-    const std::uint16_t* trellis = nullptr;  // [k/16][n/16][16*k_bits]
+    const std::uint16_t* trellis = nullptr;  // [k/16][n/16][16*k_bits (+8 if half_k)]
     const Exl3Half* suh          = nullptr;  // [k]
     const Exl3Half* svh          = nullptr;  // [n]
-    std::int32_t k_bits          = 0;
+    std::int32_t k_bits          = 0;        // integer part (2.5 bpw -> k_bits=2, half_k=1)
     std::int32_t n               = 0;
     std::int32_t k               = 0;
+    std::uint8_t mul1            = 0;  // QWR_EXL3_V2: `mul1` codebook (cb=2), else `mcg` (cb=1)
+    std::uint8_t half_k          = 0;  // QWR_EXL3_V2: bits + 0.5 bpw (16*k_bits + 8 u16 / tile)
 
     [[nodiscard]] bool valid() const noexcept { return trellis != nullptr; }
     [[nodiscard]] std::uint64_t trellis_bytes() const noexcept;
@@ -176,6 +178,11 @@ struct Exl3GrWeights {
     Exl3Weight down;        // [8192 -> 256]
     Exl3Weight up;          // [256 -> 8192]
     Bf16View inject;        // [4][8192] raw `block_inject_weight` (see note 5)
+    // QWR_EXL3_V2: the v2 checkpoint stores the GR low-rank pair as dense F16 [out][in] weights
+    // instead of an EXL3 trellis (down [256][8192], up [8192][256]).
+    bool dense_f16          = false;
+    const void* down_f16    = nullptr;
+    const void* up_f16      = nullptr;
 };
 
 // Gated DeltaNet (30 linear-attention layers), all value-head quantities already permuted.
@@ -230,6 +237,11 @@ struct Exl3PleWeights {
     bool present = false;
     Exl3Weight key;          // [2048 -> 8192]
     Exl3Weight value;        // [2048 -> 2048]
+    // QWR_EXL3_V2: v2 stores key_proj/value_proj as dense F16 [out][in] weights
+    // (key [8192][2048], value [2048][2048]) instead of EXL3 trellises.
+    bool dense_f16            = false;
+    const void* key_f16       = nullptr;
+    const void* value_f16     = nullptr;
     F32View norm_key;        // [8192] (1 + w)
     F32View norm_query;      // [8192] (1 + w)
     F32View norm_conv;       // [8192] (1 + w)
@@ -242,6 +254,10 @@ struct Exl3MixerWeights {
     F32View hc_norm;         // [8192] (1 + w)
     Bf16View down;           // [256][8192]
     Bf16View up;             // [8192][256]
+    // QWR_EXL3_V2: v2 stores the final mixer pair as dense F16 [out][in].
+    bool dense_f16           = false;
+    const void* down_f16     = nullptr;
+    const void* up_f16       = nullptr;
 };
 
 // Optional MTP block (`mtp.*`). Disabled by default: +0.28 GiB is not affordable next to the
@@ -308,9 +324,15 @@ struct Exl3LoadStats {
 struct Exl3Plan {
     Exl3ModelMeta meta;
     std::uint64_t arena_bytes    = 0;
+    std::uint64_t dense_bytes    = 0;
+    std::uint64_t cold_bytes     = 0;
     std::uint32_t uploads         = 0;
     std::uint32_t tensors_in_set  = 0;
     std::uint32_t exl3_weights    = 0;
+    // QWR_EXL3_V2 load-path diagnostics (counted from the tensor table / bound weights).
+    std::uint32_t mul1_markers     = 0;
+    std::uint32_t half_trellises   = 0;
+    std::uint32_t f16_dense_weights = 0;
 };
 
 class Exl3Weights {

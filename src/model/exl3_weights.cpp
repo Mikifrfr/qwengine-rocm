@@ -33,6 +33,31 @@ namespace {
 constexpr std::size_t kAlign      = 32;
 constexpr std::size_t kStagingMiB = 32;
 constexpr std::uint32_t kMcgBits  = 0xCBAC1FEDu;
+// QWR_EXL3_V2=1 (default OFF): load-path support for exllamav3 v1.7+ checkpoints with the `mul1`
+// codebook (cb=2) and half-integer bitrates (16*k_bits+8 u16 per 16x16 tile, `.mul1` scalar tensor
+// carrying the multiplier 0x83DCD12D). The default (unset) path stays byte-for-byte the mcg path.
+constexpr std::uint32_t kMul1Bits = 0x83DCD12Du;
+
+bool v2_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_EXL3_V2");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool v2_load_only_requested() {
+    const char* v = std::getenv("QWR_EXL3_V2_LOAD_ONLY");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
+std::uint16_t float_to_bf16_bits(float v) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<std::uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<std::uint16_t>(u >> 16);
+}
 
 // QWR_TRELLIS_REPACK load-time expert-trellis repack (kernels/exl3/exl3.h "strip-v1"):
 // `g_expert_repack` is final *before* binding (a metadata pre-scan of every expert tensor),
@@ -246,6 +271,50 @@ Transform make_f16_chunk_permute(const io::StTensorInfo* info,
     };
 }
 
+// Converts an F16 tensor to BF16 (round-to-nearest-even) for the views that the engine consumes as
+// Bf16View. Only used for QWR_EXL3_V2 checkpoints whose unquantized GR/mixer tensors are F16.
+Transform make_bf16_from_f16(const io::StTensorInfo* info, std::uint64_t count) {
+    return [info, count](const io::SafetensorsSet& set, std::uint8_t* dst) {
+        if (info->elements() != count) {
+            fail("'" + info->name + "' has " + std::to_string(info->elements()) + " values, expected " +
+                 std::to_string(count));
+        }
+        std::vector<std::uint16_t> raw(static_cast<std::size_t>(count));
+        set.read_tensor(*info, raw.data());
+        auto* out = reinterpret_cast<std::uint16_t*>(dst);
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            out[i] = float_to_bf16_bits(f16_bits_to_float(raw[i]));
+        }
+    };
+}
+
+// Parses trellis.shape[2]: 16*bits for integer bitrates, or 16*bits + 8 for half-integer
+// (`mul1` only, bits >= 1). Returns bits (integer truncated for half), sets *half.
+std::uint64_t parse_trellis_bits(std::uint64_t dim2, const std::string& name, bool v2,
+                                 bool mul1, bool* half) {
+    *half = false;
+    if (dim2 == 0) fail("'" + name + "' has an invalid trellis shape [., ., 0]");
+    if (dim2 % 16 == 0) {
+        const std::uint64_t bits = dim2 / 16;
+        if (bits == 0 || bits > 16) fail("'" + name + "' has an invalid trellis bitrate");
+        return bits;
+    }
+    if (dim2 >= 24 && (dim2 - 8) % 16 == 0) {
+        const std::uint64_t bits = (dim2 - 8) / 16;
+        if (!v2) {
+            fail("'" + name + "' is a half-integer EXL3 trellis (shape[2]=" + std::to_string(dim2) +
+                 "); set QWR_EXL3_V2=1 for exllamav3 v1.7+ checkpoints");
+        }
+        if (!mul1) {
+            fail("'" + name + "' is a half-integer EXL3 trellis but not quantized with `mul1`");
+        }
+        if (bits == 0 || bits > 7) fail("'" + name + "' has an invalid half trellis bitrate");
+        *half = true;
+        return bits;
+    }
+    fail("'" + name + "' has an invalid trellis shape[2]=" + std::to_string(dim2));
+}
+
 // Permutes 128-wide blocks of the trellis, along K (dim 0) or N (dim 1).
 Transform make_trellis_permute(const io::StTensorInfo* info, std::int32_t kb, std::int32_t nb,
                                std::int32_t bits, bool along_k, std::vector<std::int32_t> map) {
@@ -330,6 +399,13 @@ public:
         if (t == nullptr) fail("missing tensor '" + std::string(name) + "'");
         return *t;
     }
+    [[nodiscard]] bool has(std::string_view name) const noexcept {
+        return set_.find(name) != nullptr;
+    }
+    [[nodiscard]] io::StDtype find_dtype(std::string_view name) const noexcept {
+        const io::StTensorInfo* t = set_.find(name);
+        return t == nullptr ? io::StDtype::F32 : t->dtype;
+    }
 
     [[nodiscard]] std::uint64_t total() const noexcept { return dense_cursor_ + cold_cursor_; }
     [[nodiscard]] std::uint64_t dense_bytes() const noexcept { return dense_cursor_; }
@@ -407,8 +483,38 @@ public:
         return t;
     }
 
-    [[nodiscard]] std::uint32_t mcg_codebook(std::string_view name) const {
-        const io::StTensorInfo& t = expect(name, io::StDtype::I32, {});
+    // Returns the EXL3 codebook id encoded by the tensor suffix: 1 = `mcg` (.mcg, 0xCBAC1FED),
+    // 2 = `mul1` (.mul1, 0x83DCD12D). With QWR_EXL3_V2 unset only `.mcg` is recognized, preserving
+    // the historical validation/errors.
+    [[nodiscard]] std::uint32_t exl3_codebook(std::string_view prefix) const {
+        const std::string base(prefix);
+        const std::string mcg_name = base + ".mcg";
+        const std::string mul1_name = base + ".mul1";
+        const bool has_mcg  = set_.find(mcg_name) != nullptr;
+        const bool has_mul1 = set_.find(mul1_name) != nullptr;
+        if (has_mcg && has_mul1) {
+            fail("'" + base + "' carries both .mcg and .mul1 codebook markers");
+        }
+        if (!has_mcg && has_mul1) {
+            if (!v2_enabled()) {
+                fail("'" + base + "' uses the `mul1` codebook (.mul1 marker); set QWR_EXL3_V2=1");
+            }
+            const io::StTensorInfo& t = expect(mul1_name, io::StDtype::I32, {});
+            std::uint32_t value = 0;
+            set_.read_tensor(t, &value);
+            if (value == kMul1Bits) return 2;
+            std::ostringstream out;
+            out << "'" << t.name << "' has an unknown EXL3 mul1 codebook word 0x" << std::hex
+                << std::setw(8) << std::setfill('0') << value << " (expected 0x" << kMul1Bits
+                << ")";
+            fail(out.str());
+        }
+        if (!has_mcg) {
+            // Keep the old missing-tensor error for the default path.
+            const io::StTensorInfo& t = expect(mcg_name, io::StDtype::I32, {});
+            (void)t;
+        }
+        const io::StTensorInfo& t = expect(mcg_name, io::StDtype::I32, {});
         std::uint32_t value = 0;
         set_.read_tensor(t, &value);
         if (value == kMcgBits) return 1;
@@ -454,8 +560,17 @@ Exl3Weight bind_exl3(Binder& b, const std::string& prefix,
     }
     const std::uint64_t kb   = trellis.shape[0];
     const std::uint64_t nb   = trellis.shape[1];
-    const std::uint64_t bits = trellis.shape[2] / 16;
-    if (kb == 0 || nb == 0 || trellis.shape[2] % 16 != 0 || bits == 0 || bits > 16) {
+    if (kb == 0 || nb == 0) {
+        fail("'" + trellis.name + "' has an invalid trellis shape " + trellis.shape_string());
+    }
+    const std::uint32_t cb = b.exl3_codebook(prefix);
+    if (cb != 1 && cb != 2) {
+        fail("'" + prefix + "' is not quantized with a supported EXL3 codebook");
+    }
+    bool half = false;
+    const std::uint64_t bits = parse_trellis_bits(trellis.shape[2], trellis.name, v2_enabled(),
+                                                   cb == 2, &half);
+    if (bits == 0 || bits > 16) {
         fail("'" + trellis.name + "' has an invalid trellis shape " + trellis.shape_string());
     }
     const std::uint64_t k = kb * 16;
@@ -465,19 +580,21 @@ Exl3Weight bind_exl3(Binder& b, const std::string& prefix,
 
     const io::StTensorInfo& suh = b.expect(suh_name, io::StDtype::F16, {k});
     const io::StTensorInfo& svh = b.expect(svh_name, io::StDtype::F16, {n});
-    if (b.mcg_codebook(prefix + ".mcg") != 1) {
-        fail("'" + prefix + "' is not quantized with the `mcg` codebook");
-    }
 
     Exl3Weight w;
     w.k_bits   = static_cast<std::int32_t>(bits);
     w.n        = static_cast<std::int32_t>(n);
     w.k        = static_cast<std::int32_t>(k);
+    w.mul1     = cb == 2 ? 1 : 0;
+    w.half_k   = half ? 1 : 0;
 
     const bool permute_k = perm_k != nullptr && !perm_k->empty();
     const bool permute_n = perm_n != nullptr && !perm_n->empty();
     if (permute_k && permute_n) {
         fail("'" + trellis.name + "' requests both K and N permutation");
+    }
+    if (half && (permute_k || permute_n)) {
+        fail("'" + trellis.name + "' half-bitrate trellis permutation is not supported");
     }
     if (permute_k) {
         if (static_cast<std::uint64_t>(perm_k->size()) != k / 128) {
@@ -516,8 +633,8 @@ Exl3Weight bind_exl3(Binder& b, const std::string& prefix,
     }
 
     // Keep the 4-byte codebook word in the arena for completeness; `codebook` above carries the
-    // decoded form used by the kernels.
-    static_cast<void>(b.direct(b.get(prefix + ".mcg")));
+    // decoded form used by the kernels (old `.mcg` or v2 `.mul1` marker).
+    static_cast<void>(b.direct(b.get(prefix + (cb == 2 ? ".mul1" : ".mcg"))));
     return w;
 }
 
@@ -556,6 +673,15 @@ F32View bind_f32_view(Binder& b, const std::string& name, std::int32_t count, bo
 
 Bf16View bind_bf16_view(Binder& b, const std::string& name, std::int32_t count) {
     const io::StTensorInfo& t = b.get(name);
+    if (t.dtype == io::StDtype::F16 && v2_enabled()) {
+        if (t.elements() != static_cast<std::uint64_t>(count)) {
+            fail("'" + name + "' has " + std::to_string(t.elements()) + " values, expected " +
+                 std::to_string(count));
+        }
+        const std::uint64_t bytes = static_cast<std::uint64_t>(count) * 2;
+        auto fn = make_bf16_from_f16(&t, static_cast<std::uint64_t>(count));
+        return {reinterpret_cast<const Bf16*>(b.ptr(b.transformed(t, bytes, std::move(fn)))), count};
+    }
     if (t.dtype != io::StDtype::BF16) {
         fail("'" + name + "' is " + io::st_dtype_name(t.dtype) + ", expected BF16");
     }
@@ -570,6 +696,7 @@ Bf16View bind_bf16_view(Binder& b, const std::string& name, std::int32_t count) 
 void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
     struct Shape {
         std::int32_t kb = 0, nb = 0, bits = 0;
+        bool half = false;
         std::uint64_t trellis_bytes = 0, suh_bytes = 0, svh_bytes = 0;
     };
     auto shape_of = [&](const std::string& proj, int expert) {
@@ -581,10 +708,15 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
         Shape s;
         s.kb = static_cast<std::int32_t>(trellis.shape[0]);
         s.nb = static_cast<std::int32_t>(trellis.shape[1]);
-        s.bits = static_cast<std::int32_t>(trellis.shape[2] / 16);
-        if (s.kb <= 0 || s.nb <= 0 || trellis.shape[2] % 16 != 0 || s.bits <= 0) {
+        if (s.kb <= 0 || s.nb <= 0) {
             fail("'" + trellis.name + "' has an invalid trellis shape");
         }
+        const std::uint32_t cb = b.exl3_codebook(p);
+        if (cb != 1 && cb != 2) {
+            fail("'" + trellis.name + "' has an unsupported EXL3 codebook");
+        }
+        s.bits = static_cast<std::int32_t>(
+            parse_trellis_bits(trellis.shape[2], trellis.name, v2_enabled(), cb == 2, &s.half));
         const io::StTensorInfo& suh = b.expect(p + ".suh", io::StDtype::F16,
                                                {static_cast<std::uint64_t>(s.kb) * 16});
         const io::StTensorInfo& svh = b.expect(p + ".svh", io::StDtype::F16,
@@ -592,7 +724,7 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
         s.trellis_bytes = trellis.bytes;
         s.suh_bytes     = suh.bytes;
         s.svh_bytes     = svh.bytes;
-        static_cast<void>(b.get(p + ".mcg"));
+        static_cast<void>(b.get(p + (cb == 2 ? ".mul1" : ".mcg")));
         return s;
     };
 
@@ -611,24 +743,29 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
     const bool strip = g_expert_repack;
     if (strip) {
         for (int i = 0; i < 3; ++i) {
-            if (!kernels::exl3_trellis_strip_shape_ok(shape[i].kb * 16, shape[i].nb * 16,
+            if (shape[i].half ||
+                !kernels::exl3_trellis_strip_shape_ok(shape[i].kb * 16, shape[i].nb * 16,
                                                       shape[i].bits)) {
                 fail("'" + prefix + "' expert trellis tensors do not meet the strip-v1 contract");
             }
         }
     }
 
-    const std::uint32_t codebook_gate = b.mcg_codebook(prefix + "mlp.experts.0.gate_proj.mcg");
-    const std::uint32_t codebook_up   = b.mcg_codebook(prefix + "mlp.experts.0.up_proj.mcg");
-    const std::uint32_t codebook_down = b.mcg_codebook(prefix + "mlp.experts.0.down_proj.mcg");
-    if (codebook_gate != 1 || codebook_up != 1 || codebook_down != 1) {
-        fail(prefix + "expert codebook is not `mcg`");
+    const std::uint32_t codebook_gate = b.exl3_codebook(prefix + "mlp.experts.0.gate_proj");
+    const std::uint32_t codebook_up   = b.exl3_codebook(prefix + "mlp.experts.0.up_proj");
+    const std::uint32_t codebook_down = b.exl3_codebook(prefix + "mlp.experts.0.down_proj");
+    if (codebook_gate == 0 || codebook_up == 0 || codebook_down == 0 ||
+        codebook_gate != codebook_up || codebook_gate != codebook_down) {
+        fail(prefix + "expert codebook is not a single supported EXL3 codebook");
     }
     // Spot-check the last expert too: the slab layout assumes every expert uses the same codebook.
-    if (b.mcg_codebook(prefix + "mlp.experts.255.gate_proj.mcg") != codebook_gate ||
-        b.mcg_codebook(prefix + "mlp.experts.255.up_proj.mcg") != codebook_up ||
-        b.mcg_codebook(prefix + "mlp.experts.255.down_proj.mcg") != codebook_down) {
+    if (b.exl3_codebook(prefix + "mlp.experts.255.gate_proj") != codebook_gate ||
+        b.exl3_codebook(prefix + "mlp.experts.255.up_proj") != codebook_up ||
+        b.exl3_codebook(prefix + "mlp.experts.255.down_proj") != codebook_down) {
         fail(prefix + "expert 255 uses a different EXL3 codebook than expert 0");
+    }
+    if (shape[0].half != shape[1].half || shape[0].half != shape[2].half) {
+        fail(prefix + " expert projections mix half-integer and integer bitrates");
     }
 
     const std::uint64_t up_trellis_off   = shape[0].trellis_bytes;
@@ -660,7 +797,8 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
                 svh.bytes != shape[i].svh_bytes || trellis.ndim != 3 ||
                 trellis.shape[0] != static_cast<std::uint64_t>(shape[i].kb) ||
                 trellis.shape[1] != static_cast<std::uint64_t>(shape[i].nb) ||
-                trellis.shape[2] != static_cast<std::uint64_t>(shape[i].bits) * 16 ||
+                trellis.shape[2] != static_cast<std::uint64_t>(shape[i].bits) * 16 +
+                                        (shape[i].half ? 8u : 0u) ||
                 suh.elements() != static_cast<std::uint64_t>(shape[i].kb) * 16 ||
                 svh.elements() != static_cast<std::uint64_t>(shape[i].nb) * 16) {
                 fail("'" + trellis.name + "' shape differs from expert 0; a mixed expert layout "
@@ -682,9 +820,10 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
             b.raw_at(suh, soff, true);
             b.raw_at(svh, voff, true);
         }
-        static_cast<void>(b.get(ep + "gate_proj.mcg"));
-        static_cast<void>(b.get(ep + "up_proj.mcg"));
-        static_cast<void>(b.get(ep + "down_proj.mcg"));
+        const char* marker = codebook_gate == 2 ? ".mul1" : ".mcg";
+        static_cast<void>(b.get(ep + "gate_proj" + marker));
+        static_cast<void>(b.get(ep + "up_proj" + marker));
+        static_cast<void>(b.get(ep + "down_proj" + marker));
     }
 
     auto make = [&](const Shape& s, std::uint64_t base, std::uint64_t proj_off) {
@@ -693,6 +832,8 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
         w.k_bits  = s.bits;
         w.k       = s.kb * 16;
         w.n       = s.nb * 16;
+        w.mul1    = codebook_gate == 2 ? 1 : 0;
+        w.half_k  = s.half ? 1 : 0;
         return w;
     };
     ex.gate = make(shape[0], trellis_base, 0);
@@ -709,10 +850,27 @@ void bind_experts(Binder& b, const std::string& prefix, Exl3Experts& ex) {
 // ---------------------------------------------------------------------------------------------
 void bind_gr(Binder& b, const std::string& prefix, Exl3GrWeights& gr) {
     gr.hc_norm = bind_f32_view(b, prefix + "hc_norm.weight", dims::kStreamHidden, true);
-    gr.down    = bind_exl3_plain(b, prefix + "input_mix_weight_down");
-    gr.up      = bind_exl3_plain(b, prefix + "input_mix_weight_up");
-    require_dims(gr.down, dims::kStreamHidden, dims::kGrLowRank, "hyper-connection down");
-    require_dims(gr.up, dims::kGrLowRank, dims::kStreamHidden, "hyper-connection up");
+    const bool dense_v2 =
+        v2_enabled() && b.has(prefix + "input_mix_weight_down.weight") &&
+        !b.has(prefix + "input_mix_weight_down.trellis");
+    if (dense_v2) {
+        const io::StTensorInfo& dn = b.expect(prefix + "input_mix_weight_down.weight",
+                                              io::StDtype::F16,
+                                              {static_cast<std::uint64_t>(dims::kGrLowRank),
+                                               static_cast<std::uint64_t>(dims::kStreamHidden)});
+        const io::StTensorInfo& up = b.expect(prefix + "input_mix_weight_up.weight",
+                                              io::StDtype::F16,
+                                              {static_cast<std::uint64_t>(dims::kStreamHidden),
+                                               static_cast<std::uint64_t>(dims::kGrLowRank)});
+        gr.dense_f16 = true;
+        gr.down_f16  = b.ptr(b.direct(dn));
+        gr.up_f16    = b.ptr(b.direct(up));
+    } else {
+        gr.down = bind_exl3_plain(b, prefix + "input_mix_weight_down");
+        gr.up   = bind_exl3_plain(b, prefix + "input_mix_weight_up");
+        require_dims(gr.down, dims::kStreamHidden, dims::kGrLowRank, "hyper-connection down");
+        require_dims(gr.up, dims::kGrLowRank, dims::kStreamHidden, "hyper-connection up");
+    }
     gr.inject  = bind_bf16_view(b, prefix + "block_inject_weight.weight",
                                 dims::kGrInjectRows * dims::kStreamHidden);
 }
@@ -812,10 +970,26 @@ void bind_layer(Binder& b, const std::string& p, bool qsa, Exl3LayerWeights& lay
 void bind_ple(Binder& b, const std::string& prefix, Exl3PleWeights& ple) {
     const std::string p = prefix + "ple.";
     ple.present    = true;
-    ple.key        = bind_exl3_plain(b, p + "key_proj");
-    ple.value      = bind_exl3_plain(b, p + "value_proj");
-    require_dims(ple.key, dims::kHidden, dims::kStreamHidden, "PLE key_proj");
-    require_dims(ple.value, dims::kHidden, dims::kHidden, "PLE value_proj");
+    const bool dense_v2 = v2_enabled() && b.has(p + "key_proj.weight") &&
+                          !b.has(p + "key_proj.trellis");
+    if (dense_v2) {
+        const io::StTensorInfo& key = b.expect(
+            p + "key_proj.weight", io::StDtype::F16,
+            {static_cast<std::uint64_t>(dims::kStreamHidden),
+             static_cast<std::uint64_t>(dims::kHidden)});
+        const io::StTensorInfo& val = b.expect(
+            p + "value_proj.weight", io::StDtype::F16,
+            {static_cast<std::uint64_t>(dims::kHidden),
+             static_cast<std::uint64_t>(dims::kHidden)});
+        ple.dense_f16 = true;
+        ple.key_f16   = b.ptr(b.direct(key));
+        ple.value_f16 = b.ptr(b.direct(val));
+    } else {
+        ple.key   = bind_exl3_plain(b, p + "key_proj");
+        ple.value = bind_exl3_plain(b, p + "value_proj");
+        require_dims(ple.key, dims::kHidden, dims::kStreamHidden, "PLE key_proj");
+        require_dims(ple.value, dims::kHidden, dims::kHidden, "PLE value_proj");
+    }
     ple.norm_key   = bind_f32_view(b, p + "norm_key.weight", dims::kStreamHidden, true);
     ple.norm_query = bind_f32_view(b, p + "norm_query.weight", dims::kStreamHidden, true);
     ple.norm_conv  = bind_f32_view(b, p + "norm_conv.weight", dims::kStreamHidden, true);
@@ -834,14 +1008,36 @@ void bind_ple(Binder& b, const std::string& prefix, Exl3PleWeights& ple) {
 
 void bind_mixer(Binder& b, const std::string& prefix, Exl3MixerWeights& mixer) {
     mixer.hc_norm = bind_f32_view(b, prefix + "hc_norm.weight", dims::kStreamHidden, true);
-    mixer.down    = bind_bf16_view(b, prefix + "input_mix_weight_down.weight",
-                                   dims::kGrLowRank * dims::kStreamHidden);
-    mixer.up      = bind_bf16_view(b, prefix + "input_mix_weight_up.weight",
-                                   dims::kStreamHidden * dims::kGrLowRank);
+    const bool dense_f16 = v2_enabled() &&
+                           b.has(prefix + "input_mix_weight_down.weight") &&
+                           b.find_dtype(prefix + "input_mix_weight_down.weight") ==
+                               io::StDtype::F16;
+    if (dense_f16) {
+        const io::StTensorInfo& dn = b.expect(prefix + "input_mix_weight_down.weight",
+                                              io::StDtype::F16,
+                                              {static_cast<std::uint64_t>(dims::kGrLowRank),
+                                               static_cast<std::uint64_t>(dims::kStreamHidden)});
+        const io::StTensorInfo& up = b.expect(prefix + "input_mix_weight_up.weight",
+                                              io::StDtype::F16,
+                                              {static_cast<std::uint64_t>(dims::kStreamHidden),
+                                               static_cast<std::uint64_t>(dims::kGrLowRank)});
+        mixer.dense_f16 = true;
+        mixer.down_f16  = b.ptr(b.direct(dn));
+        mixer.up_f16    = b.ptr(b.direct(up));
+    } else {
+        mixer.down = bind_bf16_view(b, prefix + "input_mix_weight_down.weight",
+                                    dims::kGrLowRank * dims::kStreamHidden);
+        mixer.up   = bind_bf16_view(b, prefix + "input_mix_weight_up.weight",
+                                    dims::kStreamHidden * dims::kGrLowRank);
+    }
 }
 
 void bind_mtp(Binder& b, Exl3Weights& w) {
     Exl3MtpWeights& mtp = w.mtp();
+    if (b.has("mtp.fc_embedding.trellis")) {
+        fail("QWR_EXL3_V2: v2 MTP stores fc_embedding/fc_hidden as EXL3 trellises (no .weight); "
+             "MTP binding is not implemented for v2 (run without QWR_MTP)");
+    }
     mtp.present         = true;
     mtp.fc_embedding    = bind_bf16_view(b, "mtp.fc_embedding.weight",
                                          dims::kHidden * dims::kHidden);
@@ -1062,13 +1258,27 @@ Exl3ModelMeta read_meta(const std::filesystem::path& dir) {
     if (meta.quantization != "exl3") {
         fail("config.json quantization_method is '" + meta.quantization + "', expected 'exl3'");
     }
-    if (!meta.codebook.empty() && meta.codebook != "mcg") {
+    const bool mul1_meta = meta.codebook == "mul1";
+    if (mul1_meta) {
+        if (!v2_enabled()) {
+            fail("config.json EXL3 codebook is 'mul1'; set QWR_EXL3_V2=1 for exllamav3 v1.7+ "
+                 "checkpoints");
+        }
+    } else if (!meta.codebook.empty() && meta.codebook != "mcg") {
         fail("config.json EXL3 codebook is '" + meta.codebook + "', expected 'mcg'");
     }
+    bool out_scales_auto = false;
+    if (config.contains("quantization_config") && config["quantization_config"].is_object()) {
+        const auto& q = config["quantization_config"];
+        out_scales_auto = q.value("out_scales", std::string{}) == "auto";
+    }
     if (meta.out_scales_always == false) {
-        // `out_scales: always` is what guarantees every svh vector is present. Older EXL3 sets
-        // could omit it; refuse instead of silently producing wrong scales.
-        fail("config.json does not say out_scales=always; svh coverage cannot be guaranteed");
+        // `out_scales: always` guarantees every svh vector is present. v2 (QWR_EXL3_V2=1) emits
+        // `out_scales: auto`; the binder still requires `.svh` on every quantized tensor below, so
+        // coverage is validated tensor by tensor rather than trusted from the config string.
+        if (!(v2_enabled() && mul1_meta && out_scales_auto)) {
+            fail("config.json does not say out_scales=always; svh coverage cannot be guaranteed");
+        }
     }
     return meta;
 }
@@ -1098,9 +1308,10 @@ Exl3ModelMeta resolve_meta(const io::SafetensorsSet& set, const std::filesystem:
     if (meta.ple_layer < 0) {
         // config.json missing or without ple_layer_ids: locate the PLE module from the tensor names.
         for (int i = 0; i < dims::kLayers; ++i) {
-            const std::string probe = "model.language_model.layers." + std::to_string(i) +
-                                      ".ple.key_proj.trellis";
-            if (set.find(probe) != nullptr) {
+            const std::string base = "model.language_model.layers." + std::to_string(i) +
+                                     ".ple.key_proj";
+            if (set.find(base + ".trellis") != nullptr ||
+                (v2_enabled() && set.find(base + ".weight") != nullptr)) {
                 meta.ple_layer = i;
                 break;
             }
@@ -1113,8 +1324,10 @@ Exl3ModelMeta resolve_meta(const io::SafetensorsSet& set, const std::filesystem:
             fail("PLE layer " + std::to_string(meta.ple_layer) +
                  " is not a linear-attention decoder layer");
         }
-        if (set.find("model.language_model.layers." + std::to_string(meta.ple_layer) +
-                     ".ple.key_proj.trellis") == nullptr) {
+        const std::string ple_base = "model.language_model.layers." +
+                                     std::to_string(meta.ple_layer) + ".ple.key_proj";
+        if (set.find(ple_base + ".trellis") == nullptr &&
+            !(v2_enabled() && set.find(ple_base + ".weight") != nullptr)) {
             fail("config.json points at PLE layer " + std::to_string(meta.ple_layer) +
                  " but its tensors are absent");
         }
@@ -1330,7 +1543,7 @@ void upload_all(const io::SafetensorsSet& set, const std::vector<Upload>& upload
 std::uint64_t Exl3Weight::trellis_bytes() const noexcept {
     if (k <= 0 || n <= 0 || k_bits <= 0) return 0;
     return static_cast<std::uint64_t>(k / 16) * static_cast<std::uint64_t>(n / 16) *
-           static_cast<std::uint64_t>(16 * k_bits) * 2;
+           (static_cast<std::uint64_t>(16 * k_bits) + (half_k ? 8u : 0u)) * 2;
 }
 std::uint64_t Exl3Weight::suh_bytes() const noexcept {
     return k > 0 ? static_cast<std::uint64_t>(k) * 2 : 0;
@@ -1409,12 +1622,31 @@ Exl3Weights Exl3Weights::load(const std::filesystem::path& model_dir, hipStream_
     Exl3Weights plan;
     std::uint64_t dense_bytes = 0;
     std::uint64_t cold_bytes  = 0;
+    std::uint32_t uploads     = 0;
     {
         Binder binder(set, nullptr);
         bind_all(set, binder, meta, options, plan);
         plan.stats_.arena_bytes = binder.total();
         dense_bytes             = binder.dense_bytes();
         cold_bytes              = binder.cold_bytes();
+        uploads                 = binder.upload_count();
+    }
+    if (meta.codebook == "mul1") {
+        std::printf("[exl3 v2] QWR_EXL3_V2=1 codebook=mul1 (cb=2, 0x83DCD12D): binding validated: "
+                    "arena %.3f GiB (dense %.3f + cold %.3f), %u uploads; GPU mul1/2.5-bit decode "
+                    "is NOT implemented in this build\n",
+                    double(plan.stats_.arena_bytes) / double(1ull << 30),
+                    double(dense_bytes) / double(1ull << 30),
+                    double(cold_bytes) / double(1ull << 30), uploads);
+        std::fflush(stdout);
+        if (!v2_load_only_requested()) {
+            fail("QWR_EXL3_V2: checkpoint format and binding are supported, but the EXL3 GPU "
+                 "kernels in this build only implement the `mcg` codebook and integer bitrates; "
+                 "mul1 decode and half-integer (2.5-bit) trellis extraction are missing. Use "
+                 "`qwengine-rocm-bench --exl3 <dir> --exl3-plan` for host preflight, or set "
+                 "QWR_EXL3_V2_LOAD_ONLY=1 to test arena allocation/upload only (generation will "
+                 "stop at the kernel guard)");
+        }
     }
 
     Exl3Weights w;
@@ -1490,8 +1722,25 @@ Exl3Plan Exl3Weights::plan(const std::filesystem::path& model_dir,
     Binder binder(set, nullptr);
     bind_all(set, binder, out.meta, options, temp);
     out.arena_bytes  = binder.total();
+    out.dense_bytes  = binder.dense_bytes();
+    out.cold_bytes   = binder.cold_bytes();
     out.uploads      = binder.upload_count();
     out.exl3_weights = count_exl3(temp, options.include_mtp);
+    for (const io::StTensorInfo& t : set.all()) {
+        if (t.name.size() >= 5 && t.name.compare(t.name.size() - 5, 5, ".mul1") == 0) {
+            ++out.mul1_markers;
+        }
+        if (t.name.size() >= 8 && t.name.compare(t.name.size() - 8, 8, ".trellis") == 0 &&
+            t.ndim == 3 && t.shape[2] >= 24 && (t.shape[2] - 8) % 16 == 0) {
+            ++out.half_trellises;
+        }
+        if (t.dtype == io::StDtype::F16 && t.name.size() >= 7 &&
+            t.name.compare(t.name.size() - 7, 7, ".weight") == 0 &&
+            t.name.rfind("model.visual.", 0) != 0 &&
+            t.name.find(".ple.") == std::string::npos) {
+            ++out.f16_dense_weights;
+        }
+    }
     return out;
 }
 

@@ -6101,6 +6101,11 @@ void check_experts(const Exl3Experts& ex, const char* what) {
     require(ex.down.k == kInt && ex.down.n == kHid, "down geometry must be [inter][hidden]");
     for (const Exl3Weight* t : {&ex.gate, &ex.up, &ex.down}) {
         require(t->valid(), "invalid expert weight view");
+        if (t->mul1 || t->half_k) {
+            throw std::runtime_error(std::string(what) +
+                                     ": EXL3 v2 mul1 codebook / half-integer (2.5 bpw) GPU "
+                                     "decode is not implemented in this build");
+        }
     }
     require(ex.gate_trellis_stride >= exl3_trellis_elems(ex.gate), "gate trellis stride");
     require(ex.up_trellis_stride >= exl3_trellis_elems(ex.up), "up trellis stride");
