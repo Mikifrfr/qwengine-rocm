@@ -27,11 +27,20 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace qwr::kernels {
 
 // Storage type of every BF16 tensor in this area (2 bytes, `data` is the raw u16).
 using qsa_bf16 = ::hip_bfloat16;
+
+// QWR_W20_QSA6=1 (default OFF): exact T = 6 native MTP tree-verify fast paths (grouped tree
+// attention, single-pass staged KV append and sibling-aliased indexer score/select). Read per
+// launch so one process can A/B it; every other width and T = 4 take the unchanged path.
+inline bool w20_qsa6_enabled() {
+    const char* value = std::getenv("QWR_W20_QSA6");
+    return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Geometry. These mirror qwr::dims (src/core/model_dims.h) and qwr::KvFormat so the engine can
@@ -128,11 +137,11 @@ struct QsaKvCache {
     const void* v_hot              = nullptr;
     const void* k_cold             = nullptr;
     const void* v_cold             = nullptr;
-    // T = 4 tree staging row (ORDER II FUTURA, `bool tree4` paths only; null on every other run).
-    // The branch-b slot of the tree writes its K/V here instead of at a sequence position, so it
-    // cannot disturb the row slot 1 (its sibling, same position) already wrote. One row per KV
-    // head per plane, laid out like one page row: [kv_head][row_bytes] for K, then for V.
-    // `ModelState` owns the ~5.7 KB (576 B per Q4_0 layer) backing store.
+    // Tree staging rows (ORDER II FUTURA, `bool tree4` paths only; null on every other run).
+    // The sibling slots of the T = 4 / T = 6 tree write their K/V here instead of at a sequence
+    // position, so they cannot disturb the row slot 1 (their sibling, same position) already wrote.
+    // Two rows per KV head per plane, laid out [staged_idx][kv_head][row_bytes] for K, then for V.
+    // `ModelState` owns the backing store (row 0 = d0_b; row 1 = T = 6 d0_c).
     void* k_tree                   = nullptr;
     void* v_tree                   = nullptr;
 
@@ -246,11 +255,15 @@ inline constexpr std::int32_t kIdxRollbackSafeTokens = kIdxRing - 2;  // 14
 // threshold or nb > 65536 (contexts above 256K).
 [[nodiscard]] std::size_t indexer_score_workspace_bytes(std::int32_t tokens, std::int32_t max_blocks);
 
+// `tree6_siblings` (QWR_W20_QSA6, default OFF; T == 6 tree only): rows 4 and 5 are the two
+// siblings of row 1 and share its rotated indexer query (row 1 of q_idx) and position, so their
+// score/selection is bit-identical to row 1's. Only rows 0..3 are scored and selected, then
+// selected/counts rows 4 and 5 are copied from row 1.
 void indexer_score_topk(const qsa_bf16* q_idx, const qsa_bf16* block_keys,
                         const std::int32_t* positions, std::int32_t tokens, std::int32_t max_blocks,
                         void* workspace, std::size_t workspace_bytes, std::int32_t* selected,
                         std::int32_t* counts, hipStream_t stream,
-                        const qsa_bf16* tree_ring = nullptr);
+                        const qsa_bf16* tree_ring = nullptr, bool tree6_siblings = false);
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.

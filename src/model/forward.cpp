@@ -832,15 +832,19 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
     if (tree4) {
         // QWR_SUP7_TREE4_FAST=1: pass tree4=true directly to qsa_qk_norm_rope_kv_append_split so
         // staged sibling rows go straight to k_tree/v_tree on the first pass.
+        // QWR_W20_QSA6=1 (T == 6): same single-pass tree staging, plus sibling-aliased indexer
+        // score/select (rows 4 and 5 reuse row 1, so the two mirror launches are not needed here).
         static const bool tree4_fast = [] {
             const char* v = std::getenv("QWR_SUP7_TREE4_FAST");
             return v != nullptr && std::atoi(v) != 0;
         }();
+        const bool w20_qsa6  = T == 6 && k::w20_qsa6_enabled();
+        const bool tree_stage = tree4_fast || w20_qsa6;
         k::qsa_qk_norm_rope_kv_append_split(
             st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
             ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
-            io.positions, T, ws.q, ws.k, s, tree4_fast);
-        if (!tree4_fast) {
+            io.positions, T, ws.q, ws.k, s, tree_stage);
+        if (!tree_stage) {
             k::qsa_kv_append(st.kv, ws.k, ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim,
                              io.positions, T, s, true);
         }
@@ -852,11 +856,14 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         } else {
             k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
                                st.ring, st.block_keys, ws.q_idx, s);
-            step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
-            if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
+            if (!w20_qsa6) {
+                step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
+                if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
+            }
         }
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                              ws.score_ws_bytes, ws.selected, ws.counts, s, stage ? st.ring : nullptr);
+                              ws.score_ws_bytes, ws.selected, ws.counts, s, stage ? st.ring : nullptr,
+                              w20_qsa6);
         k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T,
                          ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows, true);
         mark(8);
@@ -1250,12 +1257,13 @@ void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream
         const char* v = std::getenv("QWR_SUP7_TREE4_FAST");
         return v != nullptr && std::atoi(v) != 0;
     }();
+    const bool tree_stage = tree4 && (tree4_fast || (T == 6 && k::w20_qsa6_enabled()));
     k::qsa_qk_norm_rope_kv_append_split(
         st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
         ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
-        io.positions, T, ws.q, ws.k, s, tree4 && tree4_fast);
+        io.positions, T, ws.q, ws.k, s, tree_stage);
     if (tree4) {
-        if (!tree4_fast) {
+        if (!tree_stage) {
             k::qsa_kv_append(st.kv, ws.k, ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim,
                              io.positions, T, s, true);
         }

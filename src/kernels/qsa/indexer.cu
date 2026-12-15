@@ -701,6 +701,27 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
 
 constexpr int score_ld(int max_blocks) { return (max_blocks + 3) & ~3; }
 
+// QWR_W20_QSA6: the two T = 6 tree siblings (rows 4, 5) share row 1's rotated indexer query and
+// position, so their score/selection is bit-identical to row 1's. Copy the finished row 1 output
+// into both sibling rows after scoring/selecting only the four chain rows.
+__global__ __launch_bounds__(256) void indexer_tree6_alias_kernel(
+    std::int32_t* __restrict__ selected, std::int32_t* __restrict__ counts, std::int32_t src,
+    std::int32_t dst0, std::int32_t dst1) {
+    const int thread = static_cast<int>(threadIdx.x);
+    if (thread == 0) {
+        counts[dst0] = counts[src];
+        counts[dst1] = counts[src];
+    }
+    const std::int64_t src_base = static_cast<std::int64_t>(src) * kIdxTopBlocks;
+    const std::int64_t d0_base  = static_cast<std::int64_t>(dst0) * kIdxTopBlocks;
+    const std::int64_t d1_base  = static_cast<std::int64_t>(dst1) * kIdxTopBlocks;
+    for (int i = thread; i < kIdxTopBlocks; i += 256) {
+        const std::int32_t v = selected[src_base + i];
+        selected[d0_base + i] = v;
+        selected[d1_base + i] = v;
+    }
+}
+
 }  // namespace
 
 bool indexer_tree4_enabled() {
@@ -748,13 +769,16 @@ std::size_t indexer_score_workspace_bytes(std::int32_t tokens, std::int32_t max_
 void indexer_score_topk(const hip_bfloat16* q_idx, const hip_bfloat16* block_keys,
                         const std::int32_t* positions, std::int32_t tokens, std::int32_t max_blocks,
                         void* workspace, std::size_t workspace_bytes, std::int32_t* selected,
-                        std::int32_t* counts, hipStream_t stream, const hip_bfloat16* tree_ring) {
+                        std::int32_t* counts, hipStream_t stream, const hip_bfloat16* tree_ring,
+                        bool tree6_siblings) {
     if (tokens <= 0) return;
     if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk: negative max_blocks");
     const bool need_scores = max_blocks > kIdxTopBlocks;
     if (need_scores && workspace_bytes < indexer_score_workspace_bytes(tokens, max_blocks)) {
         throw std::invalid_argument("indexer_score_topk: workspace too small");
     }
+    const bool tree6_alias = tree6_siblings && tokens == 6;
+    const std::int32_t work_tokens = tree6_alias ? 4 : tokens;
     auto* scores          = static_cast<float*>(workspace);
     const int ld          = score_ld(max_blocks);
     const int total_tiles = (max_blocks + kScoreTileBlocks - 1) / kScoreTileBlocks;
@@ -762,15 +786,15 @@ void indexer_score_topk(const hip_bfloat16* q_idx, const hip_bfloat16* block_key
         const char* v = std::getenv("QWR_ASTRA_INDEX");
         return v ? std::atoi(v) : 0;
     }();
-    const bool tiled = need_scores && tokens >= 128 && (rows == 4 || rows == 2);
-    const int step = tiled ? std::min(kQueryChunk, tokens) - 64 : kQueryChunk;
+    const bool tiled = need_scores && work_tokens >= 128 && (rows == 4 || rows == 2);
+    const int step = tiled ? std::min(kQueryChunk, work_tokens) - 64 : kQueryChunk;
     auto* transposed = static_cast<unsigned*>(workspace);
     if (tiled) {
         transpose_index_keys<<<(max_blocks+31)/32, 256, 0, stream>>>(block_keys, transposed, max_blocks, ld);
         scores += 64 * ld;
     }
-    for (int begin = 0; begin < tokens; begin += step) {
-        const int chunk = std::min(step, tokens - begin);
+    for (int begin = 0; begin < work_tokens; begin += step) {
+        const int chunk = std::min(step, work_tokens - begin);
         if (tiled) {
             dim3 grid(total_tiles, (chunk + rows - 1) / rows);
             const auto* q = q_idx + static_cast<std::int64_t>(begin) * kIdxHeads * kIdxDim;
@@ -791,6 +815,9 @@ void indexer_score_topk(const hip_bfloat16* q_idx, const hip_bfloat16* block_key
         indexer_select_kernel<<<dim3(chunk), dim3(kSelectThreads), 0, stream>>>(
             static_cast<const float*>(scores), max_blocks, ld, positions + begin,
             selected + static_cast<std::int64_t>(begin) * kIdxTopBlocks, counts + begin);
+    }
+    if (tree6_alias) {
+        indexer_tree6_alias_kernel<<<dim3(1), dim3(256), 0, stream>>>(selected, counts, 1, 4, 5);
     }
 }
 
