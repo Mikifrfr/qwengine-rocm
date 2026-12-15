@@ -45,6 +45,10 @@ int main(int argc, char** argv) {
         return v != nullptr && std::atoi(v) != 0;
     }();
     ro.mtp                     = mtp;
+    if (const char* kv_env = std::getenv("QWR_BENCH_KV")) {
+        // QWR_BENCH_KV=bf16 tests the wider all-hot KV cache against the default q4_0.
+        if (std::strcmp(kv_env, "bf16") == 0) ro.kv = qwr::KvFormat::BF16;
+    }
     std::int32_t prompt_tokens = 512;
     std::int32_t gen_tokens    = 128;
     bool use_graphs            = true;
