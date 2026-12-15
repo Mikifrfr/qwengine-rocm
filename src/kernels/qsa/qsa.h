@@ -42,6 +42,16 @@ inline bool w20_qsa6_enabled() {
     return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
 }
 
+// QWR_W20_CTX=1 (default OFF): long-context T = 6 tree verify optimizations, independent of
+// QWR_W20_QSA6. Groups the four distinct chain rows' indexer score into one shared block-key
+// scan (rows 4,5 alias row 1's selection, bit-identical) and enables the selected-block union
+// stage for the T = 6 tree attention path so cold KV blocks are fetched once per block instead
+// of once per token. Read per launch.
+inline bool w20_ctx_enabled() {
+    const char* value = std::getenv("QWR_W20_CTX");
+    return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Geometry. These mirror qwr::dims (src/core/model_dims.h) and qwr::KvFormat so the engine can
 // pass its own buffers without conversions.
@@ -259,11 +269,14 @@ inline constexpr std::int32_t kIdxRollbackSafeTokens = kIdxRing - 2;  // 14
 // siblings of row 1 and share its rotated indexer query (row 1 of q_idx) and position, so their
 // score/selection is bit-identical to row 1's. Only rows 0..3 are scored and selected, then
 // selected/counts rows 4 and 5 are copied from row 1.
+// `tree6_ctx` (QWR_W20_CTX, default OFF; T == 6 tree only): same four-row alias plus the grouped
+// shared block-key scan in indexer_score_topk (exact same FP32 dot order per row).
 void indexer_score_topk(const qsa_bf16* q_idx, const qsa_bf16* block_keys,
                         const std::int32_t* positions, std::int32_t tokens, std::int32_t max_blocks,
                         void* workspace, std::size_t workspace_bytes, std::int32_t* selected,
                         std::int32_t* counts, hipStream_t stream,
-                        const qsa_bf16* tree_ring = nullptr, bool tree6_siblings = false);
+                        const qsa_bf16* tree_ring = nullptr, bool tree6_siblings = false,
+                        bool tree6_ctx = false);
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.
@@ -282,6 +295,8 @@ void indexer_score_topk(const qsa_bf16* q_idx, const qsa_bf16* block_keys,
 // blocks' K/V rows once into VRAM (workspace) before the split kernel reads them, so the cold KV
 // tier is fetched once per block instead of once per row. Only used when the cache has a cold tier
 // (with every page hot the L2 already dedups the repeats) and Q4_0. Set QWR_QSA_UNION=0 to bypass.
+// QWR_W20_CTX=1 also enables it for the T = 6 tree path (QWR_W20_CTX selects the union even when
+// QWR_QSA_UNION is unset; the union map covers up to 512K context = 131072 blocks).
 //
 // `tree4` (ORDER II FUTURA, default OFF; T == 4 tree rows, see qsa_kv_append): slot 3 is the
 // branch-b sibling of slot 1 and sits at the same position, so it must not read the row slot 1

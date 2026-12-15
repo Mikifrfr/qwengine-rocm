@@ -292,6 +292,103 @@ __global__ __launch_bounds__(kScoreThreads) void indexer_score_kernel(
 }
 
 // ---------------------------------------------------------------------------------------------
+// QWR_W20_CTX=1: T = 6 tree verify grouped score. One workgroup per 128-block tile; thread t owns
+// block t and carries 16 exact FP32 accumulators (4 chain rows x 4 heads), so the block-key row is
+// loaded once for all four rows (rows 4 and 5 alias row 1's selection, see below). Each
+// accumulator keeps the sequential dim 0..127 FMA order and the relu-head sum order of
+// indexer_score_kernel, so the scores are bit-identical to scoring each row separately.
+// ---------------------------------------------------------------------------------------------
+struct ScoreSharedCtx {
+    hip_bfloat16 tile[kScoreTileBlocks * kScoreKStride];
+    float q[kIdxHeads][4][kScoreQStride];
+};
+static_assert(sizeof(ScoreSharedCtx) < 64 * 1024, "ctx grouped indexer score LDS must fit");
+
+__global__ __launch_bounds__(kScoreThreads) void indexer_score_ctx4_kernel(
+    const hip_bfloat16* __restrict__ q_idx, const hip_bfloat16* __restrict__ block_keys,
+    const std::int32_t* __restrict__ positions, std::int32_t max_blocks,
+    float* __restrict__ scores, std::int32_t ld, const hip_bfloat16* tree_ring) {
+    __shared__ ScoreSharedCtx sh;
+    const int thread = static_cast<int>(threadIdx.x);
+    int nb[4];
+    int nb_max = 0;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        nb[t] = min(max_blocks, (positions[t] + 1) / kIdxBlock);
+        nb_max = max(nb_max, nb[t]);
+    }
+    if (nb_max <= kIdxTopBlocks) return;
+    const int tile = static_cast<int>(blockIdx.x);
+    if (tile * kScoreTileBlocks >= nb_max) return;
+
+    for (int i = thread; i < 4 * kIdxHeads * kIdxDim; i += kScoreThreads) {
+        const int head  = i / (4 * kIdxDim);
+        const int rem   = i - head * 4 * kIdxDim;
+        const int token = rem / kIdxDim;
+        const int dim   = rem - token * kIdxDim;
+        sh.q[head][token][dim] = bf16_to_float(
+            q_idx[(static_cast<std::int64_t>(token) * kIdxHeads + head) * kIdxDim + dim]);
+    }
+    __syncthreads();
+    score_load_tile(sh.tile, block_keys, tile * kScoreTileBlocks, nb_max, thread);
+    __syncthreads();
+    if (tree_ring != nullptr && (positions[3] % kIdxBlock) == kIdxBlock - 1 &&
+        nb[3] > kIdxTopBlocks && tile == (nb[3] - 1) / kScoreTileBlocks) {
+        sh.tile[((nb[3] - 1) % kScoreTileBlocks) * kScoreKStride + thread] =
+            tree_ring[((positions[0] + 7) % kIdxRing) * kIdxDim + thread];
+        __syncthreads();
+    }
+
+    const int block = tile * kScoreTileBlocks + thread;
+    if (block >= nb_max) return;
+    const int4* row = reinterpret_cast<const int4*>(sh.tile + thread * kScoreKStride);
+    float acc[4][kIdxHeads];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) acc[t][h] = 0.0f;
+    }
+#pragma unroll 1
+    for (int chunk = 0; chunk < kIdxDim / 8; ++chunk) {
+        const int4 packed = row[chunk];
+        const unsigned words[4] = {static_cast<unsigned>(packed.x),
+                                   static_cast<unsigned>(packed.y),
+                                   static_cast<unsigned>(packed.z),
+                                   static_cast<unsigned>(packed.w)};
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const int dim  = chunk * 8 + 2 * w;
+            const float lo = __uint_as_float((words[w] & 0xffffu) << 16);
+            const float hi = __uint_as_float(words[w] & 0xffff0000u);
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+#pragma unroll
+                for (int h = 0; h < kIdxHeads; ++h) {
+                    acc[t][h] = __fmaf_rn(sh.q[h][t][dim], lo, acc[t][h]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+#pragma unroll
+                for (int h = 0; h < kIdxHeads; ++h) {
+                    acc[t][h] = __fmaf_rn(sh.q[h][t][dim + 1], hi, acc[t][h]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (nb[t] <= kIdxTopBlocks || block >= nb[t]) continue;
+        float sum = 0.0f;
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) {
+            sum = __fadd_rn(sum, fmaxf(acc[t][h], 0.0f));
+        }
+        scores[static_cast<std::int64_t>(t) * ld + block] = __fdiv_rn(sum, kScoreDivisor);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // QWR_ASTRA_INDEX=4: reuse a key across four prefill queries. Scratch is
 // borrowed from the first 64 rows of the existing 256-row score workspace.
 // The persistent key layout, decode path and radix selector stay unchanged.
@@ -770,14 +867,14 @@ void indexer_score_topk(const hip_bfloat16* q_idx, const hip_bfloat16* block_key
                         const std::int32_t* positions, std::int32_t tokens, std::int32_t max_blocks,
                         void* workspace, std::size_t workspace_bytes, std::int32_t* selected,
                         std::int32_t* counts, hipStream_t stream, const hip_bfloat16* tree_ring,
-                        bool tree6_siblings) {
+                        bool tree6_siblings, bool tree6_ctx) {
     if (tokens <= 0) return;
     if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk: negative max_blocks");
     const bool need_scores = max_blocks > kIdxTopBlocks;
     if (need_scores && workspace_bytes < indexer_score_workspace_bytes(tokens, max_blocks)) {
         throw std::invalid_argument("indexer_score_topk: workspace too small");
     }
-    const bool tree6_alias = tree6_siblings && tokens == 6;
+    const bool tree6_alias = (tree6_siblings || tree6_ctx) && tokens == 6;
     const std::int32_t work_tokens = tree6_alias ? 4 : tokens;
     auto* scores          = static_cast<float*>(workspace);
     const int ld          = score_ld(max_blocks);
@@ -804,6 +901,11 @@ void indexer_score_topk(const hip_bfloat16* q_idx, const hip_bfloat16* block_key
             else
                 score_prefill_tile<2><<<grid, 128, 0, stream>>>(q, transposed, positions + begin,
                                                                chunk, max_blocks, scores, ld);
+        } else if (need_scores && tree6_ctx && chunk == 4) {
+            const dim3 grid(static_cast<unsigned>(total_tiles));
+            indexer_score_ctx4_kernel<<<grid, dim3(kScoreThreads), 0, stream>>>(
+                q_idx + static_cast<std::int64_t>(begin) * kIdxHeads * kIdxDim, block_keys,
+                positions + begin, max_blocks, scores, ld, tree_ring);
         } else if (need_scores) {
             const int tiles_per_cta = chunk <= 8 ? 2 : 8;
             const dim3 grid(static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
