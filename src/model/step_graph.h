@@ -226,9 +226,9 @@ private:
     // step_graph.cpp. Default OFF leaves every existing path untouched.
     bool adapt_ = false;
     bool adapt_log_ = false;
-    float adapt_hi_ = 0.60f;
-    float adapt_lo_ = 0.35f;
-    std::int32_t adapt_ctx_ = 196608;
+    float adapt_hi_ = 0.20f;
+    float adapt_lo_ = 0.08f;
+    std::int32_t adapt_ctx_ = 2097152;  // explicit QWR_W20_ADAPT_CTX opts into long-ctx width caps
     std::int32_t adapt_wide_cap_ = 1;       // widest adaptive drafts allowed by context
     std::int32_t adapt_k_ = 1;              // drafts to verify in the next adaptive round
     std::int32_t adapt_rounds_ = 0;         // rounds contributing to the confidence/entropy EMA

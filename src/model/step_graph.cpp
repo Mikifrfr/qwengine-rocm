@@ -335,16 +335,20 @@ void StepRunner::update_adapt_policy(const StepResult& r) noexcept {
     // ln(20) ~= 3.0. Penalise it by 0.10 per nat (capped at 2 nats) so a sharp q with a long tail
     // needs more top-1 mass to justify the wider verify.
     const float entropy_pen = 0.10f * std::min(std::max(adapt_ent_ema_, 0.0f), 2.0f);
-    const float eff_conf    = adapt_conf_ema_ - entropy_pen;
+    const float eff_conf    = std::clamp(adapt_conf_ema_ - entropy_pen, 0.0f, 1.0f);
     const bool have_acc     = adapt_acc_rounds_ > 0;
     const std::int32_t wide = std::max<std::int32_t>(1, std::min(adapt_wide_cap_, mtp_k_));
     const std::int32_t mid  = std::min<std::int32_t>(wide, 3);
     std::int32_t next       = 1;
-    if (have_acc && adapt_acc_ema_ < 0.15f) {
+    if (adapt_rounds_ <= 4) {
+        // Warmup: one low-acceptance round at cold start must not collapse the width before the
+        // EMA has seen the first few drafted rounds (the TREE6 first round typically accepts 1/5).
+        next = wide;
+    } else if (have_acc && adapt_acc_ema_ < 0.10f) {
         // Realised acceptance contradicts the drafter q: repeated near-total rejections fall to
         // the cheapest one-draft verify regardless of confidence.
         next = 1;
-    } else if (have_acc && adapt_acc_ema_ < 0.30f) {
+    } else if (have_acc && adapt_acc_ema_ < 0.20f) {
         // Poor acceptance: never widen beyond the T=4 rung.
         next = mid;
     } else if (eff_conf >= adapt_hi_) {
