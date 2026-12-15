@@ -118,6 +118,14 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
             // runs linear T=6 kernels and the generic exact chain verifier over drafts[0..4].
             chain6_ = true;
             mtp_k_ = 5;
+            // QWR_W20_CHAIN6_SHALLOW=1 (default OFF): chain real MTP layers only for slots 0..2;
+            // QWR_W20_CHAIN6_TAIL=<n> overrides the number of real layers in [1,5]. Tail slots draw
+            // i.i.d. from the last real draft distribution and export it as their bridge qpair.
+            if (env_flag("QWR_W20_CHAIN6_SHALLOW")) chain6_tail_ = 3;
+            if (const char* tail_env = std::getenv("QWR_W20_CHAIN6_TAIL")) {
+                const std::int32_t t = std::atoi(tail_env);
+                if (t > 0) chain6_tail_ = std::clamp<std::int32_t>(t, 1, 5);
+            }
         } else if (env_flag("QWR_MTP_TREE6")) {
             if (!env_flag("QWR_W12_MB_ATTN_GDN_T8")) {
                 throw std::invalid_argument(
@@ -593,9 +601,13 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     }
     // TREE4 chains 2 slots (0, 1) + 1 sibling; TREE6 chains 3 slots (0, 1, 2) + 2 siblings.
     // CHAIN4 (tree4_prod/tree6_prod false) chains all offered = 3 slots sequentially (0, 1, 2).
+    // CHAIN6 chains all offered=5 slots by default; QWR_W20_CHAIN6_SHALLOW/TAIL chains only
+    // chain6_tail_ real layers and draws the tail slots from the last real draft distribution.
     const std::int32_t chained =
-        tree6_prod ? std::min<std::int32_t>(offered, 3)
-                   : (tree4_prod ? std::min<std::int32_t>(offered, 2) : offered);
+        tree6_prod   ? std::min<std::int32_t>(offered, 3)
+        : tree4_prod ? std::min<std::int32_t>(offered, 2)
+        : chain6_prod ? std::min<std::int32_t>(offered, chain6_tail_)
+                      : offered;
     for (std::int32_t slot = 1; slot < chained; ++slot) {
         StepIo next;
         next.T         = 1;
@@ -608,6 +620,19 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         draft_and_advance(&scratch_->ar_positions[slot - 1], slot, &dists_->next[slot], s,
                           ws.X_mtp, x_ar_);
         if (slot == 1) tick(9, s);
+    }
+    if (chain6_prod && chained < offered) {
+        // QWR_W20_CHAIN6_SHALLOW: the tail slots reuse q[chained-1] as proposal distribution.
+        // Drafts are independent draws from that snapshot (no exclusion, so q is unchanged) and the
+        // snapshot is exported into dists_->next[chained..offered) so the bridge qpair equals the
+        // proposal for every tail slot. Positions use the same ar_positions[slot-1] key as the
+        // full chain; no MTP-layer KV rows are written for tail slots (the next verify round
+        // overwrites its p0..p0+5 MTP rows before any read).
+        const std::int32_t qslot = chained - 1;
+        step_chain6_tail_sample(&dists_->next[qslot], &scratch_->ar_positions[qslot],
+                                offered - chained, config_dev_,
+                                &out_dev_->mtp_drafts[chained], &scratch_->ar_token[chained],
+                                &dists_->next[chained], s);
     }
     if (tree6_prod && offered >= 5) {
         step_tree6_siblings_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
