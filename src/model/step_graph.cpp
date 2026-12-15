@@ -161,6 +161,11 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
             // and the generic exact sampled chain verifier consumes drafts[0..2] + bridge q[0..2].
             chain4_ = true;
             mtp_k_ = 3;
+            if (env_flag("QWR_W20_CHAIN4_SHALLOW")) chain4_tail_ = 2;
+            if (const char* tail_env = std::getenv("QWR_W20_CHAIN4_TAIL")) {
+                const std::int32_t t = std::atoi(tail_env);
+                if (t > 0) chain4_tail_ = std::clamp<std::int32_t>(t, 1, 3);
+            }
         }
     }
     // QWR_W20_ADAPT=1 (default OFF): adaptive MTP verification width for sampled exact speculation.
@@ -612,8 +617,9 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     // CHAIN6 chains all offered=5 slots by default; QWR_W20_CHAIN6_SHALLOW/TAIL chains only
     // chain6_tail_ real layers and draws the tail slots from the last real draft distribution.
     const std::int32_t chained =
-        tree6_prod   ? std::min<std::int32_t>(offered, 3)
-        : tree4_prod ? std::min<std::int32_t>(offered, 2)
+        tree6_prod    ? std::min<std::int32_t>(offered, 3)
+        : tree4_prod  ? std::min<std::int32_t>(offered, 2)
+        : chain4_prod ? std::min<std::int32_t>(offered, chain4_tail_)
         : chain6_prod ? std::min<std::int32_t>(offered, chain6_tail_)
                       : offered;
     for (std::int32_t slot = 1; slot < chained; ++slot) {
@@ -629,8 +635,8 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
                           ws.X_mtp, x_ar_);
         if (slot == 1) tick(9, s);
     }
-    if (chain6_prod && chained < offered) {
-        // QWR_W20_CHAIN6_SHALLOW: the tail slots reuse q[chained-1] as proposal distribution.
+    if ((chain4_prod || chain6_prod) && chained < offered) {
+        // QWR_W20_CHAIN4/6_SHALLOW: the tail slots reuse q[chained-1] as proposal distribution.
         // Drafts are independent draws from that snapshot (no exclusion, so q is unchanged) and the
         // snapshot is exported into dists_->next[chained..offered) so the bridge qpair equals the
         // proposal for every tail slot. Positions use the same ar_positions[slot-1] key as the

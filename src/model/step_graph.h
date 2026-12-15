@@ -144,6 +144,10 @@ private:
     // forward verify runs the plain linear T=4 kernels (step_tree4_verify stays false), and the
     // generic exact chain verifier consumes drafts[0..2] with all three bridge q snapshots.
     bool chain4_ = false;
+    // QWR_W20_CHAIN4_SHALLOW=1 / QWR_W20_CHAIN4_TAIL=<n> (default OFF, chain4 only): number of real
+    // chained MTP draft layers (slots 0..chain4_tail_-1). SHALLOW=1 sets 2; TAIL overrides [1,3].
+    // Tail slots are drawn i.i.d. from q[chain4_tail_-1], exported as their bridge qpair.
+    std::int32_t chain4_tail_ = 3;
     // QWR_W20_CHAIN6=1 (default OFF): exact T=6 linear depth-5 native MTP chain. Slots
     // [0=anchor@p0, 1=d0@p0+1, ..., 5=d4@p0+5] are one causal chain (no sibling fork). It uses the
     // tree-style MTP row transition/select, linear T=6 verify kernels and the generic exact chain
