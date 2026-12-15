@@ -642,6 +642,15 @@ bool attn_gdn_t8() {
     return on;
 }
 
+// QWR_W20_ATTN_T=1 (default OFF): T = 6 verify rows reuse the fused GDN pre-projection that is
+// already deployed for T = 4 (QWR_C14_GDN_PRE_FUSE=2): one rot(qkv,z)+ab launch and one horizontal
+// qkv||z GEMV with the hadamard+scale epilogue folded in, instead of three separate projections and
+// their epilogues. T = 4 and every other width are untouched. Read per launch so one process can A/B.
+bool w20_attn_t() {
+    const char* v = std::getenv("QWR_W20_ATTN_T");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
 }  // namespace
 
 void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
@@ -665,9 +674,11 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
         const char* v = std::getenv("QWR_SUP8_GDN_QKVZ");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
-    if (c14_gdn_pre_fuse > 0 && T == 4 && io.pass != Pass::Prefill && w.qkv.k == dims::kHidden &&
-        w.z.k == dims::kHidden && w.qkv.k_bits == w.z.k_bits && w.qkv.k_bits >= 5 &&
-        w.qkv.n == dims::kGdnConvChannels) {
+    const bool gdn_pre_width =
+        T == 4 || (T == 6 && io.pass == Pass::Verify && w20_attn_t());
+    if (c14_gdn_pre_fuse > 0 && gdn_pre_width && io.pass != Pass::Prefill &&
+        w.qkv.k == dims::kHidden && w.z.k == dims::kHidden && w.qkv.k_bits == w.z.k_bits &&
+        w.qkv.k_bits >= 5 && w.qkv.n == dims::kGdnConvChannels) {
         k::exl3_gdn_pre_c14(ws.mix_bf16, T, exl3_view(w.qkv), exl3_view(w.z), w.ab.data, ws.qkvz,
                             dims::kGdnQkvzRows, ws.ab, ws.linear_ws, ws.linear_ws_bytes,
                             c14_gdn_pre_fuse >= 2, s);
