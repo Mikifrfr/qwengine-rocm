@@ -331,6 +331,23 @@ bool sup12_rot_dedup_enabled() {
     return env;
 }
 
+// QWR_W20_MOE_GROUP=1 (default OFF): pair-batched routed arm for the horizontal verify kernels.
+// The horizontal path already deduplicates routed slots into (unique expert, token mask) work
+// items, so every active expert's trellis tile is decoded once and dotted against all of its
+// masked slots. The T=4/6 horizontal kernels nevertheless instantiate the widest slot arm
+// (N = 4/6) in the same kernel body, which pins the T=6 up kernel at ~210 VGPRs (2 waves/SIMD,
+// 1 CTA/CU). This flag caps live staged rows and accumulators at two slots per pass, so experts
+// with one or two masked tokens (almost all of them) keep the identical single-pass decode and
+// dot, while experts shared by 3+ tokens run the k loop once per pair. Per-slot kt order, decode
+// and fdot2 order are unchanged, so every partial and final output is bit-identical.
+bool w20_moe_group_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_W20_MOE_GROUP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
 bool sup12_combine_64_enabled() {
     static const bool env = [] {
         const char* v = std::getenv("QWR_SUP12_COMBINE_64");
@@ -2289,6 +2306,44 @@ __device__ __forceinline__ void up_oneshot_arm(const std::uint32_t (&sg)[kSupChu
     }
 }
 
+template <int N>
+__device__ __forceinline__ void moe_dot_up_batch2(const __half2 (&fg)[4], const __half2 (&fu)[4],
+                                                  const __half2 (&ga)[N], const __half2 (&gb)[N],
+                                                  const __half2 (&ua)[N], const __half2 (&ub)[N],
+                                                  float (&acc_g)[2][2], float (&acc_u)[2][2]) {
+#pragma unroll
+    for (int s = 0; s < N; ++s) {
+        acc_g[s][0] = __builtin_amdgcn_fdot2(fg[0], ga[s], acc_g[s][0], false);
+        acc_g[s][0] = __builtin_amdgcn_fdot2(fg[1], gb[s], acc_g[s][0], false);
+        acc_g[s][1] = __builtin_amdgcn_fdot2(fg[2], ga[s], acc_g[s][1], false);
+        acc_g[s][1] = __builtin_amdgcn_fdot2(fg[3], gb[s], acc_g[s][1], false);
+        acc_u[s][0] = __builtin_amdgcn_fdot2(fu[0], ua[s], acc_u[s][0], false);
+        acc_u[s][0] = __builtin_amdgcn_fdot2(fu[1], ub[s], acc_u[s][0], false);
+        acc_u[s][1] = __builtin_amdgcn_fdot2(fu[2], ua[s], acc_u[s][1], false);
+        acc_u[s][1] = __builtin_amdgcn_fdot2(fu[3], ub[s], acc_u[s][1], false);
+    }
+}
+
+template <int bits, int N>
+__device__ __forceinline__ void up_oneshot_arm2(
+    const std::uint32_t (&sg)[kSupChunkKt][kSupStripWords(bits)],
+    const std::uint32_t (&su)[kSupChunkKt][kSupStripWords(bits)], int wofs,
+    const __half2* __restrict__ xg2, const __half2* __restrict__ xu2, int sl0, int sl1, int k,
+    int a, int i0, int i1, int sh, int step0, float (&acc_g)[2][2], float (&acc_u)[2][2]) {
+    std::int32_t roff[N];
+    roff[0] = sl0 * (k >> 1) + a;
+    if constexpr (N == 2) roff[1] = sl1 * (k >> 1) + a;
+#pragma unroll
+    for (int t = 0; t < kSupChunkKt; ++t) {
+        __half2 ga[N], gb[N], ua[N], ub[N];
+        load_up_rows(xg2, xu2, roff, step0 + t * 8, ga, gb, ua, ub);
+        __half2 fg[4], fu[4];
+        exl3::lane_frags_fast<bits>(sg[t][wofs + i0], sg[t][wofs + i1], sh, fg);
+        exl3::lane_frags_fast<bits>(su[t][wofs + i0], su[t][wofs + i1], sh, fu);
+        moe_dot_up_batch2<N>(fg, fu, ga, gb, ua, ub, acc_g, acc_u);
+    }
+}
+
 // up_fused_decode_kernel with the strip reader replaced by the LDS-staged wide-load pipeline. The
 // partial planes, the last-arrival counter and the winner epilogue are the deployed code.
 template <int bits, int Tokens, bool RegPipe = false>
@@ -2754,6 +2809,30 @@ __device__ __forceinline__ void down_oneshot_arm(
     }
 }
 
+template <int bits, int N, int ChunkKt = kSupDnChunkKt>
+__device__ __forceinline__ void down_oneshot_arm2(
+    const std::uint32_t (&sd)[ChunkKt][kSupStripWords(bits)], int wofs,
+    const __half2* __restrict__ xd2, int sl0, int sl1, int k, int a, int i0, int i1, int sh,
+    int step0, float (&acc)[2][2]) {
+    std::int32_t roff[N];
+    roff[0] = sl0 * (k >> 1) + a;
+    if constexpr (N == 2) roff[1] = sl1 * (k >> 1) + a;
+#pragma unroll
+    for (int t = 0; t < ChunkKt; ++t) {
+        __half2 xa[N], xb[N];
+        load_down_rows(xd2, roff, step0 + t * 8, xa, xb);
+        __half2 f[4];
+        exl3::lane_frags_fast<bits>(sd[t][wofs + i0], sd[t][wofs + i1], sh, f);
+#pragma unroll
+        for (int s = 0; s < N; ++s) {
+            acc[s][0] = __builtin_amdgcn_fdot2(f[0], xa[s], acc[s][0], false);
+            acc[s][0] = __builtin_amdgcn_fdot2(f[1], xb[s], acc[s][0], false);
+            acc[s][1] = __builtin_amdgcn_fdot2(f[2], xa[s], acc[s][1], false);
+            acc[s][1] = __builtin_amdgcn_fdot2(f[3], xb[s], acc[s][1], false);
+        }
+    }
+}
+
 // down_fused_decode_kernel (Repack + Cm1 body) with the strip reader replaced by the staged
 // wide-load pipeline. Partial planes, last-arrival counter and winner epilogue are the deployed
 // code, so the output is bit-identical.
@@ -3048,7 +3127,7 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_decode_kernel(
 }
 
 // QWR_C14_MOE_HORIZ=1: Horizontal Shared+Routed up kernel (T = 4, sh_bits = 6).
-template <int bits, int ShBits, int Tokens, bool W18 = false>
+template <int bits, int ShBits, int Tokens, bool W18 = false, bool Pair2 = false>
 __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     const Bf16* __restrict__ x_bf16, const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -3356,13 +3435,6 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     if (kt_begin >= kt_end) return;
     const int ns = cnt;
 
-    float acc_g[Tokens][2];
-    float acc_u[Tokens][2];
-#pragma unroll
-    for (int i = 0; i < Tokens; ++i) {
-        acc_g[i][0] = acc_g[i][1] = acc_u[i][0] = acc_u[i][1] = 0.0f;
-    }
-
     const std::uint32_t* tgu = reinterpret_cast<const std::uint32_t*>(tg);
     const std::uint32_t* tuu = reinterpret_cast<const std::uint32_t*>(tu);
     const std::size_t sbase  = static_cast<std::size_t>(colblk) *
@@ -3374,106 +3446,195 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
     constexpr int W    = 8 * bits;
     constexpr int kUpVec = (kKtc * kS) / 4;
     static_assert(kUpVec <= kThreads, "up_oneshot_horiz: 1 uint4/thread max");
-
-    int kt  = kt_begin;
-    int buf = 0;
-    up_oneshot_fetch<bits>(sm.r.sT[0][0], sm.r.sT[1][0],
-                           tgu + sbase + static_cast<std::size_t>(kt_begin) * kS,
-                           tuu + sbase + static_cast<std::size_t>(kt_begin) * kS, tid);
-    __syncthreads();
     const int wofs = warp * W;
-    for (;;) {
-        const int nxt   = kt + kKtc;
-        const bool more = nxt < kt_end;
-        [[maybe_unused]] uint4 rg{}, ru{};
-        if constexpr (W18) {
-            if (more && tid < kUpVec) {
-                rg = reinterpret_cast<const uint4*>(
-                         tgu + sbase + static_cast<std::size_t>(nxt) * kS)[tid];
-                ru = reinterpret_cast<const uint4*>(
-                         tuu + sbase + static_cast<std::size_t>(nxt) * kS)[tid];
+
+    if constexpr (Pair2) {
+        // Two-slot batched route: cap live rows/accumulators at two slots per pass.
+        for (int base = 0; base < cnt; base += 2) {
+            const int n2  = (base + 1 < cnt) ? 2 : 1;
+            const int sl0 = slots[base];
+            const int sl1 = n2 == 2 ? slots[base + 1] : sl0;
+            float acc_g[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+            float acc_u[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+            int kt  = kt_begin;
+            int buf = 0;
+            up_oneshot_fetch<bits>(sm.r.sT[0][0], sm.r.sT[1][0],
+                                   tgu + sbase + static_cast<std::size_t>(kt_begin) * kS,
+                                   tuu + sbase + static_cast<std::size_t>(kt_begin) * kS, tid);
+            __syncthreads();
+            for (;;) {
+                const int nxt   = kt + kKtc;
+                const bool more = nxt < kt_end;
+                // Pair2 always keeps the next chunk in the LDS back buffer (no rg/ru register
+                // prefetch pair) so the W18 schedule stays <=124 VGPRs and reaches 2 CTAs/CU.
+                if (more) {
+                    up_oneshot_fetch<bits>(sm.r.sT[0][buf ^ 1], sm.r.sT[1][buf ^ 1],
+                                           tgu + sbase + static_cast<std::size_t>(nxt) * kS,
+                                           tuu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
+                }
+                if (n2 == 1) {
+                    up_oneshot_arm2<bits, 1>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2, sl0,
+                                             sl1, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+                } else {
+                    up_oneshot_arm2<bits, 2>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2, sl0,
+                                             sl1, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
+                }
+                if (!more) break;
+                __syncthreads();
+                buf ^= 1;
+                kt = nxt;
             }
-        } else if (more) {
-            up_oneshot_fetch<bits>(sm.r.sT[0][buf ^ 1], sm.r.sT[1][buf ^ 1],
-                                   tgu + sbase + static_cast<std::size_t>(nxt) * kS,
-                                   tuu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                acc_g[s][0] += __shfl_xor(acc_g[s][0], 1);
+                acc_g[s][0] += __shfl_xor(acc_g[s][0], 2);
+                acc_g[s][1] += __shfl_xor(acc_g[s][1], 1);
+                acc_g[s][1] += __shfl_xor(acc_g[s][1], 2);
+                acc_u[s][0] += __shfl_xor(acc_u[s][0], 1);
+                acc_u[s][0] += __shfl_xor(acc_u[s][0], 2);
+                acc_u[s][1] += __shfl_xor(acc_u[s][1], 1);
+                acc_u[s][1] += __shfl_xor(acc_u[s][1], 2);
+            }
+            if (a == 0) {
+                const std::int32_t n = ex.gate.n;
+                const std::size_t slice_stride =
+                    static_cast<std::size_t>(kPartSlots) * static_cast<std::size_t>(n);
+                const std::size_t plane_stride =
+                    static_cast<std::size_t>(kUpSlicesMax) * slice_stride;
+                const int col = (col0 >> 4) * 16 + warp * 16 + g;
+                for (int s = 0; s < n2; ++s) {
+                    const int slot = s == 0 ? sl0 : sl1;
+                    float* pg = part +
+                                (static_cast<std::size_t>(slice) * kPartSlots +
+                                 static_cast<std::size_t>(slot)) *
+                                    static_cast<std::size_t>(n) +
+                                col;
+                    pg[0] = acc_g[s][0];
+                    pg[8] = acc_g[s][1];
+                    pg += plane_stride;
+                    pg[0] = acc_u[s][0];
+                    pg[8] = acc_u[s][1];
+                }
+            }
+            __syncthreads();
         }
-        if constexpr (Tokens == 4) {
-            if (ns <= 1) {
-                up_oneshot_arm<bits, Tokens, 1>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            } else if (ns == 2) {
-                up_oneshot_arm<bits, Tokens, 2>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            } else if (ns == 3) {
-                up_oneshot_arm<bits, Tokens, 3>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            } else {
-                up_oneshot_arm<bits, Tokens, 4>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            }
-        } else {
-            // Tokens == 6: one arm per live-slot count, same fdot2 order as up_oneshot_decode_kernel.
-            if (ns <= 1) {
-                up_oneshot_arm<bits, Tokens, 1>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            } else if (ns == 2) {
-                up_oneshot_arm<bits, Tokens, 2>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            } else if (ns == 3) {
-                up_oneshot_arm<bits, Tokens, 3>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            } else if (ns == 4) {
-                up_oneshot_arm<bits, Tokens, 4>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            } else if (ns == 5) {
-                up_oneshot_arm<bits, Tokens, 5>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            } else {
-                up_oneshot_arm<bits, Tokens, 6>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2, xu2,
-                                                slots, k, a, i0, i1, sh, kt * 8, acc_g, acc_u);
-            }
+    } else {
+        float acc_g[Tokens][2];
+        float acc_u[Tokens][2];
+#pragma unroll
+        for (int i = 0; i < Tokens; ++i) {
+            acc_g[i][0] = acc_g[i][1] = acc_u[i][0] = acc_u[i][1] = 0.0f;
         }
-        if (!more) break;
-        if constexpr (W18) {
-            if (tid < kUpVec) {
-                reinterpret_cast<uint4*>(&sm.r.sT[0][buf ^ 1][0][0])[tid] = rg;
-                reinterpret_cast<uint4*>(&sm.r.sT[1][buf ^ 1][0][0])[tid] = ru;
-            }
-        }
+        int kt  = kt_begin;
+        int buf = 0;
+        up_oneshot_fetch<bits>(sm.r.sT[0][0], sm.r.sT[1][0],
+                               tgu + sbase + static_cast<std::size_t>(kt_begin) * kS,
+                               tuu + sbase + static_cast<std::size_t>(kt_begin) * kS, tid);
         __syncthreads();
-        buf ^= 1;
-        kt = nxt;
-    }
+        for (;;) {
+            const int nxt   = kt + kKtc;
+            const bool more = nxt < kt_end;
+            [[maybe_unused]] uint4 rg{}, ru{};
+            if constexpr (W18) {
+                if (more && tid < kUpVec) {
+                    rg = reinterpret_cast<const uint4*>(
+                             tgu + sbase + static_cast<std::size_t>(nxt) * kS)[tid];
+                    ru = reinterpret_cast<const uint4*>(
+                             tuu + sbase + static_cast<std::size_t>(nxt) * kS)[tid];
+                }
+            } else if (more) {
+                up_oneshot_fetch<bits>(sm.r.sT[0][buf ^ 1], sm.r.sT[1][buf ^ 1],
+                                       tgu + sbase + static_cast<std::size_t>(nxt) * kS,
+                                       tuu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
+            }
+            if constexpr (Tokens == 4) {
+                if (ns <= 1) {
+                    up_oneshot_arm<bits, Tokens, 1>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else if (ns == 2) {
+                    up_oneshot_arm<bits, Tokens, 2>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else if (ns == 3) {
+                    up_oneshot_arm<bits, Tokens, 3>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else {
+                    up_oneshot_arm<bits, Tokens, 4>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                }
+            } else {
+                // Tokens == 6: one arm per live-slot count, same fdot2 order as up_oneshot_decode_kernel.
+                if (ns <= 1) {
+                    up_oneshot_arm<bits, Tokens, 1>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else if (ns == 2) {
+                    up_oneshot_arm<bits, Tokens, 2>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else if (ns == 3) {
+                    up_oneshot_arm<bits, Tokens, 3>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else if (ns == 4) {
+                    up_oneshot_arm<bits, Tokens, 4>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else if (ns == 5) {
+                    up_oneshot_arm<bits, Tokens, 5>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                } else {
+                    up_oneshot_arm<bits, Tokens, 6>(sm.r.sT[0][buf], sm.r.sT[1][buf], wofs, xg2,
+                                                    xu2, slots, k, a, i0, i1, sh, kt * 8, acc_g,
+                                                    acc_u);
+                }
+            }
+            if (!more) break;
+            if constexpr (W18) {
+                if (tid < kUpVec) {
+                    reinterpret_cast<uint4*>(&sm.r.sT[0][buf ^ 1][0][0])[tid] = rg;
+                    reinterpret_cast<uint4*>(&sm.r.sT[1][buf ^ 1][0][0])[tid] = ru;
+                }
+            }
+            __syncthreads();
+            buf ^= 1;
+            kt = nxt;
+        }
 
 #pragma unroll
-    for (int s = 0; s < Tokens; ++s) {
-        acc_g[s][0] += __shfl_xor(acc_g[s][0], 1);
-        acc_g[s][0] += __shfl_xor(acc_g[s][0], 2);
-        acc_g[s][1] += __shfl_xor(acc_g[s][1], 1);
-        acc_g[s][1] += __shfl_xor(acc_g[s][1], 2);
-        acc_u[s][0] += __shfl_xor(acc_u[s][0], 1);
-        acc_u[s][0] += __shfl_xor(acc_u[s][0], 2);
-        acc_u[s][1] += __shfl_xor(acc_u[s][1], 1);
-        acc_u[s][1] += __shfl_xor(acc_u[s][1], 2);
-    }
-    if (a == 0) {
-        const std::int32_t n = ex.gate.n;
-        const std::size_t slice_stride =
-            static_cast<std::size_t>(kPartSlots) * static_cast<std::size_t>(n);
-        const std::size_t plane_stride = static_cast<std::size_t>(kUpSlicesMax) * slice_stride;
-        const int col                  = (col0 >> 4) * 16 + warp * 16 + g;
-        for (int s = 0; s < cnt; ++s) {
-            float* pg = part +
-                        (static_cast<std::size_t>(slice) * kPartSlots +
-                         static_cast<std::size_t>(slots[s])) *
-                            static_cast<std::size_t>(n) +
-                        col;
-            pg[0] = acc_g[s][0];
-            pg[8] = acc_g[s][1];
-            pg += plane_stride;
-            pg[0] = acc_u[s][0];
-            pg[8] = acc_u[s][1];
+        for (int s = 0; s < Tokens; ++s) {
+            acc_g[s][0] += __shfl_xor(acc_g[s][0], 1);
+            acc_g[s][0] += __shfl_xor(acc_g[s][0], 2);
+            acc_g[s][1] += __shfl_xor(acc_g[s][1], 1);
+            acc_g[s][1] += __shfl_xor(acc_g[s][1], 2);
+            acc_u[s][0] += __shfl_xor(acc_u[s][0], 1);
+            acc_u[s][0] += __shfl_xor(acc_u[s][0], 2);
+            acc_u[s][1] += __shfl_xor(acc_u[s][1], 1);
+            acc_u[s][1] += __shfl_xor(acc_u[s][1], 2);
+        }
+        if (a == 0) {
+            const std::int32_t n = ex.gate.n;
+            const std::size_t slice_stride =
+                static_cast<std::size_t>(kPartSlots) * static_cast<std::size_t>(n);
+            const std::size_t plane_stride =
+                static_cast<std::size_t>(kUpSlicesMax) * slice_stride;
+            const int col = (col0 >> 4) * 16 + warp * 16 + g;
+            for (int s = 0; s < cnt; ++s) {
+                float* pg = part +
+                            (static_cast<std::size_t>(slice) * kPartSlots +
+                             static_cast<std::size_t>(slots[s])) *
+                                static_cast<std::size_t>(n) +
+                            col;
+                pg[0] = acc_g[s][0];
+                pg[8] = acc_g[s][1];
+                pg += plane_stride;
+                pg[0] = acc_u[s][0];
+                pg[8] = acc_u[s][1];
+            }
         }
     }
     __threadfence();
@@ -3542,7 +3703,8 @@ __global__ __launch_bounds__(kThreads) void up_oneshot_horiz_kernel(
 }
 
 // QWR_C14_MOE_HORIZ=1: Horizontal Shared+Routed down_oneshot_s1 kernel (T = 4, sh_bits = 6).
-template <int bits, int ShBits, int Tokens, int ChunkKt = kSupDnChunkKt, bool W18 = false>
+template <int bits, int ShBits, int Tokens, int ChunkKt = kSupDnChunkKt, bool W18 = false,
+          bool Pair2 = false>
 __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
@@ -3558,14 +3720,12 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
     constexpr int kShKt       = 32 / kShDnSlices;  // 32 or 16
     constexpr int kShChunks   = kShKt / 8;         // 4 or 2 (128 k per staged chunk)
     __shared__ union {
-        struct {
-            std::uint32_t sD[2][ChunkKt][kS];
-            float sY[Tokens][128];
-        } r;
+        std::uint32_t sD[2][ChunkKt][kS];
         struct {
             std::uint32_t s_xu[Tokens][256];
         } sh;
     } sm;
+    __shared__ float sY[Tokens][128];
 
     const int lane   = static_cast<int>(threadIdx.x) & 31;
     const int warp   = static_cast<int>(threadIdx.x) >> 5;
@@ -3712,10 +3872,6 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
         ex.down.trellis + static_cast<std::size_t>(e) * ex.down_trellis_stride;
     const __half2* xd2 = reinterpret_cast<const __half2*>(xr);
 
-    float acc[Tokens][2];
-#pragma unroll
-    for (int i = 0; i < Tokens; ++i) acc[i][0] = acc[i][1] = 0.0f;
-
     const int ns             = cnt;
     const std::uint32_t* tdu = reinterpret_cast<const std::uint32_t*>(td);
     const std::size_t sbase  = static_cast<std::size_t>(colblk) *
@@ -3724,99 +3880,166 @@ __global__ __launch_bounds__(kThreads) void down_oneshot_s1_horiz_kernel(
     exl3::lane_field_geom2<bits>(lane, i0, i1, sh);
     constexpr int W = 8 * bits;
     const int wofs  = warp * W;
-
-    int kt  = 0;
-    int buf = 0;
     constexpr int kDnVec  = (ChunkKt * kS) / 4;
     constexpr int kDnPerT = (kDnVec + kThreads - 1) / kThreads;
-    down_oneshot_fetch<bits, ChunkKt>(sm.r.sD[0], tdu + sbase, tid);
-    __syncthreads();
-    for (;;) {
-        const int nxt   = kt + ChunkKt;
-        const bool more = nxt < kt_total;
-        [[maybe_unused]] uint4 rd[kDnPerT];
-        if constexpr (W18) {
-            if (more) {
-                const uint4* src4 = reinterpret_cast<const uint4*>(
-                    tdu + sbase + static_cast<std::size_t>(nxt) * kS);
+
+    if constexpr (Pair2) {
+        // Two-slot batched route: cap live rows/accumulators at two slots per pass.
+        for (int base = 0; base < cnt; base += 2) {
+            const int n2  = (base + 1 < cnt) ? 2 : 1;
+            const int sl0 = slots[base];
+            const int sl1 = n2 == 2 ? slots[base + 1] : sl0;
+            float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+            int kt  = 0;
+            int buf = 0;
+            down_oneshot_fetch<bits, ChunkKt>(sm.sD[0], tdu + sbase, tid);
+            __syncthreads();
+            for (;;) {
+                const int nxt   = kt + ChunkKt;
+                const bool more = nxt < kt_total;
+                [[maybe_unused]] uint4 rd[kDnPerT];
+                if constexpr (W18) {
+                    if (more) {
+                        const uint4* src4 = reinterpret_cast<const uint4*>(
+                            tdu + sbase + static_cast<std::size_t>(nxt) * kS);
+#pragma unroll
+                        for (int r = 0; r < kDnPerT; ++r) {
+                            const int idx = tid + r * kThreads;
+                            if (idx < kDnVec) rd[r] = src4[idx];
+                        }
+                    }
+                } else if (more) {
+                    down_oneshot_fetch<bits, ChunkKt>(
+                        sm.sD[buf ^ 1], tdu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
+                }
+                if (n2 == 1) {
+                    down_oneshot_arm2<bits, 1, ChunkKt>(sm.sD[buf], wofs, xd2, sl0, sl1, k, a, i0,
+                                                        i1, sh, kt * 8, acc);
+                } else {
+                    down_oneshot_arm2<bits, 2, ChunkKt>(sm.sD[buf], wofs, xd2, sl0, sl1, k, a, i0,
+                                                        i1, sh, kt * 8, acc);
+                }
+                if (!more) break;
+                if constexpr (W18) {
+                    uint4* dst4 = reinterpret_cast<uint4*>(&sm.sD[buf ^ 1][0][0]);
+#pragma unroll
+                    for (int r = 0; r < kDnPerT; ++r) {
+                        const int idx = tid + r * kThreads;
+                        if (idx < kDnVec) dst4[idx] = rd[r];
+                    }
+                }
+                __syncthreads();
+                buf ^= 1;
+                kt = nxt;
+            }
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                acc[s][0] += __shfl_xor(acc[s][0], 1);
+                acc[s][0] += __shfl_xor(acc[s][0], 2);
+                acc[s][1] += __shfl_xor(acc[s][1], 1);
+                acc[s][1] += __shfl_xor(acc[s][1], 2);
+                if (a == 0 && s < n2) {
+                    sY[base + s][warp * 16 + g]     = acc[s][0];
+                    sY[base + s][warp * 16 + g + 8] = acc[s][1];
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        float acc[Tokens][2];
+#pragma unroll
+        for (int i = 0; i < Tokens; ++i) acc[i][0] = acc[i][1] = 0.0f;
+        int kt  = 0;
+        int buf = 0;
+        down_oneshot_fetch<bits, ChunkKt>(sm.sD[0], tdu + sbase, tid);
+        __syncthreads();
+        for (;;) {
+            const int nxt   = kt + ChunkKt;
+            const bool more = nxt < kt_total;
+            [[maybe_unused]] uint4 rd[kDnPerT];
+            if constexpr (W18) {
+                if (more) {
+                    const uint4* src4 = reinterpret_cast<const uint4*>(
+                        tdu + sbase + static_cast<std::size_t>(nxt) * kS);
+#pragma unroll
+                    for (int r = 0; r < kDnPerT; ++r) {
+                        const int idx = tid + r * kThreads;
+                        if (idx < kDnVec) rd[r] = src4[idx];
+                    }
+                }
+            } else if (more) {
+                down_oneshot_fetch<bits, ChunkKt>(
+                    sm.sD[buf ^ 1], tdu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
+            }
+            if constexpr (Tokens == 4) {
+                if (ns <= 1) {
+                    down_oneshot_arm<bits, Tokens, 1, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                } else if (ns == 2) {
+                    down_oneshot_arm<bits, Tokens, 2, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                } else if (ns == 3) {
+                    down_oneshot_arm<bits, Tokens, 3, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                } else {
+                    down_oneshot_arm<bits, Tokens, 4, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                }
+            } else {
+                // Tokens == 6: one arm per live-slot count, same fdot2 order as down_oneshot_s1_decode.
+                if (ns <= 1) {
+                    down_oneshot_arm<bits, Tokens, 1, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                } else if (ns == 2) {
+                    down_oneshot_arm<bits, Tokens, 2, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                } else if (ns == 3) {
+                    down_oneshot_arm<bits, Tokens, 3, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                } else if (ns == 4) {
+                    down_oneshot_arm<bits, Tokens, 4, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                } else if (ns == 5) {
+                    down_oneshot_arm<bits, Tokens, 5, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                } else {
+                    down_oneshot_arm<bits, Tokens, 6, ChunkKt>(sm.sD[buf], wofs, xd2, slots, k, a,
+                                                               i0, i1, sh, kt * 8, acc);
+                }
+            }
+            if (!more) break;
+            if constexpr (W18) {
+                uint4* dst4 = reinterpret_cast<uint4*>(&sm.sD[buf ^ 1][0][0]);
 #pragma unroll
                 for (int r = 0; r < kDnPerT; ++r) {
                     const int idx = tid + r * kThreads;
-                    if (idx < kDnVec) rd[r] = src4[idx];
+                    if (idx < kDnVec) dst4[idx] = rd[r];
                 }
             }
-        } else if (more) {
-            down_oneshot_fetch<bits, ChunkKt>(sm.r.sD[buf ^ 1],
-                                              tdu + sbase + static_cast<std::size_t>(nxt) * kS, tid);
+            __syncthreads();
+            buf ^= 1;
+            kt = nxt;
         }
-        if constexpr (Tokens == 4) {
-            if (ns <= 1) {
-                down_oneshot_arm<bits, Tokens, 1, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            } else if (ns == 2) {
-                down_oneshot_arm<bits, Tokens, 2, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            } else if (ns == 3) {
-                down_oneshot_arm<bits, Tokens, 3, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            } else {
-                down_oneshot_arm<bits, Tokens, 4, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            }
-        } else {
-            // Tokens == 6: one arm per live-slot count, same fdot2 order as down_oneshot_s1_decode.
-            if (ns <= 1) {
-                down_oneshot_arm<bits, Tokens, 1, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            } else if (ns == 2) {
-                down_oneshot_arm<bits, Tokens, 2, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            } else if (ns == 3) {
-                down_oneshot_arm<bits, Tokens, 3, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            } else if (ns == 4) {
-                down_oneshot_arm<bits, Tokens, 4, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            } else if (ns == 5) {
-                down_oneshot_arm<bits, Tokens, 5, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            } else {
-                down_oneshot_arm<bits, Tokens, 6, ChunkKt>(sm.r.sD[buf], wofs, xd2, slots, k, a, i0,
-                                                           i1, sh, kt * 8, acc);
-            }
-        }
-        if (!more) break;
-        if constexpr (W18) {
-            uint4* dst4 = reinterpret_cast<uint4*>(&sm.r.sD[buf ^ 1][0][0]);
-#pragma unroll
-            for (int r = 0; r < kDnPerT; ++r) {
-                const int idx = tid + r * kThreads;
-                if (idx < kDnVec) dst4[idx] = rd[r];
+
+        for (int s = 0; s < cnt; ++s) {
+            acc[s][0] += __shfl_xor(acc[s][0], 1);
+            acc[s][0] += __shfl_xor(acc[s][0], 2);
+            acc[s][1] += __shfl_xor(acc[s][1], 1);
+            acc[s][1] += __shfl_xor(acc[s][1], 2);
+            if (a == 0) {
+                sY[s][warp * 16 + g]     = acc[s][0];
+                sY[s][warp * 16 + g + 8] = acc[s][1];
             }
         }
         __syncthreads();
-        buf ^= 1;
-        kt = nxt;
     }
-
-    for (int s = 0; s < cnt; ++s) {
-        acc[s][0] += __shfl_xor(acc[s][0], 1);
-        acc[s][0] += __shfl_xor(acc[s][0], 2);
-        acc[s][1] += __shfl_xor(acc[s][1], 1);
-        acc[s][1] += __shfl_xor(acc[s][1], 2);
-        if (a == 0) {
-            sm.r.sY[s][warp * 16 + g]     = acc[s][0];
-            sm.r.sY[s][warp * 16 + g + 8] = acc[s][1];
-        }
-    }
-    __syncthreads();
     if (warp >= cnt) return;
 
     const std::int32_t slot = slots[warp];
     const std::int32_t n    = ex.down.n;
     float v[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = sm.r.sY[warp][lane * 4 + i];
+    for (int i = 0; i < 4; ++i) v[i] = sY[warp][lane * 4 + i];
     exl3::had128_wave_scaled(v, lane);
     const __half* sv = ex.down.svh + static_cast<std::size_t>(e) * ex.down_svh_stride + col0;
     float* dst       = yrot + static_cast<std::size_t>(slot) * n + col0;
@@ -6787,49 +7010,68 @@ void exl3_moe_up_decode_horiz(const Bf16* x, std::int32_t M, const Exl3Experts& 
                      ex.gate.k_bits >= 1 && ex.gate.k_bits <= 4 &&
                      ex.down.k_bits >= 1 && ex.down.k_bits <= 4 &&
                      ws.up_part != nullptr && ws.fuse_ctr != nullptr && ws.xr_dn != nullptr;
+    const bool grp = w20_moe_group_enabled();
     if (w18) {
         std::uint16_t* act_arg = sup12_gr_nowrite_enabled() ? nullptr : ws.act;
-#define QWR_UP_HORIZ_W18(B, TN)                                                                  \
-    up_oneshot_horiz_kernel<B, 6, TN, true><<<g, kThreads, 0, stream>>>(                         \
+#define QWR_UP_HORIZ_W18(B, TN, P)                                                               \
+    up_oneshot_horiz_kernel<B, 6, TN, true, P><<<g, kThreads, 0, stream>>>(                      \
         x, ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, act_arg, ws.up_part,             \
         kt_per_slice, ws.fuse_ctr, ws.xr_dn, up_s, sh_gate, sh_up, sh_ws.part_gu, sh_ws.ctr,     \
         sh_act)
+#define QWR_UP_HORIZ_W18_SEL(B, TN)                                                              \
+    do {                                                                                         \
+        if (grp) {                                                                               \
+            QWR_UP_HORIZ_W18(B, TN, true);                                                       \
+        } else {                                                                                 \
+            QWR_UP_HORIZ_W18(B, TN, false);                                                      \
+        }                                                                                        \
+    } while (0)
         if (M == 6) {
             switch (ex.gate.k_bits) {
-            case 1: QWR_UP_HORIZ_W18(1, 6); break;
-            case 2: QWR_UP_HORIZ_W18(2, 6); break;
-            case 3: QWR_UP_HORIZ_W18(3, 6); break;
-            default: QWR_UP_HORIZ_W18(4, 6); break;
+            case 1: QWR_UP_HORIZ_W18_SEL(1, 6); break;
+            case 2: QWR_UP_HORIZ_W18_SEL(2, 6); break;
+            case 3: QWR_UP_HORIZ_W18_SEL(3, 6); break;
+            default: QWR_UP_HORIZ_W18_SEL(4, 6); break;
             }
         } else {
             switch (ex.gate.k_bits) {
-            case 1: QWR_UP_HORIZ_W18(1, 4); break;
-            case 2: QWR_UP_HORIZ_W18(2, 4); break;
-            case 3: QWR_UP_HORIZ_W18(3, 4); break;
-            default: QWR_UP_HORIZ_W18(4, 4); break;
+            case 1: QWR_UP_HORIZ_W18_SEL(1, 4); break;
+            case 2: QWR_UP_HORIZ_W18_SEL(2, 4); break;
+            case 3: QWR_UP_HORIZ_W18_SEL(3, 4); break;
+            default: QWR_UP_HORIZ_W18_SEL(4, 4); break;
             }
         }
+#undef QWR_UP_HORIZ_W18_SEL
 #undef QWR_UP_HORIZ_W18
     } else {
-#define QWR_UP_HORIZ(B, TN)                                                                      \
-    up_oneshot_horiz_kernel<B, 6, TN><<<g, kThreads, 0, stream>>>(                               \
+#define QWR_UP_HORIZ(B, TN, P)                                                                   \
+    up_oneshot_horiz_kernel<B, 6, TN, false, P><<<g, kThreads, 0, stream>>>(                     \
         x, ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, ws.up_part, kt_per_slice,\
         ws.fuse_ctr, ws.xr_dn, up_s, sh_gate, sh_up, sh_ws.part_gu, sh_ws.ctr, sh_act)
+#define QWR_UP_HORIZ_SEL(B, TN)                                                                  \
+    do {                                                                                         \
+        if (grp) {                                                                               \
+            QWR_UP_HORIZ(B, TN, true);                                                           \
+        } else {                                                                                 \
+            QWR_UP_HORIZ(B, TN, false);                                                          \
+        }                                                                                        \
+    } while (0)
         if (M == 6) {
             switch (ex.gate.k_bits) {
-            case 1: QWR_UP_HORIZ(1, 6); break;
-            case 2: QWR_UP_HORIZ(2, 6); break;
-            case 3: QWR_UP_HORIZ(3, 6); break;
-            default: QWR_UP_HORIZ(4, 6); break;
+            case 1: QWR_UP_HORIZ_SEL(1, 6); break;
+            case 2: QWR_UP_HORIZ_SEL(2, 6); break;
+            case 3: QWR_UP_HORIZ_SEL(3, 6); break;
+            default: QWR_UP_HORIZ_SEL(4, 6); break;
             }
         } else {
             switch (ex.gate.k_bits) {
-            case 1: QWR_UP_HORIZ(1, 4); break;
-            case 2: QWR_UP_HORIZ(2, 4); break;
-            case 3: QWR_UP_HORIZ(3, 4); break;
-            default: QWR_UP_HORIZ(4, 4); break;
+            case 1: QWR_UP_HORIZ_SEL(1, 4); break;
+            case 2: QWR_UP_HORIZ_SEL(2, 4); break;
+            case 3: QWR_UP_HORIZ_SEL(3, 4); break;
+            default: QWR_UP_HORIZ_SEL(4, 4); break;
             }
         }
+#undef QWR_UP_HORIZ_SEL
 #undef QWR_UP_HORIZ
     }
     if (hipGetLastError() != hipSuccess) {
@@ -6855,68 +7097,87 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& ex,
                      ex.down.k_bits >= 1 && ex.down.k_bits <= 4 &&
                      ws.xr_dn != nullptr && ws.yrot != nullptr && ws.uniq != nullptr &&
                      ws.uniq_mask != nullptr && ws.uniq_n != nullptr && ws.wts != nullptr;
+    const bool grp = w20_moe_group_enabled();
     if (w18) {
-#define QWR_DN_HORIZ_W18(B, TN, CK)                                                              \
+#define QWR_DN_HORIZ_W18(B, TN, CK, P)                                                           \
     do {                                                                                         \
-        down_oneshot_s1_horiz_kernel<B, 6, TN, CK, true><<<g, kThreads, 0, stream>>>(           \
+        down_oneshot_s1_horiz_kernel<B, 6, TN, CK, true, P><<<g, kThreads, 0, stream>>>(        \
             ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, sh_act, sh_down,    \
             sh_ws.part_down);                                                                    \
     } while (0)
-#define QWR_DN_HORIZ_W18_TOK(B, TN)                                                              \
+#define QWR_DN_HORIZ_W18_TOK(B, TN, P)                                                           \
     do {                                                                                         \
         if (dn4) {                                                                               \
-            QWR_DN_HORIZ_W18(B, TN, 4);                                                          \
+            QWR_DN_HORIZ_W18(B, TN, 4, P);                                                       \
         } else {                                                                                 \
-            QWR_DN_HORIZ_W18(B, TN, 8);                                                          \
+            QWR_DN_HORIZ_W18(B, TN, 8, P);                                                       \
+        }                                                                                        \
+    } while (0)
+#define QWR_DN_HORIZ_W18_SEL(B, TN)                                                              \
+    do {                                                                                         \
+        if (grp) {                                                                               \
+            QWR_DN_HORIZ_W18_TOK(B, TN, true);                                                   \
+        } else {                                                                                 \
+            QWR_DN_HORIZ_W18_TOK(B, TN, false);                                                  \
         }                                                                                        \
     } while (0)
         if (M == 6) {
             switch (ex.down.k_bits) {
-            case 1: QWR_DN_HORIZ_W18_TOK(1, 6); break;
-            case 2: QWR_DN_HORIZ_W18_TOK(2, 6); break;
-            case 3: QWR_DN_HORIZ_W18_TOK(3, 6); break;
-            default: QWR_DN_HORIZ_W18_TOK(4, 6); break;
+            case 1: QWR_DN_HORIZ_W18_SEL(1, 6); break;
+            case 2: QWR_DN_HORIZ_W18_SEL(2, 6); break;
+            case 3: QWR_DN_HORIZ_W18_SEL(3, 6); break;
+            default: QWR_DN_HORIZ_W18_SEL(4, 6); break;
             }
         } else {
             switch (ex.down.k_bits) {
-            case 1: QWR_DN_HORIZ_W18_TOK(1, 4); break;
-            case 2: QWR_DN_HORIZ_W18_TOK(2, 4); break;
-            case 3: QWR_DN_HORIZ_W18_TOK(3, 4); break;
-            default: QWR_DN_HORIZ_W18_TOK(4, 4); break;
+            case 1: QWR_DN_HORIZ_W18_SEL(1, 4); break;
+            case 2: QWR_DN_HORIZ_W18_SEL(2, 4); break;
+            case 3: QWR_DN_HORIZ_W18_SEL(3, 4); break;
+            default: QWR_DN_HORIZ_W18_SEL(4, 4); break;
             }
         }
+#undef QWR_DN_HORIZ_W18_SEL
 #undef QWR_DN_HORIZ_W18_TOK
 #undef QWR_DN_HORIZ_W18
     } else {
-#define QWR_DN_HORIZ(B, TN, CK)                                                                  \
+#define QWR_DN_HORIZ(B, TN, CK, P)                                                               \
     do {                                                                                         \
-        down_oneshot_s1_horiz_kernel<B, 6, TN, CK><<<g, kThreads, 0, stream>>>(                 \
+        down_oneshot_s1_horiz_kernel<B, 6, TN, CK, false, P><<<g, kThreads, 0, stream>>>(       \
             ws.xr_dn, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.yrot, sh_act, sh_down,    \
             sh_ws.part_down);                                                                    \
     } while (0)
-#define QWR_DN_HORIZ_TOK(B, TN)                                                                  \
+#define QWR_DN_HORIZ_TOK(B, TN, P)                                                               \
     do {                                                                                         \
         if (dn4) {                                                                               \
-            QWR_DN_HORIZ(B, TN, 4);                                                              \
+            QWR_DN_HORIZ(B, TN, 4, P);                                                           \
         } else {                                                                                 \
-            QWR_DN_HORIZ(B, TN, 8);                                                              \
+            QWR_DN_HORIZ(B, TN, 8, P);                                                           \
+        }                                                                                        \
+    } while (0)
+#define QWR_DN_HORIZ_SEL(B, TN)                                                                  \
+    do {                                                                                         \
+        if (grp) {                                                                               \
+            QWR_DN_HORIZ_TOK(B, TN, true);                                                       \
+        } else {                                                                                 \
+            QWR_DN_HORIZ_TOK(B, TN, false);                                                      \
         }                                                                                        \
     } while (0)
         if (M == 6) {
             switch (ex.down.k_bits) {
-            case 1: QWR_DN_HORIZ_TOK(1, 6); break;
-            case 2: QWR_DN_HORIZ_TOK(2, 6); break;
-            case 3: QWR_DN_HORIZ_TOK(3, 6); break;
-            default: QWR_DN_HORIZ_TOK(4, 6); break;
+            case 1: QWR_DN_HORIZ_SEL(1, 6); break;
+            case 2: QWR_DN_HORIZ_SEL(2, 6); break;
+            case 3: QWR_DN_HORIZ_SEL(3, 6); break;
+            default: QWR_DN_HORIZ_SEL(4, 6); break;
             }
         } else {
             switch (ex.down.k_bits) {
-            case 1: QWR_DN_HORIZ_TOK(1, 4); break;
-            case 2: QWR_DN_HORIZ_TOK(2, 4); break;
-            case 3: QWR_DN_HORIZ_TOK(3, 4); break;
-            default: QWR_DN_HORIZ_TOK(4, 4); break;
+            case 1: QWR_DN_HORIZ_SEL(1, 4); break;
+            case 2: QWR_DN_HORIZ_SEL(2, 4); break;
+            case 3: QWR_DN_HORIZ_SEL(3, 4); break;
+            default: QWR_DN_HORIZ_SEL(4, 4); break;
             }
         }
+#undef QWR_DN_HORIZ_SEL
 #undef QWR_DN_HORIZ_TOK
 #undef QWR_DN_HORIZ
     }
